@@ -12,8 +12,8 @@
 //! - A persistent subscription fails, or leaves the live stream: that subscription.
 //! - `offer` returns `NotConnected`, `BackPressured` or `AdminAction`: nothing. Try later.
 //!
-//! If the same thing fails again and again, end the process with an error. systemd or Kubernetes then
-//! starts it again.
+//! If nothing moves for too long, end the process with an error. systemd or Kubernetes then starts it
+//! again. The new process needs the saved state of the old one, or it refuses to go on.
 //!
 //! Copy `service.rs` and `retry.rs`, with `writer.rs` for the sending side and `reader.rs` for the
 //! reading side. `servers.rs` only plays systemd.
@@ -38,7 +38,7 @@ mod writer;
 use ergo_aeron::testing::find_unused_udp_ports;
 use ergo_aeron::*;
 use servers::{Server, Servers};
-use service::{Service, Settings};
+use service::{Service, Settings, Stream};
 use std::error::Error;
 use std::time::{Duration, Instant};
 
@@ -58,21 +58,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         timeout: Duration::from_secs(10),
         give_up_after: Duration::from_secs(120),
     };
-    // One stream. For a second one, add its ID
-    let mut service = Service::new(settings, &[5001]);
+    // One stream. For a second one, add it to the list. The outbox holds an outage of 100 seconds
+    let mut service = Service::new(settings, vec![Stream::new(5001, 100_000)]);
     let (mut sent, mut received) = (0, 0_u64);
     let mut next_message = Instant::now();
     let mut idle = BackoffIdleStrategy::new();
     while received < MESSAGES || service.streams[0].outbox.unrecorded() > 0 {
         // Read the clock once for each pass
         let now = Instant::now();
-        // A new message each millisecond, also while the servers are away
-        if sent < MESSAGES && now >= next_message {
-            service.streams[0].outbox.push(b"a message");
+        // A new message each millisecond, also while the servers are away. A full outbox takes it later
+        if sent < MESSAGES && now >= next_message && service.streams[0].outbox.push(b"a message").is_ok() {
             sent += 1;
             next_message += Duration::from_millis(1);
         }
-        // An error ends the process, with exit code 1
+        // An error ends the process, with exit code 1. This program starts afresh each time. If yours
+        // must go on after that, save its streams: see `Stream`
         let work = service.poll(now, &mut |_stream_id, _message| received += 1)?;
         idle.idle(work + do_other_work());
         // ANCHOR_END: run

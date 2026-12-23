@@ -574,8 +574,10 @@ impl AeronArchive {
     /// pass of your loop, as you call [`Aeron::check_open`] for the client.
     ///
     /// It takes no response off the connection, so you can call it while a listing or an
-    /// [`AeronArchiveReplayMerge`] runs. It does not replace [`Self::do_work`], which returns the late
-    /// refusals of an Archive that is still there.
+    /// [`AeronArchiveReplayMerge`] runs.
+    ///
+    /// It does not replace [`Self::do_work`], which returns the late refusals of an Archive that is still
+    /// there. Call that now and then: the Archive ends a connection that nobody reads for some minutes.
     ///
     /// ```no_run
     /// # use ergo_aeron::*;

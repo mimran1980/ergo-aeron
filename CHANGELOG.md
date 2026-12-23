@@ -22,7 +22,9 @@
   keep after each failure. The
   [`failure_recovery`](https://github.com/mimran1980/ergo-aeron/tree/main/ergo-aeron/examples/failure_recovery) example is a
   service that does it in one loop, also while it connects again. It creates a client only once a driver runs. That
-  takes some milliseconds, or up to the driver timeout if the driver stops in that moment. No other step waits.
+  takes some milliseconds, or up to the driver timeout if the driver stops in that moment. No other step waits. The service
+  ends with an error when nothing moves for too long, or when a stream has a recording that it does not know. This example
+  replaces `reconnect`.
 - For your tests, `testing::wait_for_recording(&archive, stream_id, session_id, timeout)` waits until the Archive records
   a stream. `wait_for_recording_id` does it by recording ID. If there is no recording, the error says why when time permits.
 - `RecordingPos::find_counter_id_by_stream` finds a recording by its stream ID and session ID.
@@ -50,11 +52,9 @@
 - `Aeron::is_driver_active` looks once and never waits, so you can call it in a loop before you create a client, which
   blocks while no driver runs. It no longer needs the `media-driver` feature, and it works where the driver's directory is
   read-only.
-- The [`failure_recovery`](https://github.com/mimran1980/ergo-aeron/tree/main/ergo-aeron/examples/failure_recovery) example
-  replaces `reconnect`. The writer of the Docker ticker sample connects again in its loop, and starts a new
-  recording when the old one has ended.
+- The writer of the Docker ticker sample connects again in its loop, and starts a new recording when the old one has ended.
 - `AeronImageConstants::subscription()` returns an `Option`. It is `None` in constants that you read after the stream of
-  the image has ended.
+  the image has ended. It panicked.
 - `OutgoingInterceptor::send` returns `SendResult<'a>`, not `i32`. Return what `next.send(packet)`,
   `packet.drop_as_sent()` or `packet.not_sent()` gives you. A wrong number, such as a count of bytes, made the media
   driver read past the end of an array.
@@ -70,8 +70,7 @@
   failed before.
 - A request through your own `AeronArchiveProxy` no longer crashes when the publication refuses it and the context has no
   idle strategy. The context gets Aeron's default one.
-- `AeronImage::reject` returns an error when the stream has ended. It crashed the program. `subscription()` on the constants
-  of such an image panicked.
+- `AeronImage::reject` returns an error when the stream has ended. It crashed the program.
 - `publication.get_archive_position()` and `get_archive_position_with` check the stream too. They returned another stream's
   position if both streams had the same session ID. If two channels match, they return an error.
 - A persistent subscription always gives a failure reason. It gave code 0 and no text when its recording had stopped

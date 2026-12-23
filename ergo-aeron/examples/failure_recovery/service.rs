@@ -37,19 +37,36 @@ pub struct Settings {
     /// How long the driver may be silent, or the Archive may take to answer, before it counts as
     /// gone. Aeron's default is 10 seconds. With a short one, a pause of the host counts too.
     pub timeout: Duration,
-    /// How long a level may fail in a row before the service stops. A wrong setting fails every time.
-    /// Make it longer than a restart of the driver and the Archive takes.
+    /// How long a level may fail or wait without progress before the service stops. A wrong setting fails
+    /// every time. Make it longer than a restart of the driver and the Archive takes.
     pub give_up_after: Duration,
 }
 
 // ANCHOR: level
 /// How far a level has got.
 pub enum Step {
-    /// Something is still missing. Look again on the next pass.
-    Waiting,
-    /// Everything is there. The number says how many messages were recorded or delivered.
-    Up(i32),
+    /// This must come, and nothing moves. Look again on the next pass, but not for ever.
+    Waiting(&'static str),
+    /// Everything is there. With no work, there was nothing to do.
+    Up(Work),
 }
+
+/// What a level did in one pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Work {
+    /// Messages that were recorded or delivered for the first time.
+    pub new: i32,
+    /// All messages that moved, also the repeats of a replay.
+    pub moved: i32,
+    /// This level, or one below, fails or waits.
+    pub trouble: bool,
+}
+
+const TROUBLE: Work = Work {
+    new: 0,
+    moved: 0,
+    trouble: true,
+};
 
 /// Why a level cannot go on.
 pub enum Failure {
@@ -67,7 +84,7 @@ impl<E: Error + 'static> From<E> for Failure {
 
 /// One level, and when to make it again.
 pub struct Level<S> {
-    state: S,
+    pub state: S,
     retry: Retry,
     /// The last reason in the log.
     logged: String,
@@ -83,26 +100,28 @@ impl<S: Default> Level<S> {
     }
 
     /// Polls the level. After a failure, this drops it with everything below, and starts it again after
-    /// a pause. Returns how many messages were recorded or delivered. The only error is `Stop`.
-    pub fn run(&mut self, now: Instant, poll: impl FnOnce(&mut S) -> Result<Step, Failure>) -> Result<i32, Failure> {
+    /// a pause. The only error is `Stop`.
+    pub fn run(&mut self, now: Instant, poll: impl FnOnce(&mut S) -> Result<Step, Failure>) -> Result<Work, Failure> {
         if !self.retry.is_due(now) {
-            return Ok(0);
+            return Ok(TROUBLE);
         }
         match poll(&mut self.state) {
-            Ok(Step::Waiting) => Ok(0),
-            Ok(Step::Up(0)) => {
-                self.retry.standing(now);
-                Ok(0)
+            Ok(Step::Waiting(what)) if self.retry.waiting(now) => {
+                let error = format!("waited too long for {what}. The last failure: {:?}", self.logged);
+                Err(Failure::Stop(error.into()))
             }
+            Ok(Step::Waiting(_)) => Ok(TROUBLE),
             Ok(Step::Up(work)) => {
-                self.retry.working();
+                self.retry.up(now, work);
                 Ok(work)
             }
             Err(Failure::Again(error)) => {
                 self.state = S::default();
                 log_once(&mut self.logged, &error.to_string());
-                self.retry.failed(now, error).map_err(Failure::Stop)?;
-                Ok(0)
+                if self.retry.failed(now) {
+                    return Err(Failure::Stop(error));
+                }
+                Ok(TROUBLE)
             }
             Err(stop) => Err(stop),
         }
@@ -121,14 +140,35 @@ fn log_once(logged: &mut String, reason: &str) {
 }
 
 // ANCHOR: service
-/// What one stream keeps when everything else has gone. To survive a restart of this process too, save
-/// the messages of the outbox and the numbers of the inbox to disk.
-#[derive(Default)]
+/// What one stream keeps when everything else has gone.
+///
+/// **This lives in memory. To go on in a new process, save every public field of the outbox and the
+/// inbox, and put them back before the first poll.** Without them, the service refuses a stream that
+/// already has a recording: it would give new messages the numbers of old ones, and every reader would
+/// drop them as repeats.
 pub struct Stream {
     pub id: i32,
+    /// Turn one of the two off for a stream that only sends or only reads. A reader without a writer needs
+    /// [`Inbox::recording_id`].
+    pub sends: bool,
+    pub reads: bool,
     pub outbox: Outbox,
     pub inbox: Inbox,
     pub made: Made,
+}
+
+impl Stream {
+    /// A new stream. The outbox takes `limit` messages that are not recorded yet, and then refuses more.
+    pub fn new(id: i32, limit: usize) -> Self {
+        Self {
+            id,
+            sends: true,
+            reads: true,
+            outbox: Outbox::new(limit),
+            inbox: Inbox::default(),
+            made: Made::default(),
+        }
+    }
 }
 
 /// How often each level was made for a stream.
@@ -147,14 +187,10 @@ pub struct Service {
 }
 
 impl Service {
-    pub fn new(settings: Settings, stream_ids: &[i32]) -> Self {
-        let stream = |id: &i32| Stream {
-            id: *id,
-            ..Stream::default()
-        };
+    pub fn new(settings: Settings, streams: Vec<Stream>) -> Self {
         Self {
             client: Level::new(&settings),
-            streams: stream_ids.iter().map(stream).collect(),
+            streams,
             settings,
         }
     }
@@ -163,15 +199,17 @@ impl Service {
     /// pass that creates a client takes some milliseconds.
     ///
     /// `on_message` gets a stream ID and a message, each message once and in order. Returns how many
-    /// messages were recorded or delivered.
+    /// messages moved, for your idle strategy. That includes repeats, which `on_message` does not get.
     ///
     /// # Errors
     ///
-    /// The service has given up. End the process, and let systemd or Kubernetes start it again.
+    /// The service has given up. Save [`Self::streams`], then end the process. systemd or Kubernetes
+    /// starts it again.
     pub fn poll(&mut self, now: Instant, on_message: &mut dyn FnMut(i32, &[u8])) -> Result<i32, Box<dyn Error>> {
         let (settings, streams) = (&self.settings, &mut self.streams);
         self.client
             .run(now, |level| level.poll(now, settings, streams, on_message))
+            .map(|work| work.moved)
             .map_err(|(Failure::Again(error) | Failure::Stop(error))| error)
     }
 }
@@ -189,8 +227,7 @@ enum ClientLevel {
     },
 }
 
-/// A failure of one stream does not touch the others. If a stream only sends or only reads, give it one
-/// of the two.
+/// While one stream is made again, the others go on.
 struct StreamLevels {
     archive: Level<ArchiveLevel>,
     reader: Level<Reader>,
@@ -214,7 +251,8 @@ impl ClientLevel {
                 let context = AeronContext::new()?;
                 context.set_dir(&settings.aeron_dir)?;
                 context.set_driver_timeout(settings.timeout)?;
-                let client = Aeron::new(&context)?; // blocks: only for some milliseconds, because a driver runs
+                // If the driver removes its files right after the look, this one pass takes the whole timeout
+                let client = Aeron::new(&context)?; // blocks: some milliseconds, because a driver runs
                 client.start()?;
                 let levels = |stream: &mut Stream| {
                     stream.made.clients += 1;
@@ -227,7 +265,7 @@ impl ClientLevel {
                     client,
                     streams: streams.iter_mut().map(levels).collect(),
                 };
-                Ok(Step::Waiting)
+                Ok(Step::Up(Work::default()))
             }
             Self::Open {
                 client,
@@ -236,14 +274,21 @@ impl ClientLevel {
                 // The media driver has gone, or this whole process stood still for too long.
                 // Without this, a poll of a dead client returns 0 for ever. It costs about 1 ns
                 client.check_open()?;
-                let mut work = 0;
+                let mut work = Work::default();
+                let mut add = |more: Work| {
+                    work.new += more.new;
+                    work.moved += more.moved;
+                    work.trouble |= more.trouble;
+                };
                 for (levels, stream) in levels.iter_mut().zip(streams) {
-                    work += levels
-                        .archive
-                        .run(now, |level| level.poll(now, client, settings, stream))?;
-                    work += levels
-                        .reader
-                        .run(now, |level| level.poll(now, client, settings, stream, on_message))?;
+                    if stream.sends {
+                        let archive = &mut levels.archive;
+                        add(archive.run(now, |level| level.poll(now, client, settings, stream))?);
+                    }
+                    if stream.reads {
+                        let reader = &mut levels.reader;
+                        add(reader.run(now, |level| level.poll(now, client, settings, stream, on_message))?);
+                    }
                 }
                 Ok(Step::Up(work))
             }
@@ -262,6 +307,8 @@ pub fn archive_context(client: &Aeron, settings: &Settings) -> Result<AeronArchi
     // With another response channel, `async_connect` waits for an answer of the driver
     context.set_control_response_channel(c"aeron:ipc?control-mode=response")?;
     context.set_message_timeout(settings.timeout)?;
+    // Try to send a request once. The default is 3 times, with a pause in between
+    context.set_message_retry_attempts(1)?;
     Ok(context)
 }
 // ANCHOR_END: archive_context

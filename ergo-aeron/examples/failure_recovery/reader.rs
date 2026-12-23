@@ -4,7 +4,7 @@
 //! The subscription connects to the Archive by itself, and connects again by itself. So it stands on the
 //! client, and not on the Archive connection of the writer.
 
-use super::service::{CHANNEL, Failure, Settings, Step, Stream, archive_context};
+use super::service::{CHANNEL, Failure, Settings, Step, Stream, Work, archive_context};
 use ergo_aeron::*;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -39,9 +39,9 @@ impl Reader {
         stream: &mut Stream,
         on_message: &mut dyn FnMut(i32, &[u8]),
     ) -> Result<Step, Failure> {
-        // The writer sets it. A reader in another process needs it in its settings
+        // The writer sets it. A reader without a writer needs it from you
         let Some(recording_id) = stream.inbox.recording_id else {
-            return Ok(Step::Waiting);
+            return Ok(Step::Up(Work::default()));
         };
         let add_counter = |index: usize| {
             let kind = COUNTERS[index];
@@ -68,7 +68,7 @@ impl Reader {
                 return reading.poll(now, client, stream, recording_id, on_message);
             }
         }
-        Ok(Step::Waiting)
+        Ok(Step::Waiting("the driver to add the counters"))
     }
 }
 // ANCHOR_END: reader
@@ -86,10 +86,18 @@ pub struct Reading {
 }
 
 /// Notes that the subscription has left the live stream.
-struct LeftLive(Rc<Cell<bool>>);
-impl PersistentSubscriptionListener for LeftLive {
+struct Listener {
+    left_live: Rc<Cell<bool>>,
+}
+impl PersistentSubscriptionListener for Listener {
     fn on_live_left(&self) {
-        self.0.set(true);
+        self.left_live.set(true);
+    }
+
+    /// The subscription goes on by itself after most errors, without a limit. So put them in your log:
+    /// that is the only sign of an Archive that stays away.
+    fn on_error(&self, _error_code: i32, error_message: &str) {
+        eprintln!("persistent subscription: {error_message}");
     }
 }
 
@@ -107,6 +115,9 @@ impl Reading {
         let mut counters = counters.drain(..);
         let mut counter = || counters.next().ok_or(Failure::Again("a counter is missing".into()));
         let left_live = Rc::new(Cell::new(false));
+        let listener = Listener {
+            left_live: left_live.clone(),
+        };
         let stored = stream.inbox.stored;
         let context = archive_context(client, settings)?;
         let subscription = PersistentSubscriptionBuilder::new_with_aeron(&context, client)?
@@ -120,7 +131,7 @@ impl Reading {
             .replay_stream_id(stream.id)
             .recording_id(recording_id)
             .start_position(stored.map_or(StartPosition::Beginning, StartPosition::At))
-            .listener(LeftLive(left_live.clone()))
+            .listener(listener)
             .build()?;
         Ok(Self {
             subscription,
@@ -144,8 +155,11 @@ impl Reading {
     ) -> Result<Step, Failure> {
         let (id, inbox, last) = (stream.id, &mut stream.inbox, &mut self.last);
         let first = inbox.next;
+        // Count the messages here. The result of the poll also counts a replay that starts again
+        let mut moved = 0;
         self.subscription.poll_messages(
             |message, header| {
+                moved += 1;
                 if inbox.take(message, &mut |message| on_message(id, message)) {
                     *last = Some(header.position());
                 }
@@ -169,12 +183,17 @@ impl Reading {
             self.look_at = now + Duration::from_millis(100);
             self.store_position(client, recording_id, inbox)?;
         }
-        let delivered = (inbox.next - first) as i32;
-        if delivered > 0 || self.subscription.is_live() {
-            Ok(Step::Up(delivered))
-        } else {
-            Ok(Step::Waiting)
+        if moved == 0 && self.subscription.is_replaying() {
+            // A replay that does not arrive starts again by itself, for ever
+            return Ok(Step::Waiting("the next message of the replay"));
         }
+        // With nothing moved, it is live, or at the end of the recording until a publisher comes
+        let new = (inbox.next - first) as i32;
+        Ok(Step::Up(Work {
+            new,
+            moved,
+            trouble: false,
+        }))
     }
     // ANCHOR_END: read
 

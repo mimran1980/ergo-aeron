@@ -309,8 +309,8 @@ With these rules, the publisher and the consumers can be separate processes and 
 1. Give each message a sequence number, one higher than the last. Continue the numbers after a restart.
 2. Keep your own copy of each message, with the position that `offer` returned for it. Drop the copy only when
    `RecordingProgress::check` has passed the position of a later message, so you always keep the last confirmed one.
-3. When `check` returns `Stopped` or `CounterReplaced`, close the publication and connect again. If only the
-   Archive crashes, this is your only sign. The client and the publication stay open.
+3. When `check` returns `Stopped` or `CounterReplaced`, or `archive.check_open()` fails, close the publication and connect
+   again. If only the Archive crashes, these are your only signs. The client and the publication stay open.
 4. After a restart or a reconnect, continue the recording at its stop position. First drop the copies that the
    recording holds up to that position. Then send the rest again, in order. Each one gets a new position.
 
@@ -336,8 +336,8 @@ Where you keep the copy depends on the message:
 
 The [`failure_recovery` example](failure-recovery.md#the-example) follows these rules. Its tests kill the driver and the
 Archive, and check that the consumer and the recording have every message. It keeps its state in memory, because its
-process stays alive. It has one recording for each stream, and finds it by the stream ID. **In your program, save the
-recording ID with each position**, because two channels can use the same stream ID.
+process stays alive. **If yours can end, [save that state](failure-recovery.md#when-the-process-ends).** Without it, the
+example refuses a stream that already has a recording.
 
 The publisher keeps its messages in an outbox. `sent` counts the messages that went out on the present publication:
 

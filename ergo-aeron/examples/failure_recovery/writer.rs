@@ -4,15 +4,14 @@
 //! No request waits for its answer. Each stream has an Archive connection of its own, because two of
 //! them on one connection would take each other's answers.
 //!
-//! A stream has one publisher and one recording here. If publishers share a stream, save the ID of your
-//! recording and continue that one.
+//! A stream has one publisher and one recording here.
 
-use super::service::{CHANNEL, Failure, Level, Settings, Step, Stream, archive_context};
+use super::service::{CHANNEL, Failure, Level, Settings, Step, Stream, Work, archive_context};
 use ergo_aeron::*;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // ANCHOR: archive
 #[derive(Default)]
@@ -49,42 +48,59 @@ impl ArchiveLevel {
                 // The Archive has gone. This looks once, for about 2 ns
                 archive.check_open()?;
                 let work = writer.run(now, |level| level.poll(now, client, archive, settings, stream))?;
+                // The request may still have worked. So the new connection begins with a look at what the
+                // Archive has done. The old one refuses a new listing while it works on the last
+                if writer.state.deadline().is_some_and(|deadline| now > deadline) {
+                    return Err(Failure::Again("the Archive does not answer".into()));
+                }
                 return Ok(Step::Up(work));
             }
         }
-        Ok(Step::Waiting)
+        Ok(Step::Waiting("the Archive to connect"))
     }
 }
 // ANCHOR_END: archive
 
 // ANCHOR: requests
+/// The recordings of a stream.
+#[derive(Default)]
+struct Found {
+    /// The one that this stream has made.
+    own: Option<RecordingDescriptor>,
+    /// The ID of any other one.
+    other: Option<i64>,
+}
+
 /// Asks the Archive for the recordings of a stream, without waiting for the answer.
 pub struct Listing {
     poller: AeronArchiveRecordingDescriptorPoller,
-    newest: Rc<RefCell<Option<RecordingDescriptor>>>,
+    found: Rc<RefCell<Found>>,
 }
 
 impl Listing {
-    fn send(archive: &AeronArchive, stream_id: i32) -> Result<Self, Failure> {
-        let newest = Rc::new(RefCell::new(None));
-        let found = newest.clone();
-        // They come in the order of their IDs
+    fn send(archive: &AeronArchive, stream: &Stream) -> Result<Self, Failure> {
+        let found = Rc::new(RefCell::new(Found::default()));
+        let (listed, own_session) = (found.clone(), stream.outbox.session_id);
         let on_recording = Handler::new(move |recording: &AeronArchiveRecordingDescriptor| {
-            *found.borrow_mut() = Some(recording.to_owned());
+            if own_session == Some(recording.session_id()) {
+                listed.borrow_mut().own = Some(recording.to_owned());
+            } else {
+                listed.borrow_mut().other = Some(recording.recording_id());
+            }
         });
         let poller = AeronArchiveRecordingDescriptorPoller::new(archive, 10, &on_recording)?;
         let (id, all) = (archive.next_correlation_id(), i32::MAX);
         poller.reset(id, all, &on_recording);
         let proxy = archive.proxy();
-        check_sent(proxy.list_recordings_for_uri(id, 0, all, CHANNEL, stream_id))?;
-        Ok(Self { poller, newest })
+        check_sent(proxy.list_recordings_for_uri(id, 0, all, CHANNEL, stream.id))?;
+        Ok(Self { poller, found })
     }
 
-    /// `None` means no answer yet, and `Some(None)` no recording.
-    fn poll(&mut self) -> Result<Option<Option<RecordingDescriptor>>, Failure> {
+    /// `None` means no answer yet.
+    fn poll(&mut self) -> Result<Option<Found>, Failure> {
         self.poller.poll()?;
         let answered = self.poller.is_dispatch_complete();
-        Ok(answered.then(|| self.newest.take()))
+        Ok(answered.then(|| self.found.take()))
     }
 }
 
@@ -110,15 +126,6 @@ fn check_sent(sent: bool) -> Result<(), Failure> {
     let not_sent = || Failure::Again("the Archive takes no requests".into());
     sent.then_some(()).ok_or_else(not_sent)
 }
-
-/// A request without an answer may have worked. So this starts the writer again, and that begins with a
-/// look at what the Archive has done.
-fn check_deadline(now: Instant, deadline: Instant) -> Result<Step, Failure> {
-    if now > deadline {
-        return Err(Failure::Again("the Archive does not answer".into()));
-    }
-    Ok(Step::Waiting)
-}
 // ANCHOR_END: requests
 
 // ANCHOR: writer
@@ -143,10 +150,20 @@ pub enum Writer {
     Sending {
         publication: AeronExclusivePublication,
         recording: RecordingProgress,
+        /// When to look for a late error of the Archive.
+        look_at: Instant,
     },
 }
 
 impl Writer {
+    /// When the Archive must have answered the last request.
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Asking { deadline, .. } | Self::FindingRecording { deadline, .. } => Some(*deadline),
+            _ => None,
+        }
+    }
+
     fn poll(
         &mut self,
         now: Instant,
@@ -155,20 +172,18 @@ impl Writer {
         settings: &Settings,
         stream: &mut Stream,
     ) -> Result<Step, Failure> {
-        // Returns the refusal of an Archive that cannot record. The listing reads its answers itself
-        if !matches!(self, Self::Asking { .. }) {
-            archive.do_work()?;
-        }
         match self {
             Self::Closed => {
-                let listing = Listing::send(archive, stream.id)?;
+                let listing = Listing::send(archive, stream)?;
                 let deadline = now + settings.timeout;
                 *self = Self::Asking { listing, deadline };
             }
-            Self::Asking { listing, deadline } => {
-                let Some(stopped) = listing.poll()? else {
-                    return check_deadline(now, *deadline);
+            // The listing reads the answers of the Archive itself, so no `do_work` here
+            Self::Asking { listing, .. } => {
+                let Some(found) = listing.poll()? else {
+                    return Ok(Step::Waiting("the list of recordings"));
                 };
+                let stopped = recording_to_continue(stream, found)?;
                 let adding = add_publication(client, stream, stopped.as_ref())?;
                 *self = Self::AddingPublication { adding, stopped };
             }
@@ -176,35 +191,77 @@ impl Writer {
                 // Fails for some seconds after a crash, while the driver still has the old publication
                 if let Some(publication) = adding.poll()? {
                     stream.made.publications += 1;
+                    stream.outbox.session_id = Some(publication.session_id());
                     request_recording(archive, &publication, stream.id, stopped.as_ref())?;
                     let deadline = now + settings.timeout;
                     *self = Self::FindingRecording { publication, deadline };
                 }
             }
-            Self::FindingRecording { publication, deadline } => {
+            Self::FindingRecording { publication, .. } => {
+                // Returns the refusal of an Archive that cannot record
+                archive.do_work()?;
                 let Some(recording) = archive.poll_for_recording(stream.id, publication.session_id())? else {
-                    return check_deadline(now, *deadline);
+                    return Ok(Step::Waiting("the recording to start"));
                 };
                 stream.inbox.recording_id = Some(recording.recording_id());
-                // The clone is a second handle on the same publication
-                let publication = publication.clone();
-                *self = Self::Sending { publication, recording };
+                *self = Self::Sending {
+                    // The clone is a second handle on the same publication
+                    publication: publication.clone(),
+                    recording,
+                    look_at: now,
+                };
             }
-            Self::Sending { publication, recording } => {
+            Self::Sending {
+                publication,
+                recording,
+                look_at,
+            } => {
+                // This takes a lock, so not on each pass. It also reads the pings of the Archive, which ends
+                // a connection that nobody reads for some minutes
+                if now >= *look_at {
+                    archive.do_work()?;
+                    *look_at = now + Duration::from_millis(100);
+                }
                 let RecordingState::Recording(recorded) = recording.check()? else {
                     return Err(Failure::Again("the recording stopped".into()));
                 };
-                let work = stream.outbox.drop_recorded(recorded, 1);
+                let new = stream.outbox.confirm(recorded);
                 stream.outbox.send(publication)?;
-                return Ok(Step::Up(work));
+                if new == 0 && stream.outbox.unrecorded() > 0 {
+                    // Without this, a subscriber that never reads again would hold the stream for ever
+                    return Ok(Step::Waiting("the next message to be recorded"));
+                }
+                return Ok(Step::Up(Work {
+                    new,
+                    moved: new,
+                    trouble: false,
+                }));
             }
         }
-        Ok(Step::Waiting)
+        Ok(Step::Waiting("a recording"))
     }
 }
 // ANCHOR_END: writer
 
 // ANCHOR: add_publication
+/// Which recording to continue. `None` starts the first one.
+///
+/// A recording that this stream does not know is a reason to stop. New messages would get the numbers of
+/// the ones that it holds, and every reader would drop them as repeats.
+fn recording_to_continue(stream: &Stream, found: Found) -> Result<Option<RecordingDescriptor>, Failure> {
+    let reason = match (found.own, stream.inbox.recording_id, found.other) {
+        (Some(own), ..) => return Ok(Some(own)),
+        (None, None, None) => return Ok(None),
+        (None, Some(id), _) => format!("the Archive has lost recording {id} of stream {}", stream.id),
+        (None, None, Some(other)) => format!(
+            "stream {} has recording {other}, and this service does not know what it holds. Restore the saved \
+             state of the stream, or use a new stream ID",
+            stream.id
+        ),
+    };
+    Err(Failure::Stop(reason.into()))
+}
+
 /// Adds a publication that starts where the recording has stopped.
 fn add_publication(
     client: &Aeron,
@@ -212,17 +269,16 @@ fn add_publication(
     stopped: Option<&RecordingDescriptor>,
 ) -> Result<AeronAsyncAddExclusivePublication, Failure> {
     let channel = AeronUriStringBuilder::ipc()?;
+    let mut start = 0;
     if let Some(recording) = stopped {
         // `None`: the Archive still records the old publication, but soon sees that it has ended
         let still_open = || Failure::Again("the recording is still open".into());
-        let stop = recording.stop_position.ok_or_else(still_open)?;
-        stream.outbox.drop_recorded(stop, 0);
+        start = recording.stop_position.ok_or_else(still_open)?;
         channel.session_id(SessionId::Id(recording.session_id))?;
-        channel.set_initial_position(stop, recording.initial_term_id, recording.term_buffer_length)?;
+        channel.set_initial_position(start, recording.initial_term_id, recording.term_buffer_length)?;
         channel.mtu_length(recording.mtu_length)?;
     }
-    // The recording does not have the rest, so all of it goes out again
-    stream.outbox.sent = 0;
+    stream.outbox.send_again_from(start);
     Ok(client.async_add_exclusive_publication(&channel.build()?, stream.id)?)
 }
 // ANCHOR_END: add_publication
@@ -230,44 +286,74 @@ fn add_publication(
 // ANCHOR: outbox
 /// The messages that the recording may not hold yet, and the last one that it does hold. A crash of the
 /// host can cut that one off again.
-#[derive(Default)]
 pub struct Outbox {
     /// The sequence number of the next new message.
-    next: u64,
-    /// Oldest first, each with the position that `offer` returned for it.
-    messages: VecDeque<(Vec<u8>, i64)>,
-    /// How many of them went out on the present publication.
+    pub next: u64,
+    /// Oldest first, each with the position that `offer` returned for it, or 0.
+    pub messages: VecDeque<(Vec<u8>, i64)>,
+    /// The session of the publication. The recording has it too.
+    pub session_id: Option<i32>,
+    /// How many messages went out on the present publication.
     sent: usize,
     /// How far the recording has got.
     recorded: i64,
+    limit: usize,
 }
 
+/// The outbox takes no more messages until some are recorded. Keep the message, and try again on a later
+/// pass, or refuse it to whoever sent it to you.
+#[derive(Debug)]
+pub struct OutboxFull;
+
 impl Outbox {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            next: 0,
+            messages: VecDeque::new(),
+            session_id: None,
+            sent: 0,
+            recorded: 0,
+            limit,
+        }
+    }
+
     /// Takes a message to send, and puts a sequence number in front of it.
-    pub fn push(&mut self, message: &[u8]) {
+    pub fn push(&mut self, message: &[u8]) -> Result<(), OutboxFull> {
+        if self.unrecorded() >= self.limit {
+            return Err(OutboxFull);
+        }
         let message = [&self.next.to_le_bytes(), message].concat();
         self.messages.push_back((message, 0));
         self.next += 1;
+        Ok(())
     }
 
-    /// How many messages may not be recorded yet. This grows while the Archive is away: slow down, or
-    /// refuse messages, before they take all the memory.
+    /// How many messages may not be recorded yet.
     pub fn unrecorded(&self) -> usize {
         let first_is_recorded = self.sent > 0 && self.messages[0].1 <= self.recorded;
         self.messages.len() - usize::from(first_is_recorded)
     }
 
-    /// Drops the messages that the recording holds, but keeps the last `keep` of them. Returns how many
-    /// it dropped.
-    fn drop_recorded(&mut self, recorded: i64, keep: usize) -> i32 {
+    /// Notes how far the recording has got, and drops what it holds, except for the last message. Returns
+    /// how many messages are recorded now that were not before.
+    fn confirm(&mut self, recorded: i64) -> i32 {
+        let before = self.unrecorded();
         self.recorded = recorded;
-        let mut dropped = 0;
-        while self.sent > keep && self.messages[keep].1 <= recorded {
+        while self.sent > 1 && self.messages[1].1 <= recorded {
             self.messages.pop_front();
             self.sent -= 1;
-            dropped += 1;
         }
-        dropped
+        (before - self.unrecorded()) as i32
+    }
+
+    /// Drops what the recording holds up to its end at `stop`. The rest goes out again.
+    fn send_again_from(&mut self, stop: i64) {
+        while self.messages.front().is_some_and(|(_, end)| (1..=stop).contains(end)) {
+            self.messages.pop_front();
+        }
+        // The next publication gives the others new positions
+        self.messages.iter_mut().for_each(|(_, end)| *end = 0);
+        self.sent = 0;
     }
 
     /// Offers one message.

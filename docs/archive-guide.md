@@ -44,7 +44,7 @@ that. It then shows how far it has recorded in a counter, which clients of the s
    with the one that your last `offer` returned. Set a deadline for a refused `offer` too: one subscriber that stops
    reading stops your publication.
 4. From then on, call `archive.do_work()?` only every second or so, because it takes a lock. The Archive sends a ping to
-   each connection every second, and ends one that leaves them unread.
+   each connection every second, and ends one that leaves them unread for some minutes.
 
 The [non-blocking recording example](../ergo-aeron/examples/non_blocking_recording.rs) is a complete state machine that
 you can copy. It goes from the connection to a running recording:
