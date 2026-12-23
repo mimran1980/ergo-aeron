@@ -37,7 +37,8 @@ vendored         = ["ergo-aeron-sys/vendored"]   # Compile the bundled Aeron sou
 client           = ["ergo-aeron-sys/client"]   # The Aeron client; every other component builds on it
 archive          = ["client", "ergo-aeron-sys/archive"]   # The Aeron Archive client
 media-driver     = ["client", "ergo-aeron-sys/media-driver"]   # The Aeron media driver, embedded; the standalone programs are in ergo-aeron-driver
-backtrace        = ["dep:regex"]   # Logs a backtrace for each AeronCError made from a bare code, not for those that copy C's message
+internals        = []   # Wrappers of C functions that Aeron does not declare in its public headers, which may change in any version
+backtrace        = ["dep:regex"]  # Logs a backtrace for each AeronCError made from a bare code, not for those that copy C's message
 strict-lifecycle = []   # Panic on Drop-time lifecycle leaks in tests
 # Cost: a debug log call for most callbacks, including one for every fragment or message delivered.
 extra-logging    = []   # Logs when resources are created and destroyed
@@ -48,7 +49,7 @@ examples         = ["dep:ctrlc"]   # Required to build the bundled examples
 
 # The targets of ergo-aeron-sys: docs.rs's other default targets have no bindings
 [package.metadata.docs.rs]
-features = ["archive", "media-driver", "test-loss"]
+features = ["archive", "media-driver", "test-loss", "internals"]
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",

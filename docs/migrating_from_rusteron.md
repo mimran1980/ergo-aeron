@@ -174,6 +174,7 @@ longer choose a C strategy by its symbol name in Rust code.
 | `rusteron-client` | `ergo-aeron`, imported as `ergo_aeron` |
 | `rusteron-archive` | `ergo-aeron` with the `archive` feature |
 | `rusteron-media-driver` | `ergo-aeron` with the `media-driver` feature |
+| Methods for sockets, files, URI parsing, number parsing and threads, such as `Aeron::nano_sleep` | Rust's own `std::fs`, `std::net` and `std::thread`. [`AeronUriStringBuilder`](client-guide.md#building-channel-uris) reads a channel. The `internals` feature still has the methods |
 | The `media_driver` program of `rusteron-media-driver` | [`ergo-aeron-driver`](media-driver.md#the-aeronmd-and-media_driver-programs). It now takes `-v`, `-Dname=value` and properties files |
 | Features `static`, `precompile`, `precompile-rustls`, `native-tls`, `rustls-tls` | Remove them. Prebuilt static libraries are the default, and Aeron is never linked dynamically |
 | Features `backtrace`, `extra-logging`, `log-c-bindings`, `strict-lifecycle` | The same names |
@@ -214,7 +215,7 @@ ergo-aeron = { version = "0.1", features = ["archive", "media-driver"] }
 | `context.set_use_conductor_agent_invoker(true)` | You set it before `Aeron::new` and never change it. Every client call and drop happens [on one thread](thread-safety.md#client-agent-invoker). If your crate forbids `unsafe`, put this one call in a small crate of its own |
 | `AeronExclusivePublication::offer_block` | The buffer is aligned to 4 bytes and holds complete frames. Each one, the last too, is padded to a multiple of 32 bytes. For a plain message use `offer` |
 | `AeronCountersReader::foreach_metadata`, `AeronLossReporter::read` | The memory is the driver's complete file |
-| `local_sockaddrs`, `Pollfd::aeron_poll` | The count is not larger than your array. For addresses, `local_addresses()` is safe |
+| `local_sockaddrs`, and `Pollfd::aeron_poll` of the `internals` feature | The count is not larger than your array. For addresses, `local_addresses()` is safe |
 | `AeronArchiveContext::set_credentials_supplier` | The C functions stay valid. The safe form is `set_credentials_supplier_handler` |
 | `close_now()`, `from_ptr` and the methods of `AeronBufferClaim` | No other handle uses the object, and it is still alive. The safe forms are `close()` and `try_claim` |
 

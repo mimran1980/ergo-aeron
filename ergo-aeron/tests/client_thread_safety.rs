@@ -57,7 +57,10 @@ assert_not_impl!(
 
 assert_not_impl!(AeronPublicationRef, Clone);
 assert_not_impl!(AeronSubscriptionRef, Clone);
-assert_not_impl!(AeronFrameHeader<Inline<bindings::aeron_frame_header_t>>, Clone);
+assert_not_impl!(
+    AeronCountersReaderBuffers<Inline<bindings::aeron_counters_reader_buffers_t>>,
+    Clone
+);
 local!(
     AeronContextRef,
     AeronSubscriptionRef,
@@ -971,7 +974,8 @@ fn connect_times_out_without_a_driver() -> Result<(), Box<dyn std::error::Error>
     assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     let code = -bindings::AERON_CLIENT_ERROR_DRIVER_TIMEOUT;
     assert_eq!(Aeron::errcode(), code);
-    Aeron::err_clear();
+    // SAFETY: it only clears this thread's error.
+    unsafe { bindings::aeron_err_clear() };
     let error = error.clone();
     std::thread::spawn(move || {
         assert_eq!(error.code, -1);

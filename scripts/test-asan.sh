@@ -16,7 +16,7 @@ case "$target" in
         ;;
 esac
 export RUSTFLAGS="${RUSTFLAGS:-} $link" RUSTDOCFLAGS="${RUSTDOCFLAGS:-} $link"
-test_cmd=(cargo test -p ergo-aeron --target "$target")
+test_cmd=(cargo test -p ergo-aeron --features internals --target "$target")
 if [[ $target != x86_64-unknown-linux-gnu ]]; then
     ASAN_OPTIONS="detect_leaks=0:${ASAN_OPTIONS:-}" "${test_cmd[@]}" -- --nocapture
     exit

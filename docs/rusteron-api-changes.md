@@ -9,6 +9,8 @@ your code uses. Read the [migration guide](migrating_from_rusteron.md) first. It
 - A dash on the left means that the call is new. A dash on the right means that it is gone.
 - Signatures show the types only. `F` is your callback.
 - `AeronArchive*` types need the `archive` feature, and `AeronDriver*` types need `media-driver`.
+- Methods for sockets, files, URI parsing, text and number parsing, threads and idle strategies, and the types that only
+  they use, need the `internals` feature.
 - Methods that did not change are not listed.
 
 

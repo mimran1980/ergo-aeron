@@ -29,6 +29,12 @@
 
 ### Changed
 
+- The methods and types for C functions that Aeron does not declare in its public headers need the new `internals`
+  feature: sockets, files, URI parsing, text and number parsing, threads and idle strategies, and setting an error.
+  Examples are `Aeron::lookup_interfaces`, `Aeron::parse_size64`, `Aeron::nano_sleep` and `AeronUri`. 0.1.0 had them by
+  default. To keep them, add `features = ["internals"]`. `AeronUriStringBuilder` reads a channel without it, with
+  `"aeron:ipc".parse()`. The Archive proxy and pollers, the CnC file, the loss report, the error log, the counters and
+  the driver's settings stay as they are.
 - `Aeron::is_driver_active` looks once and never waits, so you can call it in a loop before you create a client, which
   blocks while no driver runs. It no longer needs the `media-driver` feature, and it works where the driver's directory is
   read-only.

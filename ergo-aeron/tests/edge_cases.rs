@@ -178,7 +178,9 @@ fn text_that_cannot_be_used_does_not_borrow_an_earlier_error() {
     assert!(AeronUriStringBuilder::default().init_on_string(c"junk").is_err());
     let builder = AeronUriStringBuilder::ipc().unwrap();
     for error in [
+        #[cfg(feature = "internals")]
         Aeron::parse_size64(c"many").unwrap_err(),
+        #[cfg(feature = "internals")]
         Aeron::parse_duration_ns(c"soon").unwrap_err(),
         builder.put_str(c"alias", "a\0b").err().unwrap(),
         builder.remove_str("a\0b").unwrap_err(),

@@ -11,7 +11,7 @@ export RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings"
 cargo clean --doc
 # --workspace ignores member features, so ergo-aeron gets its own run with the docs.rs set
 cargo doc --workspace --no-deps --exclude ergo-aeron
-cargo doc -p ergo-aeron --no-deps --features archive,media-driver,test-loss
+cargo doc -p ergo-aeron --no-deps --features archive,media-driver,test-loss,internals
 
 # mdbook-mermaid writes the assets the book includes; they are not in git
 if [[ ! -f book/mermaid.min.js || ! -f book/mermaid-init.js ]]; then

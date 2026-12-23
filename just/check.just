@@ -1,7 +1,7 @@
 # Check compilation, formatting and Clippy warnings
 [group('check')]
 check:
-  cargo check --workspace
+  cargo check --workspace --all-targets
   cargo fmt --all -- --check
   cargo clippy --all-targets --all-features --all -- --deny warnings
   cargo clippy --workspace -- --deny warnings

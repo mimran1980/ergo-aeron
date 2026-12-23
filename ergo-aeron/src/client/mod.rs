@@ -203,7 +203,7 @@ mod initialization_tests;
 #[cfg(test)]
 mod panic_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "internals"))]
 mod aeron_version_tests {
     //! Tests for the C URI changes and builder options in Aeron 1.54.
 

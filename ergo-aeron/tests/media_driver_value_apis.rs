@@ -64,7 +64,7 @@ fn driver_time_settings_have_a_raw_and_a_duration_form() -> Result<(), AeronCErr
 }
 
 // On Windows the address is a union, which safe code cannot read
-#[cfg(unix)]
+#[cfg(all(unix, feature = "internals"))]
 #[test]
 fn scalar_alias_records_support_safe_value_operations() {
     let address = InAddr::new(0x1234).unwrap();

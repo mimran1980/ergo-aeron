@@ -25,7 +25,7 @@ else
 fi
 
 binaries=$(
-  "$CARGO" test --workspace --no-run --message-format=json |
+  "$CARGO" test --workspace --features ergo-aeron/internals --no-run --message-format=json |
     jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable'
 )
 [[ -n $binaries ]] || { echo "No test binaries found" >&2; exit 1; }

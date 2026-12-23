@@ -1,6 +1,7 @@
 //! Consumer tests for generated value APIs and stateless native calls.
 use ergo_aeron::*;
 
+#[cfg(feature = "internals")]
 #[test]
 fn initialized_headers_can_be_wrapped_and_copied_without_unsafe() {
     let native = bindings::aeron_frame_header_t {
@@ -62,15 +63,21 @@ fn mapped_file_copies_an_address_without_accessing_it() -> Result<(), AeronCErro
 }
 
 #[test]
+fn an_empty_mapped_file_is_usable_without_initialisation() {
+    assert!(AeronMappedFile::new_zeroed_on_stack().addr().is_null());
+}
+
+#[cfg(feature = "internals")]
+#[test]
 fn empty_native_records_are_usable_without_initialisation() -> Result<(), AeronCError> {
     let params = AeronUriParams::new_zeroed_on_stack();
     assert_eq!(params.length(), 0);
     assert_eq!(params.aeron_uri_get_int32(c"missing")?, None);
     assert!(AeronIdleStrategy::new_zeroed_on_heap().idle().is_none());
-    assert!(AeronMappedFile::new_zeroed_on_stack().addr().is_null());
     Ok(())
 }
 
+#[cfg(feature = "internals")]
 #[test]
 fn stateless_idle_calls_accept_unused_pointers() {
     let idle: [fn(*mut std::ffi::c_void, i32); 3] = [
@@ -93,6 +100,7 @@ fn connecting_to_a_directory_with_a_nul_is_an_error() {
     assert!(error.to_string().contains("NUL"), "{error}");
 }
 
+#[cfg(feature = "internals")]
 #[test]
 fn temporary_directory_text_borrows_the_caller_buffer() {
     fn temporary_directory(buffer: &mut [u8]) -> &str {

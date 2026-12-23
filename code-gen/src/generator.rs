@@ -1034,6 +1034,8 @@ pub struct CWrapper {
     pub skipped_methods: BTreeSet<String>,
     /// C functions that a hand-written method with another name replaces
     pub replaced_functions: BTreeSet<String>,
+    /// Those of its functions that Aeron keeps to itself (see `internals.rs`)
+    pub internal_functions: BTreeSet<String>,
     /// The media driver runs it (see `mark_driver_internals`)
     pub driver_internal: bool,
     /// The C struct is forward-declared only (bindgen's `_unused: [u8; 0]`), directly or via a
@@ -1737,7 +1739,8 @@ impl CWrapper {
                     && generic_types.is_empty()
                 {
                     let panics = !Self::track_caller_if_panics(&[&converter]).is_empty();
-                    ref_getters.push(Self::ref_getter(&fn_name, child, &method_docs, nullable_child, panics));
+                    let getter = Self::ref_getter(&fn_name, child, &method_docs, nullable_child, panics);
+                    ref_getters.push(self.gate_method(method, getter));
                 }
 
                 let call_log = Self::call_log(method, &arg_names, &ffi_call);
@@ -2078,6 +2081,7 @@ impl CWrapper {
                 } else {
                     __method_tokens
                 };
+                let tokens = self.gate_method(method, tokens);
                 // Unsafe methods state their own contract; the rest must not run on the
                 // conductor thread through a handle lent to a callback
                 let owner_thread_only = lent_to_conductor
@@ -2087,6 +2091,16 @@ impl CWrapper {
                 GeneratedMethod { tokens, owner_thread_only, retains_callback: owned_retained_handler.is_some() }
             })
             .collect()
+    }
+
+    /// Puts every form of this method behind the `internals` feature if its function is one of
+    /// Aeron's internals
+    fn gate_method(&self, method: &Method, forms: TokenStream) -> TokenStream {
+        if !self.internal_functions.contains(&method.fn_name) {
+            return forms;
+        }
+        let methods: syn::ItemImpl = syn::parse_quote! { impl Placeholder { #forms } };
+        crate::internals::gate(methods.items)
     }
 
     /// Whether the call sends a request to the Archive and waits for the answer. The other calls of
@@ -4162,6 +4176,8 @@ fn generate_debug_fields(
         .iter()
         .chain(methods)
         .filter_map(|item| match item {
+            // Not there without the `internals` feature
+            ImplItem::Fn(method) if method.attrs.iter().any(|attr| attr.path().is_ident("cfg")) => None,
             ImplItem::Fn(method) if method.sig.inputs.len() == 1 && method.sig.receiver().is_some() => {
                 let ident = &method.sig.ident;
                 if matches!(method.sig.safety, syn::Safety::Default) {
@@ -4245,7 +4261,12 @@ pub(crate) fn mark_driver_internals(driver: &mut CBinding, client: &CBinding) {
 /// Generate the driver against the same target's client. The driver headers also include the
 /// implementation of the agents, their queues and their callbacks. Only the public surface
 /// and the client need callable wrappers. Keep the full type graph for ownership analysis.
-pub fn generate_driver_wrappers(driver: &mut CBinding, client: &CBinding, filter: fn(&str) -> bool) -> TokenStream {
+pub fn generate_driver_wrappers(
+    driver: &mut CBinding,
+    client: &CBinding,
+    filter: fn(&str) -> bool,
+    api: &crate::Api,
+) -> TokenStream {
     let public = |name: &str| is_driver_public(name, client);
     mark_driver_internals(driver, client);
     // Some internal calls attach to a client type by their first argument. They
@@ -4282,7 +4303,7 @@ pub fn generate_driver_wrappers(driver: &mut CBinding, client: &CBinding, filter
             pointers.insert(arg.base_type().to_owned());
         }
     }
-    crate::generate_component(driver, filter, |name| {
+    let surface = |name: &str| {
         if public(name) {
             DriverSurface::Public
         } else if referenced.contains(name) {
@@ -4292,7 +4313,8 @@ pub fn generate_driver_wrappers(driver: &mut CBinding, client: &CBinding, filter
         } else {
             DriverSurface::AllocationTests
         }
-    })
+    };
+    crate::generate_component(driver, filter, surface, api)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5074,6 +5096,7 @@ pub(crate) fn generate_wrapper(
         if include_aeron_client_registering_resource_t {
             code.push_str(
                 "
+                #[allow(dead_code)] // its wrapper can be behind a feature
                 type aeron_client_registering_resource_t = aeron_client_registering_resource_stct;
 ",
             );
@@ -5861,9 +5884,8 @@ mod tests {
         let dir = directory("x86_64-unknown-linux-gnu");
         let client = crate::parse_bindings(&dir.join("client.rs"));
         let mut driver = crate::parse_bindings(&dir.join("media_driver.rs"));
-        let generated = generate_driver_wrappers(&mut driver, &client, |name| {
-            !name.starts_with("aeron_") && !name.contains("pthread") && !name.contains("_t_")
-        });
+        let platform = |name: &str| !name.starts_with("aeron_") && !name.contains("pthread") && !name.contains("_t_");
+        let generated = generate_driver_wrappers(&mut driver, &client, platform, &Default::default());
         let file = syn::parse2::<syn::File>(generated)?;
         let records: BTreeSet<_> = file
             .items

@@ -621,7 +621,12 @@ fn a_missing_uri_parameter_is_none_and_not_an_empty_or_zero_value() -> Result<()
     );
     // SAFETY: nothing changes the builder while the text is read.
     assert_eq!(unsafe { builder.param(c"tags") }, None);
+    Ok(())
+}
 
+#[cfg(feature = "internals")]
+#[test]
+fn a_missing_parameter_of_a_parsed_uri_is_none() -> Result<(), AeronCError> {
     let mut entries = [
         (c"zero", c"0"),
         (c"no", c"false"),

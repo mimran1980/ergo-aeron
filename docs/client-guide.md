@@ -212,7 +212,15 @@ when you add the stream.
 - A time setting has two forms. `linger_timeout` takes a `Duration`, and `linger_timeout_ns` takes Aeron's number.
 - `param_owned(key)` reads a setting back. It is `None` if the setting is not there.
 
-To read a channel that you got from elsewhere, call `parse` on `AeronUri::new_zeroed_on_heap()`.
+The same builder reads a channel that you got from elsewhere, such as a configuration file. Text that is not a channel
+is an error:
+
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:read_channel}}
+```
+
+A channel for a spy keeps its `aeron-spy:` prefix, so `build()` returns the same channel. `init_on_string(channel)` reads
+one into a builder that you have already.
 
 ## Text without hidden allocations
 

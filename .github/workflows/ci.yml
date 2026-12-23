@@ -693,7 +693,9 @@ jobs:
         run: just test-doc
       - name: ARM ownership and lifetime contracts
         if: matrix.os == 'ubuntu-22.04-arm'
-        run: cargo test -p ergo-aeron --doc
+        run: |
+          cargo test -p ergo-aeron --doc
+          cargo test -p ergo-aeron --features internals --doc ownership_contracts
       - name: Instructions against the C API
         if: runner.os == 'Linux'
         run: |

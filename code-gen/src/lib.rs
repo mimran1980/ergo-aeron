@@ -13,6 +13,7 @@ mod common;
 mod constant_enums;
 mod convenience;
 mod generator;
+mod internals;
 pub mod merge;
 mod native_enums;
 mod native_types;
@@ -26,6 +27,7 @@ pub use arg_classifier::*;
 pub use c_facts::unwinding_names;
 pub use common::*;
 pub use generator::*;
+pub use internals::Api;
 pub use native_types::NativeTypeMetadata;
 pub use parser::*;
 
@@ -112,8 +114,8 @@ pub fn native_enum_impls(bindings: &CBinding) -> String {
 
 /// Generate the current Rust wrappers from parsed, target-specific C bindings.
 /// This does not run bindgen, rustfmt, or any native build tools.
-pub fn generate_wrappers(bindings: &mut CBinding, wrapper_type_filter: fn(&str) -> bool) -> TokenStream {
-    generate_component(bindings, wrapper_type_filter, |_| DriverSurface::Public)
+pub fn generate_wrappers(bindings: &mut CBinding, wrapper_type_filter: fn(&str) -> bool, api: &Api) -> TokenStream {
+    generate_component(bindings, wrapper_type_filter, |_| DriverSurface::Public, api)
 }
 
 /// Keep platform records used by callable wrappers and callbacks, including nested
@@ -148,44 +150,66 @@ fn public_records(bindings: &CBinding, surface: impl Fn(&str) -> DriverSurface) 
 }
 
 /// Methods need the callback signatures first, but the callback definitions come last.
-fn render_handlers(bindings: &mut CBinding) -> TokenStream {
+fn render_handlers(bindings: &mut CBinding, internal: &BTreeSet<String>) -> TokenStream {
     let mut handlers = bindings.handlers.clone();
     let mut stream = TokenStream::new();
     for handler in &mut handlers {
-        stream.extend(generate_handlers(handler, bindings));
+        let is_internal = internal.contains(&handler.type_name);
+        stream.extend(gate_items(is_internal, generate_handlers(handler, bindings)));
     }
     bindings.handlers = handlers;
     stream
+}
+
+/// Puts the items behind the `internals` feature if they belong to one of Aeron's internals
+fn gate_items(is_internal: bool, items: TokenStream) -> TokenStream {
+    if !is_internal {
+        return items;
+    }
+    let file: syn::File = syn::parse2(items).expect("the generated items parse");
+    let is_empty =
+        |item: &syn::Item| matches!(item, syn::Item::Impl(item) if item.trait_.is_none() && item.items.is_empty());
+    internals::gate(file.items.into_iter().filter(|item| !is_empty(item)))
 }
 
 fn generate_component(
     bindings: &mut CBinding,
     wrapper_type_filter: fn(&str) -> bool,
     surface: impl Fn(&str) -> DriverSurface,
+    api: &Api,
 ) -> TokenStream {
     remove_unwrapped_types(bindings);
-    let handlers = render_handlers(bindings);
+    let internal = api.internal_types(bindings, |name| surface(name) == DriverSurface::Public);
+    for wrapper in bindings.wrappers.values_mut() {
+        let functions = wrapper.methods.iter().map(|method| &method.fn_name);
+        wrapper.internal_functions = functions.filter(|name| !api.has_function(name)).cloned().collect();
+    }
+    let handlers = render_handlers(bindings, &internal);
 
     // Preserve the full native graph for field layout and ownership analysis.
     let used = public_records(bindings, &surface);
     let mut stream = TokenStream::new();
-    for (p, wrapper) in bindings
+    let mut needs_common_code = true;
+    for wrapper in bindings
         .wrappers
         .values()
         .filter(|wrapper| wrapper_type_filter(&wrapper.type_name))
         .filter(|wrapper| family::is_aeron(&wrapper.type_name) || used.contains(&wrapper.type_name))
-        .enumerate()
     {
-        stream.extend(generate_wrapper(
+        let is_internal = internal.contains(&wrapper.type_name);
+        let include_common_code = needs_common_code && !is_internal;
+        needs_common_code &= is_internal;
+        let items = generate_wrapper(
             &surface,
             wrapper,
             &bindings.wrappers,
-            p == 0,
+            include_common_code,
             false,
             true,
             &bindings.handlers,
             &bindings.constants,
-        ));
+        );
+        stream.extend(gate_items(is_internal, items));
     }
     stream.extend(convenience::system_counter_enum(&bindings.constants));
     stream.extend(constant_enums::generate(&bindings.constants));
@@ -364,7 +388,7 @@ mod tests {
         let driver = file == "media_driver.rs";
         let mut stream = TokenStream::new();
         crate::remove_unwrapped_types(&mut bindings);
-        let handlers = crate::render_handlers(&mut bindings);
+        let handlers = crate::render_handlers(&mut bindings, &Default::default());
         for (p, w) in bindings
             .wrappers
             .values()
@@ -420,12 +444,17 @@ mod tests {
         ];
         let handwritten = files.len();
         for mut bindings in [client(), archive()] {
-            files.push(syn::parse2(crate::generate_wrappers(&mut bindings, family::is_aeron))?);
+            files.push(syn::parse2(crate::generate_wrappers(
+                &mut bindings,
+                family::is_aeron,
+                &Default::default(),
+            ))?);
         }
         files.push(syn::parse2(crate::generate_driver_wrappers(
             &mut driver(),
             &client(),
             |name| !name.contains("pthread") && !name.contains("_t_"),
+            &Default::default(),
         ))?);
 
         // type name -> method name -> (is unsafe, returns text)
@@ -518,7 +547,7 @@ mod tests {
         if running_under_valgrind() {
             return;
         }
-        let stream = crate::render_handlers(&mut client());
+        let stream = crate::render_handlers(&mut client(), &Default::default());
         let file: syn::File = syn::parse2(stream).expect("generated handlers parse");
         let custom = syn::parse_file(CUSTOM_AERON_CODE).expect("the custom code parses");
         // (abi, body tokens) of the fn with this exact name
@@ -584,7 +613,7 @@ mod tests {
     #[test]
     #[cfg(not(target_os = "windows"))]
     fn descriptor_pollers_use_retained_callback_generation() {
-        let generated = crate::generate_wrappers(&mut archive(), family::is_aeron);
+        let generated = crate::generate_wrappers(&mut archive(), family::is_aeron, &Default::default());
         let generated = format_with_rustfmt(&generated.to_string()).unwrap();
         let custom = crate::CUSTOM_ARCHIVE_CODE;
         for poller in [

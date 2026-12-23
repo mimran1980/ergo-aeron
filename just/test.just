@@ -4,7 +4,8 @@ test: test-default test-generators test-doc test-all-features
 
 [group('test')]
 test-default:
-  cargo test --workspace --exclude ergo-aeron-code-gen --exclude ergo-aeron-regen --all-targets -- --nocapture
+  cargo test --workspace --exclude ergo-aeron-code-gen --exclude ergo-aeron-regen --all-targets \
+    --features ergo-aeron/internals -- --nocapture
 
 [group('test')]
 test-generators:
@@ -13,6 +14,7 @@ test-generators:
 [group('test')]
 test-doc:
   cargo test --workspace --doc -- --nocapture
+  cargo test -p ergo-aeron --features internals --doc ownership_contracts -- --nocapture
 
 [group('test')]
 test-all-features:
@@ -20,7 +22,7 @@ test-all-features:
 
 [group('test')]
 test-strict:
-  cargo test -p ergo-aeron --features strict-lifecycle --lib -- --nocapture
+  cargo test -p ergo-aeron --features strict-lifecycle,internals --lib -- --nocapture
 
 [group('test')]
 test-lto:
@@ -29,7 +31,7 @@ test-lto:
   llvm=$(rustc -vV | sed -n 's/^LLVM version: \([0-9]*\).*/\1/p')
   export CC=clang-$llvm ERGO_AERON_SYS_C_MARCH=native
   lto="-Ctarget-cpu=native -Clinker-plugin-lto -Clinker=clang-$llvm -Clink-arg=-fuse-ld=lld-$llvm"
-  RUSTFLAGS="$lto" cargo test -p ergo-aeron --lib -- --nocapture
+  RUSTFLAGS="$lto" cargo test -p ergo-aeron --features internals --lib -- --nocapture
   # The C call should disappear only when the linker can inline it into Rust.
   build=(cargo build --release --manifest-path scripts/lto-probe/Cargo.toml)
   probe="${CARGO_TARGET_DIR:-scripts/lto-probe/target}/release/lto-probe"
@@ -52,7 +54,7 @@ test-fast:
   skips=()
   while read -r name; do skips+=(--skip "$name"); done < <(grep -v '^#' scripts/test-fast-skips.txt)
   cargo test --workspace --exclude ergo-aeron --features ergo-aeron-sys/archive,ergo-aeron-sys/media-driver -- --nocapture
-  cargo test -p ergo-aeron --tests -- --nocapture "${skips[@]}"
+  cargo test -p ergo-aeron --features internals --tests -- --nocapture "${skips[@]}"
   cargo test -p ergo-aeron --features media-driver --example hugepages -- --nocapture
   cargo test -p ergo-aeron --doc -- "${skips[@]}"
 
@@ -61,7 +63,7 @@ test-fast:
 # Run tests with nextest, run benches with Cargo and list the 25 slowest tests
 [group('test')]
 test-nextest:
-  cargo nextest run --profile ci --workspace --lib --bins --tests --examples
+  cargo nextest run --profile ci --workspace --features ergo-aeron/internals --lib --bins --tests --examples
   cargo test --workspace --benches -- --nocapture
   bash scripts/nextest-timings.sh target/nextest/ci/junit.xml
 
@@ -74,7 +76,7 @@ test-debug-c:
   set -euo pipefail
   export ERGO_AERON_SYS_C_DEBUG=1
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target/debug-c}"
-  cargo test -p ergo-aeron --lib --tests -- --nocapture
+  cargo test -p ergo-aeron --features internals --lib --tests -- --nocapture
   for cache in "$CARGO_TARGET_DIR"/debug/build/ergo-aeron-sys-*/out/build/CMakeCache.txt; do
     grep -qx 'CMAKE_BUILD_TYPE:STRING=Debug' "$cache" || { echo "$cache is missing or not Debug" >&2; exit 1; }
   done

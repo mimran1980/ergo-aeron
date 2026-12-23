@@ -103,7 +103,8 @@ impl ManualAeronDriver {
         if naming != aeron_thread_naming_t::AERON_THREAD_NAMING_NEW {
             return Ok(());
         }
-        Aeron::thread_set_name(role).map(|_| ())
+        // SAFETY: C only reads the name.
+        AeronCError::check_status(unsafe { aeron_thread_set_name(role.as_ptr()) }).map(|_| ())
     }
 
     /// Stops the driver, as a drop does, and returns the failure if it could not close.
@@ -195,6 +196,7 @@ impl Drop for EmbeddedMediaDriver {
 }
 
 impl Aeron {
+    #[cfg(feature = "internals")]
     #[doc(alias = "aeron_bind")]
     #[inline]
     pub fn socket_bind(fd: aeron_socket_t, address: &Sockaddr) -> Result<i32, AeronCError> {
@@ -717,6 +719,7 @@ mod tests {
         assert_eq!(seen, [(0, 7, b"abc".to_vec()), (1, 8, b"de".to_vec())]);
     }
 
+    #[cfg(feature = "internals")]
     #[test]
     fn ipv4_prefix_comparison_uses_both_addresses() {
         let address = |octets: [u8; 4]| {
@@ -739,6 +742,7 @@ mod tests {
 
     /// `getifaddrs` leaves some records' netmask null (most `utun` and `awdl` interfaces on
     /// macOS); the handler gets those as `None` instead of a null reference
+    #[cfg(feature = "internals")]
     #[test]
     fn interface_lookup_passes_a_missing_netmask_as_none() -> Result<(), Box<dyn std::error::Error>> {
         #[derive(Default)]
@@ -802,6 +806,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "internals")]
     #[test]
     fn invalid_ip_prefixes_are_rejected_before_calling_native_code() {
         let ipv4 = InAddr::new_zeroed_on_heap();
@@ -916,7 +921,7 @@ mod tests {
         crate::assert_bundled_aeron_version();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "internals"))]
     #[test]
     fn socket_bindings_match_the_native_library() {
         let address = SockaddrStorage::new_zeroed_on_heap();

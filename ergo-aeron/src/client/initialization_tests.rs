@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(feature = "internals")]
 #[test]
 fn debug_preserves_plain_fields() {
     let header = AeronFrameHeader::new(4096, 7, 0xc0, 3).unwrap();
@@ -61,6 +62,7 @@ fn counter_callback_checks_native_label_utf8() {
     }
 }
 
+#[cfg(feature = "internals")]
 #[test]
 fn clone_struct_copies_fields_into_independent_stable_storage() {
     let native = aeron_frame_header_t {

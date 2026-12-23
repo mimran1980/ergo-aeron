@@ -254,19 +254,35 @@ fn parsed_component(
 /// The C functions that the `.c` files under `dirs` of the Aeron tree define, as opposed to
 /// declare or call.
 fn defined_functions(repo: &Path, dirs: &[&str]) -> std::io::Result<BTreeSet<String>> {
-    let mut defined = BTreeSet::new();
-    let mut pending: Vec<PathBuf> = dirs.iter().map(|dir| repo.join(AERON).join(dir)).collect();
+    let sources = files_with(repo, dirs, "c")?;
+    Ok(sources.iter().flat_map(|(_, text)| c_definitions(text)).collect())
+}
+
+/// Aeron's headers: the path of each in the Aeron tree, with `/` on every host, and its text.
+fn headers(repo: &Path) -> std::io::Result<Vec<(String, String)>> {
+    let dirs = WRAPPER_INPUTS.map(|input| input.sources[0]);
+    let headers = files_with(repo, &dirs, "h")?.into_iter();
+    let headers = headers.map(|(path, text)| (path.to_string_lossy().replace('\\', "/"), text));
+    Ok(headers.collect())
+}
+
+/// The files under `dirs` of the Aeron tree with this extension: their paths in the tree and texts.
+fn files_with(repo: &Path, dirs: &[&str], extension: &str) -> std::io::Result<Vec<(PathBuf, String)>> {
+    let aeron = repo.join(AERON);
+    let mut files = Vec::new();
+    let mut pending: Vec<PathBuf> = dirs.iter().map(|dir| aeron.join(dir)).collect();
     while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
             if path.is_dir() {
                 pending.push(path);
-            } else if path.extension().is_some_and(|e| e == "c") {
-                defined.extend(c_definitions(&fs::read_to_string(&path)?));
+            } else if path.extension().is_some_and(|e| e == extension) {
+                let text = fs::read_to_string(&path)?;
+                files.push((path.strip_prefix(&aeron).unwrap_or(&path).to_owned(), text));
             }
         }
     }
-    Ok(defined)
+    Ok(files)
 }
 
 /// The functions C source in Aeron's style defines: the name on an unindented line, its
@@ -296,6 +312,12 @@ fn c_definitions(source: &str) -> Vec<String> {
 
 /// Each generated wrapper file's path under [`GENERATED`] and its formatted text.
 fn wrapper_files(repo: &Path) -> Result<Vec<(PathBuf, String)>, Box<dyn std::error::Error>> {
+    let headers = headers(repo)?;
+    let missing = ergo_aeron_code_gen::Api::missing_headers(&headers);
+    if !missing.is_empty() {
+        return Err(format!("Aeron has no header {missing:?} any more: update code-gen/src/internals.rs").into());
+    }
+    let api = ergo_aeron_code_gen::Api::new(&headers);
     let mut inputs = Vec::new();
     for target in &targets(repo)? {
         let mut files = Vec::with_capacity(WRAPPER_INPUTS.len());
@@ -306,15 +328,20 @@ fn wrapper_files(repo: &Path) -> Result<Vec<(PathBuf, String)>, Box<dyn std::err
         for (input, tokens) in [
             (
                 client,
-                ergo_aeron_code_gen::generate_wrappers(&mut client_bindings, client.filter),
+                ergo_aeron_code_gen::generate_wrappers(&mut client_bindings, client.filter, &api),
             ),
             (
                 archive,
-                ergo_aeron_code_gen::generate_wrappers(&mut archive_bindings, archive.filter),
+                ergo_aeron_code_gen::generate_wrappers(&mut archive_bindings, archive.filter, &api),
             ),
             (
                 driver,
-                ergo_aeron_code_gen::generate_driver_wrappers(&mut driver_bindings, &client_bindings, driver.filter),
+                ergo_aeron_code_gen::generate_driver_wrappers(
+                    &mut driver_bindings,
+                    &client_bindings,
+                    driver.filter,
+                    &api,
+                ),
             ),
         ] {
             files.push(

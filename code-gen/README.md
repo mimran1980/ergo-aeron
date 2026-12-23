@@ -22,6 +22,11 @@ The driver bindings include the agents and queues used by Aeron's C threads.
 stay opaque. The generator retains the type graph for ownership checks and
 generates allocation tests even for records with no public methods.
 
+Wrappers of C functions and types that Aeron does not declare in its public headers get
+`#[cfg(feature = "internals")]`. `internals.rs` names the public headers, and the other headers
+whose wrappers every program gets, each with its reason. Aeron's headers decide the rest, so a new
+version needs no list. Hand-written code must build without the feature.
+
 Storage is selected through a sealed type parameter. New native resource types
 stay local until their thread-safety contracts have been reviewed.
 See the [client guide](https://github.com/mimran1980/ergo-aeron/blob/main/docs/client-guide.md)

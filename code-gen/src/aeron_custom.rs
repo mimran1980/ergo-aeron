@@ -1128,6 +1128,7 @@ impl<S: ResourceStorage<aeron_cnc_metadata_t>> AeronCncMetadata<S> {
     }
 }
 
+#[cfg(feature = "internals")]
 impl<S: ResourceStorage<aeron_uri_params_t>> AeronUriParams<S> {
     /// A parameter that holds a time, such as `5s`, or `None` when the URI does not have it.
     ///
@@ -1525,6 +1526,7 @@ impl AeronSubscription {
 
 }
 
+#[cfg(feature = "internals")]
 impl AeronUri<CResource<aeron_uri_t>> {
     /// Parse the first `uri_length` bytes of a channel URI.
     ///

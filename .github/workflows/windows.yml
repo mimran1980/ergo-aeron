@@ -146,7 +146,7 @@ jobs:
       - name: Test
         run: >-
           cargo test --workspace --exclude ergo-aeron-code-gen --exclude ergo-aeron-regen
-          --all-targets --no-fail-fast -- --nocapture
+          --all-targets --features ergo-aeron/internals --no-fail-fast -- --nocapture
       # Elsewhere an undeclared function fails the build, because C then takes a returned pointer for
       # an int. Aeron's Windows code calls these without a declaration, and none returns a pointer.
       - name: Undeclared C functions
@@ -160,4 +160,6 @@ jobs:
         run: cargo clippy --all-targets --all-features -p ergo-aeron -p ergo-aeron-sys -p ergo-aeron-driver -- --deny warnings
       - name: Doctests
         if: always()
-        run: cargo test -p ergo-aeron --doc
+        run: |
+          cargo test -p ergo-aeron --doc
+          cargo test -p ergo-aeron --features internals --doc ownership_contracts

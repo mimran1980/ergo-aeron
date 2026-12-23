@@ -161,6 +161,7 @@ next to nothing for it.
 | `client` (default) | Publications, subscriptions, counters and channels |
 | `archive` | Recording, replay, replication and persistent subscriptions |
 | `media-driver` | A media driver inside your program, and Rust extensions for it |
+| `internals` | Methods for C functions that Aeron keeps to itself, such as those for sockets, files, URI parsing and threads. Aeron can change them in any version. If the compiler cannot find a method that the [API documentation](https://docs.rs/ergo-aeron) has, enable this |
 | `vendored` | Aeron compiled from its source, which is in the crate |
 | `test-loss` | Packet loss that you control, for tests. Needs a C compiler |
 | `strict-lifecycle` | For tests: a panic when you forget an explicit close |
