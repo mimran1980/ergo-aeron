@@ -514,9 +514,18 @@ impl AeronArchivePersistentSubscription {
             // The message lives in the subscription and is copied before any other call
             message.push_str(&unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy());
         }
+        if code == 0 && message.is_empty() {
+            message.push_str(LIVE_PAST_RECORDING.1);
+            code = LIVE_PAST_RECORDING.0;
+        }
         Some(code)
     }
 }
+
+/// The reason for a failed persistent subscription when C stores none (code 0 and no text). That
+/// happens when the recording stopped and the live stream went on. C tells only the listener, with
+/// `EINVAL`.
+const LIVE_PAST_RECORDING: (i32, &str) = (22, "the live stream went past the end of the recording");
 
 /// Closes a replay merge, also when its driver has died.
 ///

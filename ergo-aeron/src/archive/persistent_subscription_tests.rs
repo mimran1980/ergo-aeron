@@ -1489,4 +1489,56 @@ mod tests {
         assert_eq!(outage.events.joined.get(), 1);
         Ok(())
     }
+
+    /// An Archive that stops recording while the publisher goes on, for example after a crash or
+    /// with a full disk, leaves a recording that ends before the live stream. C tells the listener
+    /// why the subscription fails, and stores no reason.
+    #[test]
+    #[serial]
+    fn a_recording_that_ends_before_the_live_stream_gives_a_failure_reason() -> Result<(), Box<dyn Error>> {
+        crate::skip_unless_java!();
+        let (aeron, archive_context, _process, _errors) = start_aeron_archive_with_config("ps_no_reason", 9900)?;
+        let archive = archive_context.connect(valgrind_timeout(30))?;
+        let channel = LIVE_CHANNEL.into_c_string();
+        let recording_request = archive.start_recording(&channel, 3121, SourceLocation::Local, AutoStop::Enabled)?;
+        let publication = aeron.add_exclusive_publication(&channel, 3121, valgrind_timeout(30))?;
+        let live = aeron.add_subscription(&channel, 3121, valgrind_timeout(30))?;
+        let recording_id = recording_of(&aeron, &archive, publication.session_id())?;
+        for number in 0..10 {
+            publish(&publication, &numbered(number));
+        }
+        wait_recorded(&archive, recording_id, publication.position());
+        archive.stop_recording_subscription(recording_request)?;
+        wait_stopped(&archive, recording_id, publication.position());
+        for number in 10..20 {
+            publish(&publication, &numbered(number));
+            live.poll_fragments(|_, _| {}, 10)?;
+        }
+
+        let ps = PersistentSubscriptionBuilder::new_with_aeron(&archive_context, &aeron)?
+            .recording_id(recording_id)
+            .live_channel(LIVE_CHANNEL)?
+            .live_stream_id(3121)
+            .replay_channel("aeron:udp?endpoint=localhost:0")?
+            .replay_stream_id(3122)
+            .start_position(StartPosition::Beginning)
+            .build()?;
+        wait_for("the subscription to fail", || {
+            ps.poll_messages(|_, _| {}, 100).unwrap();
+            live.poll_fragments(|_, _| {}, 10).unwrap();
+            ps.has_failed().then_some(())
+        });
+        let (code, reason) = ps.get_failure_reason_owned().ok_or("missing terminal failure")?;
+        // Ours, or the text that Aeron gives only to the listener so far
+        let known = [
+            "the live stream went past the end of the recording",
+            "which is earlier than last observed live position",
+        ];
+        assert!(
+            code == 22 && known.iter().any(|text| reason.contains(text)),
+            "{code} {reason:?}"
+        );
+        assert_eq!(ps.with_failure_reason(|text| text == reason), Some((22, true)));
+        Ok(())
+    }
 }

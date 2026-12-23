@@ -1067,7 +1067,8 @@ impl AeronArchivePersistentSubscription {
         };
         // SAFETY: on failure C returns a NUL-terminated message in the subscription.
         // The caller keeps that subscription open for the borrow.
-        failed.then(|| (code, unsafe { native_text_from_ptr(message) }))
+        let reason = failed.then(|| (code, unsafe { native_text_from_ptr(message) }))?;
+        Some(if reason == (0, "") { LIVE_PAST_RECORDING } else { reason })
     }
 }
 

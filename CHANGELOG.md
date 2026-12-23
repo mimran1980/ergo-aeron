@@ -13,6 +13,8 @@
 
 - `publication.get_archive_position()` and `get_archive_position_with` check the stream too. They returned another stream's
   position if both streams had the same session ID. If two channels match, they return an error.
+- A persistent subscription always gives a failure reason. It gave code 0 and no text when its recording had stopped
+  while the live stream went on.
 
 ## 0.1.0+aeron.1.54.4 - 2026-12-23
 
