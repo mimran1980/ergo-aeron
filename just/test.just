@@ -29,13 +29,15 @@ test-lto:
   #!/usr/bin/env bash
   set -euo pipefail
   llvm=$(rustc -vV | sed -n 's/^LLVM version: \([0-9]*\).*/\1/p')
-  export CC=clang-$llvm ERGO_AERON_SYS_C_MARCH=native
-  lto="-Ctarget-cpu=native -Clinker-plugin-lto -Clinker=clang-$llvm -Clink-arg=-fuse-ld=lld-$llvm"
+  export CC=clang-$llvm
+  # A named CPU, as docs/cross-language-lto.md says. With `native`, Clang and rustc can disagree about a new one
+  case $(uname -m) in x86_64) cpu=x86-64-v3 ;; *) cpu=neoverse-n1 ;; esac
+  lto="-Ctarget-cpu=$cpu -Clinker-plugin-lto -Clinker=clang-$llvm -Clink-arg=-fuse-ld=lld-$llvm"
   RUSTFLAGS="$lto" cargo test -p ergo-aeron --features internals --lib -- --nocapture
   # The C call should disappear only when the linker can inline it into Rust.
   build=(cargo build --release --manifest-path scripts/lto-probe/Cargo.toml)
   probe="${CARGO_TARGET_DIR:-scripts/lto-probe/target}/release/lto-probe"
-  RUSTFLAGS=-Ctarget-cpu=native "${build[@]}"
+  RUSTFLAGS=-Ctarget-cpu=$cpu "${build[@]}"
   nm "$probe" | grep ' aeron_buffer_claim_abort$'
   RUSTFLAGS="$lto" "${build[@]}"
   symbols=$(nm "$probe")
