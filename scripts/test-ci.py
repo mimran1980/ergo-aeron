@@ -86,6 +86,13 @@ echo "test result: ok. 1 passed; 0 failed;"
         self.rules("guards", {"ergo-aeron/src/client/new.rs": "// AtomicBool in a comment\nfn offer() {}\n"}, None)
         self.rules("guards", {"ergo-aeron/src/client/new.rs": "struct Context { frozen: AtomicBool }\n"}, "client/new.rs")
 
+    def test_ci_rule(self):
+        workflow = ".github/workflows/ci.yml"
+        self.rules("ci", {workflow: f"runs-on: macos-26\n- uses: a/b@{'0' * 40} # v1\n- uses: ./local\n"}, None)
+        for line, bad in [("runs-on: macos-latest", "runner's version"), ("- run: ./gradlew jar", "published jar"),
+                          ("- uses: a/b@v4", "full commit")]:
+            self.rules("ci", {workflow: line + "\n"}, bad)
+
 
 if __name__ == "__main__":
     unittest.main()
