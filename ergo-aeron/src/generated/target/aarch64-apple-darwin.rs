@@ -25,6 +25,77 @@ impl<'a, S: ResourceStorage<ifaddrs>> Ref<'a, Ifaddrs<S>> {
     }
 }
 #[cfg(feature = "media-driver")]
+unsafe impl NativeResource for in6_addr {
+    type Policy = LocalResource;
+    type Pointer = ReloadPointer;
+}
+#[cfg(feature = "media-driver")]
+#[cfg(test)]
+mod in6_addr_allocation_tests {
+    use super::*;
+    use serial_test::file_serial;
+    #[test]
+    #[file_serial(global)]
+    fn test_new_on_stack() {
+        crate::test_alloc::check_constructor(|| In6Addr::new_zeroed_on_stack());
+    }
+}
+#[cfg(feature = "media-driver")]
+impl InAddr<CResource<in_addr>> {
+    #[inline]
+    pub fn new(s_addr: in_addr_t) -> Result<Self, AeronCError> {
+        let value = in_addr { s_addr: s_addr.into() };
+        let result = Self {
+            inner: CResource::owned_value(value).into(),
+        };
+        Ok(result)
+    }
+}
+#[cfg(feature = "media-driver")]
+impl<S: ResourceStorage<in_addr>> InAddr<S> {
+    #[inline]
+    #[must_use]
+    pub fn s_addr(&self) -> in_addr_t {
+        unsafe { self.get_inner_ref() }.s_addr.into()
+    }
+}
+#[cfg(feature = "media-driver")]
+impl<S: ResourceStorage<iovec>> core::fmt::Debug for Iovec<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.inner.get().is_null() {
+            return f.debug_struct(stringify!(Iovec)).field("inner", &"null").finish();
+        }
+        f.debug_struct(stringify!(Iovec))
+            .field("inner", &self.inner)
+            .field("iov_len", &self.iov_len())
+            .finish()
+    }
+}
+#[cfg(feature = "media-driver")]
+impl Iovec<CResource<iovec>> {
+    #[inline]
+    #[doc = r" # Safety"]
+    #[doc = "Keep every pointer target live, aligned and valid for its full declared length through cleanup because the struct stores addresses without retaining their owners."]
+    pub unsafe fn new(iov_base: *mut ::std::os::raw::c_void, iov_len: usize) -> Result<Self, AeronCError> {
+        let value = iovec {
+            iov_base: iov_base.into(),
+            iov_len: iov_len.into(),
+        };
+        let result = Self {
+            inner: CResource::owned_value(value).into(),
+        };
+        Ok(result)
+    }
+}
+#[cfg(feature = "media-driver")]
+impl<S: ResourceStorage<iovec>> Iovec<S> {
+    #[inline]
+    #[must_use]
+    pub fn iov_len(&self) -> usize {
+        unsafe { self.get_inner_ref() }.iov_len.into()
+    }
+}
+#[cfg(feature = "media-driver")]
 unsafe impl NativeResource for msghdr {
     type Policy = LocalResource;
     type Pointer = CachedPointer<Self>;
@@ -75,6 +146,11 @@ impl Msghdr<CResource<msghdr>> {
 impl<S: ResourceStorage<msghdr>> Msghdr<S> {
     #[inline]
     #[must_use]
+    pub fn msg_namelen(&self) -> socklen_t {
+        unsafe { self.get_inner_ref() }.msg_namelen.into()
+    }
+    #[inline]
+    #[must_use]
     pub fn msg_iovlen(&self) -> ::std::os::raw::c_int {
         unsafe { self.get_inner_ref() }.msg_iovlen.into()
     }
@@ -82,6 +158,11 @@ impl<S: ResourceStorage<msghdr>> Msghdr<S> {
     #[must_use]
     pub fn msg_controllen(&self) -> socklen_t {
         unsafe { self.get_inner_ref() }.msg_controllen.into()
+    }
+    #[inline]
+    #[must_use]
+    pub fn msg_flags(&self) -> ::std::os::raw::c_int {
+        unsafe { self.get_inner_ref() }.msg_flags.into()
     }
     #[doc = r" Copies the underlying struct into a new heap allocation"]
     #[doc = r""]
@@ -95,6 +176,55 @@ impl<S: ResourceStorage<msghdr>> Msghdr<S> {
     pub unsafe fn clone_struct(&self) -> Msghdr<CResource<msghdr>> {
         let value = *self.get_inner_ref();
         Msghdr::from_resource(CResource::owned_value(value))
+    }
+}
+#[cfg(feature = "media-driver")]
+impl<S: ResourceStorage<pollfd>> core::fmt::Debug for Pollfd<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.inner.get().is_null() {
+            return f.debug_struct(stringify!(Pollfd)).field("inner", &"null").finish();
+        }
+        f.debug_struct(stringify!(Pollfd))
+            .field("inner", &self.inner)
+            .field("fd", &self.fd())
+            .finish()
+    }
+}
+#[cfg(feature = "media-driver")]
+impl Pollfd<CResource<pollfd>> {
+    #[inline]
+    pub fn new(
+        fd: ::std::os::raw::c_int,
+        events: ::std::os::raw::c_short,
+        revents: ::std::os::raw::c_short,
+    ) -> Result<Self, AeronCError> {
+        let value = pollfd {
+            fd: fd.into(),
+            events: events.into(),
+            revents: revents.into(),
+        };
+        let result = Self {
+            inner: CResource::owned_value(value).into(),
+        };
+        Ok(result)
+    }
+}
+#[cfg(feature = "media-driver")]
+impl<S: ResourceStorage<pollfd>> Pollfd<S> {
+    #[inline]
+    #[must_use]
+    pub fn fd(&self) -> ::std::os::raw::c_int {
+        unsafe { self.get_inner_ref() }.fd.into()
+    }
+    #[inline]
+    #[must_use]
+    pub fn events(&self) -> ::std::os::raw::c_short {
+        unsafe { self.get_inner_ref() }.events.into()
+    }
+    #[inline]
+    #[must_use]
+    pub fn revents(&self) -> ::std::os::raw::c_short {
+        unsafe { self.get_inner_ref() }.revents.into()
     }
 }
 #[cfg(feature = "media-driver")]
@@ -123,6 +253,16 @@ impl<S: ResourceStorage<sockaddr>> Sockaddr<S> {
     pub fn sa_len(&self) -> __uint8_t {
         unsafe { self.get_inner_ref() }.sa_len.into()
     }
+    #[inline]
+    #[must_use]
+    pub fn sa_family(&self) -> sa_family_t {
+        unsafe { self.get_inner_ref() }.sa_family.into()
+    }
+    #[inline]
+    #[must_use]
+    pub fn sa_data(&self) -> [::std::os::raw::c_char; 14usize] {
+        unsafe { self.get_inner_ref() }.sa_data.into()
+    }
 }
 #[cfg(feature = "media-driver")]
 impl<S: ResourceStorage<sockaddr_storage>> SockaddrStorage<S> {
@@ -130,6 +270,11 @@ impl<S: ResourceStorage<sockaddr_storage>> SockaddrStorage<S> {
     #[must_use]
     pub fn ss_len(&self) -> __uint8_t {
         unsafe { self.get_inner_ref() }.ss_len.into()
+    }
+    #[inline]
+    #[must_use]
+    pub fn ss_family(&self) -> sa_family_t {
+        unsafe { self.get_inner_ref() }.ss_family.into()
     }
 }
 #[cfg(feature = "media-driver")]

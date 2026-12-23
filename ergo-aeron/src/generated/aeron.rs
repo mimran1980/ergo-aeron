@@ -54080,11 +54080,6 @@ impl<S: ResourceStorage<ifaddrs>> From<Ifaddrs<S>> for ifaddrs {
     }
 }
 #[cfg(feature = "media-driver")]
-unsafe impl NativeResource for in6_addr {
-    type Policy = LocalResource;
-    type Pointer = ReloadPointer;
-}
-#[cfg(feature = "media-driver")]
 #[derive(Clone)]
 pub struct In6Addr<S: ResourceStorage<in6_addr> = CResource<in6_addr>> {
     inner: S,
@@ -54234,17 +54229,6 @@ impl<S: ResourceStorage<in6_addr>> From<In6Addr<S>> for in6_addr {
     }
 }
 #[cfg(feature = "media-driver")]
-#[cfg(test)]
-mod in6_addr_allocation_tests {
-    use super::*;
-    use serial_test::file_serial;
-    #[test]
-    #[file_serial(global)]
-    fn test_new_on_stack() {
-        crate::test_alloc::check_constructor(|| In6Addr::new_zeroed_on_stack());
-    }
-}
-#[cfg(feature = "media-driver")]
 unsafe impl NativeResource for in_addr {
     type Policy = LocalResource;
     type Pointer = CachedPointer<Self>;
@@ -54271,14 +54255,6 @@ impl<S: ResourceStorage<in_addr>> core::fmt::Debug for InAddr<S> {
 #[cfg(feature = "media-driver")]
 impl InAddr<CResource<in_addr>> {
     #[inline]
-    pub fn new(s_addr: in_addr_t) -> Result<Self, AeronCError> {
-        let value = in_addr { s_addr: s_addr.into() };
-        let result = Self {
-            inner: CResource::owned_value(value).into(),
-        };
-        Ok(result)
-    }
-    #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
         #[cfg(feature = "extra-logging")]
@@ -54300,11 +54276,6 @@ impl InAddr<CResource<in_addr>> {
 }
 #[cfg(feature = "media-driver")]
 impl<S: ResourceStorage<in_addr>> InAddr<S> {
-    #[inline]
-    #[must_use]
-    pub fn s_addr(&self) -> in_addr_t {
-        unsafe { self.get_inner_ref() }.s_addr.into()
-    }
     #[inline]
     pub fn aeron_ipv4_does_prefix_match(&self, in_addr2: &InAddr, prefixlen: usize) -> Result<bool, AeronCError> {
         if prefixlen > 32usize {
@@ -54459,32 +54430,7 @@ pub type IovecRef = Iovec<Borrowed<iovec>>;
 #[cfg(feature = "media-driver")]
 impl_resource_handle!(Iovec, iovec, CResource<iovec>);
 #[cfg(feature = "media-driver")]
-impl<S: ResourceStorage<iovec>> core::fmt::Debug for Iovec<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.inner.get().is_null() {
-            return f.debug_struct(stringify!(Iovec)).field("inner", &"null").finish();
-        }
-        f.debug_struct(stringify!(Iovec))
-            .field("inner", &self.inner)
-            .field("iov_len", &self.iov_len())
-            .finish()
-    }
-}
-#[cfg(feature = "media-driver")]
 impl Iovec<CResource<iovec>> {
-    #[inline]
-    #[doc = r" # Safety"]
-    #[doc = "Keep every pointer target live, aligned and valid for its full declared length through cleanup because the struct stores addresses without retaining their owners."]
-    pub unsafe fn new(iov_base: *mut ::std::os::raw::c_void, iov_len: usize) -> Result<Self, AeronCError> {
-        let value = iovec {
-            iov_base: iov_base.into(),
-            iov_len: iov_len.into(),
-        };
-        let result = Self {
-            inner: CResource::owned_value(value).into(),
-        };
-        Ok(result)
-    }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
@@ -54511,11 +54457,6 @@ impl<S: ResourceStorage<iovec>> Iovec<S> {
     #[must_use]
     pub fn iov_base(&self) -> *mut ::std::os::raw::c_void {
         unsafe { self.get_inner_ref() }.iov_base.into()
-    }
-    #[inline]
-    #[must_use]
-    pub fn iov_len(&self) -> usize {
-        unsafe { self.get_inner_ref() }.iov_len.into()
     }
     #[doc = r" Borrow this handle without cloning its owner."]
     #[inline(always)]
@@ -54652,11 +54593,6 @@ impl<S: ResourceStorage<msghdr>> Msghdr<S> {
     }
     #[inline]
     #[must_use]
-    pub fn msg_namelen(&self) -> socklen_t {
-        unsafe { self.get_inner_ref() }.msg_namelen.into()
-    }
-    #[inline]
-    #[must_use]
     #[track_caller]
     pub fn msg_iov(&self) -> Ref<'_, Iovec> {
         Ref::new(unsafe {
@@ -54671,11 +54607,6 @@ impl<S: ResourceStorage<msghdr>> Msghdr<S> {
     #[must_use]
     pub fn msg_control(&self) -> *mut ::std::os::raw::c_void {
         unsafe { self.get_inner_ref() }.msg_control.into()
-    }
-    #[inline]
-    #[must_use]
-    pub fn msg_flags(&self) -> ::std::os::raw::c_int {
-        unsafe { self.get_inner_ref() }.msg_flags.into()
     }
     #[doc = r" Borrow this handle without cloning its owner."]
     #[inline(always)]
@@ -54783,35 +54714,7 @@ pub type PollfdRef = Pollfd<Borrowed<pollfd>>;
 #[cfg(feature = "media-driver")]
 impl_resource_handle!(Pollfd, pollfd, CResource<pollfd>);
 #[cfg(feature = "media-driver")]
-impl<S: ResourceStorage<pollfd>> core::fmt::Debug for Pollfd<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.inner.get().is_null() {
-            return f.debug_struct(stringify!(Pollfd)).field("inner", &"null").finish();
-        }
-        f.debug_struct(stringify!(Pollfd))
-            .field("inner", &self.inner)
-            .field("fd", &self.fd())
-            .finish()
-    }
-}
-#[cfg(feature = "media-driver")]
 impl Pollfd<CResource<pollfd>> {
-    #[inline]
-    pub fn new(
-        fd: ::std::os::raw::c_int,
-        events: ::std::os::raw::c_short,
-        revents: ::std::os::raw::c_short,
-    ) -> Result<Self, AeronCError> {
-        let value = pollfd {
-            fd: fd.into(),
-            events: events.into(),
-            revents: revents.into(),
-        };
-        let result = Self {
-            inner: CResource::owned_value(value).into(),
-        };
-        Ok(result)
-    }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
@@ -54834,21 +54737,6 @@ impl Pollfd<CResource<pollfd>> {
 }
 #[cfg(feature = "media-driver")]
 impl<S: ResourceStorage<pollfd>> Pollfd<S> {
-    #[inline]
-    #[must_use]
-    pub fn fd(&self) -> ::std::os::raw::c_int {
-        unsafe { self.get_inner_ref() }.fd.into()
-    }
-    #[inline]
-    #[must_use]
-    pub fn events(&self) -> ::std::os::raw::c_short {
-        unsafe { self.get_inner_ref() }.events.into()
-    }
-    #[inline]
-    #[must_use]
-    pub fn revents(&self) -> ::std::os::raw::c_short {
-        unsafe { self.get_inner_ref() }.revents.into()
-    }
     #[inline]
     #[doc = ""]
     #[doc = "# Safety"]
@@ -55031,16 +54919,6 @@ impl Sockaddr<CResource<sockaddr>> {
 }
 #[cfg(feature = "media-driver")]
 impl<S: ResourceStorage<sockaddr>> Sockaddr<S> {
-    #[inline]
-    #[must_use]
-    pub fn sa_family(&self) -> sa_family_t {
-        unsafe { self.get_inner_ref() }.sa_family.into()
-    }
-    #[inline]
-    #[must_use]
-    pub fn sa_data(&self) -> [::std::os::raw::c_char; 14usize] {
-        unsafe { self.get_inner_ref() }.sa_data.into()
-    }
     #[doc = r" Borrow this handle without cloning its owner."]
     #[inline(always)]
     pub fn as_ref(&self) -> Ref<'_, Self> {
@@ -55200,11 +55078,6 @@ impl SockaddrStorage<CResource<sockaddr_storage>> {
 }
 #[cfg(feature = "media-driver")]
 impl<S: ResourceStorage<sockaddr_storage>> SockaddrStorage<S> {
-    #[inline]
-    #[must_use]
-    pub fn ss_family(&self) -> sa_family_t {
-        unsafe { self.get_inner_ref() }.ss_family.into()
-    }
     #[inline]
     pub fn aeron_set_ipv4_wildcard_host_and_port(&self) -> () {
         unsafe {
