@@ -9,9 +9,10 @@ your code uses. Read the [migration guide](migrating_from_rusteron.md) first. It
 - A dash on the left means that the call is new. A dash on the right means that it is gone.
 - Signatures show the types only. `F` is your callback.
 - `AeronArchive*` types need the `archive` feature, and `AeronDriver*` types need `media-driver`.
-- Methods for sockets, files, URI parsing, text and number parsing, threads and idle strategies, and the types that only
-  they use, need the `internals` feature.
-- Methods that did not change are not listed.
+- "Needs `internals`" means the `internals` feature. rusteron had these calls by default. [The list at the
+  end](#calls-that-need-the-internals-feature) has every one of them, also those that did not change otherwise.
+- Other methods that did not change are not listed. Nor are the raw fields of C structs, and the traits and types that hold
+  a C object inside the library.
 
 
 ## `Aeron`
@@ -28,25 +29,26 @@ your code uses. Read the [migration guide](migrating_from_rusteron.md) first. It
 | `async_remove_exclusive_publication(&self, i64, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | `async_remove_exclusive_publication(&self, i64, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | Use an owned handle. |
 | `async_remove_publication(&self, i64, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | `async_remove_publication(&self, i64, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | Use an owned handle. |
 | `async_remove_subscription(&self, i64, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | `async_remove_subscription(&self, i64, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | Use an owned handle. |
-| `bind(socket, &Sockaddr, address length) -> Result<i32, AeronCError>` | unsafe | `socket_bind(socket, &Sockaddr) -> Result<i32, AeronCError>` | safe | The wrapper supplies the address size. The size is fixed to sizeof(sockaddr). No length for larger address structures. |
-| — | — | `check_open(&self) -> Result<(), AeronCError>` | safe |  |
+| `bind(socket, &Sockaddr, address length) -> Result<i32, AeronCError>` | unsafe | `socket_bind(socket, &Sockaddr) -> Result<i32, AeronCError>` | safe | Needs `internals`. The wrapper supplies the address size. The size is fixed to sizeof(sockaddr). No length for larger address structures. |
+| — | — | `check_open(&self) -> Result<(), AeronCError>` | safe | For your loop. An error means that the client has closed. |
 | `connect(Option<&str>) -> Result<Aeron, AeronCError>` | safe | `connect_dir(&str) -> Result<Aeron, AeronCError>` | safe | For the default directory use connect_default. |
-| `err_append(&CStr, &CStr, c_int, &CStr)` | unsafe | `err_append(&CStr, &CStr, c_int, &CStr)` | safe | Pass literal text. Percent signs are literal. |
-| `err_set(c_int, &CStr, &CStr, c_int, &CStr)` | unsafe | `err_set(c_int, &CStr, &CStr, c_int, &CStr)` | safe | Pass literal text. Percent signs are literal. |
+| `err_append(&CStr, &CStr, c_int, &CStr)` | unsafe | `err_append(&CStr, &CStr, c_int, &CStr)` | safe | Needs `internals`. Pass literal text. Percent signs are literal. |
+| `err_set(c_int, &CStr, &CStr, c_int, &CStr)` | unsafe | `err_set(c_int, &CStr, &CStr, c_int, &CStr)` | safe | Needs `internals`. Pass literal text. Percent signs are literal. |
 | `errcode() -> Result<i32, AeronCError>` | safe | `errcode() -> c_int` | safe |  |
 | `errmsg() -> &str` | unsafe | `errmsg_owned() -> String` | safe | Copies the message. Use with_errmsg for a closure. |
-| `error_log_exists(&[u8]) -> bool` | safe | `error_log_exists(&[u8]) -> bool` | unsafe | Pass the driver's complete error log, or read it with AeronCnc. |
-| `error_log_read(&[u8], &Handler<F, P>, i64) -> usize` | safe | `error_log_read(&[u8], &Handler<F, P>, i64) -> usize` | unsafe | As for error_log_exists. |
-| `error_log_read_fn(&[u8], F, i64) -> usize` | safe | `error_log_read_fn(&[u8], F, i64) -> usize` | unsafe | As for error_log_exists. |
-| `is_driver_active(&CStr, i64, log callback) -> bool` | safe | `is_driver_active(&CStr, Duration) -> bool` | safe | Pass a Duration. No log function. Looks once, and works where the directory is read-only. |
+| `error_log_exists(&[u8]) -> bool` | safe | `error_log_exists(&[u8]) -> bool` | unsafe | Trusts the lengths in the buffer. Read a running driver's log with AeronCnc::error_log_read. |
+| `error_log_read(&[u8], &Handler<F, P>, i64) -> usize` | safe | `error_log_read(&[u8], &Handler<F, P>, i64) -> usize` | unsafe | Trusts the lengths in the buffer. Read a running driver's log with AeronCnc::error_log_read. |
+| `error_log_read_fn(&[u8], F, i64) -> usize` | safe | `error_log_read_fn(&[u8], F, i64) -> usize` | unsafe | Trusts the lengths in the buffer. Read a running driver's log with AeronCnc::error_log_read_fn. |
+| `is_driver_active(&CStr, i64, log callback) -> bool` | safe | `is_driver_active(&CStr, Duration) -> bool` | safe | Pass a Duration. Looks once, and works where the directory is read-only. No log function. |
 | — | — | `last_error(&self) -> Option<AeronCError>` | safe |  |
+| `new(&AeronContext) -> Result<Self, AeronCError>` | safe | `new(&AeronContext) -> Result<Self, AeronCError>` | safe | Driver loss closes the client. Use exit_on_error on the context for process exit. |
 | `new_blocking(&AeronContext, Duration) -> Result<Self, AeronCError>` | safe | `new(&AeronContext) -> Result<Self, AeronCError>` | safe | Set the driver timeout on the context first. One initialisation attempt. Retry failures yourself if you need the old loop and TimedOut result. |
-| `realpath(&CStr, &mut [u8]) -> &str` | unsafe | `realpath(&CStr, &mut [u8]) -> Result<String, AeronCError>` | safe |  |
-| `send(socket, *const c_void, usize, c_int) -> isize` | unsafe | `socket_send(socket, *const c_void, usize, c_int) -> isize` | unsafe |  |
-| `set_getifaddrs(lookup callback, free callback)` | safe | `set_getifaddrs(lookup callback, free callback)` | unsafe | Use lookup_interfaces for discovery. The global hooks must match. |
-| — | — | `socket_connect(socket, &Sockaddr, address length) -> Result<i32, AeronCError>` | unsafe |  |
-| `temp_dir(&CStr) -> &str` | unsafe | `temp_dir(&CStr) -> String` | safe |  |
-| `temp_filename(&mut [u8]) -> usize` | safe | `temp_filename(&mut [u8]) -> Result<usize, AeronCError>` | safe |  |
+| `realpath(&CStr, &mut [u8]) -> &str` | unsafe | `realpath(&CStr, &mut [u8]) -> Result<String, AeronCError>` | safe | Needs `internals`. |
+| `send(socket, *const c_void, usize, c_int) -> isize` | unsafe | `socket_send(socket, *const c_void, usize, c_int) -> isize` | unsafe | Needs `internals`. |
+| `set_getifaddrs(lookup callback, free callback)` | safe | `set_getifaddrs(lookup callback, free callback)` | unsafe | Needs `internals`. Use lookup_interfaces for discovery. The global hooks must match. |
+| — | — | `socket_connect(socket, &Sockaddr, address length) -> Result<i32, AeronCError>` | unsafe | Needs `internals`. |
+| `temp_dir(&CStr) -> &str` | unsafe | `temp_dir(&CStr) -> String` | safe | Needs `internals`. |
+| `temp_filename(&mut [u8]) -> usize` | safe | `temp_filename(&mut [u8]) -> Result<usize, AeronCError>` | safe | Needs `internals`. |
 | `version_major() -> Result<i32, AeronCError>` | safe | `version_major() -> c_int` | safe |  |
 | `version_minor() -> Result<i32, AeronCError>` | safe | `version_minor() -> c_int` | safe |  |
 | `version_patch() -> Result<i32, AeronCError>` | safe | `version_patch() -> c_int` | safe |  |
@@ -55,9 +57,8 @@ your code uses. Read the [migration guide](migrating_from_rusteron.md) first. It
 | `add_publication(&self, &CStr, i32, Duration) -> Result<AeronPublication, AeronCError>` | safe | `add_publication(&self, &CStr, i32, Duration) -> Result<AeronPublication, AeronCError>` | safe | Same declaration. Back off within one timeout. Only buffer-full errors trigger retries. |
 | `connect_default() -> Result<Aeron, AeronCError>` | safe | `connect_default() -> Result<Aeron, AeronCError>` | safe | Same declaration. Driver loss closes the client. Use exit_on_error on the context for process exit. |
 | `connect_dir(&str) -> Result<Aeron, AeronCError>` | safe | `connect_dir(&str) -> Result<Aeron, AeronCError>` | safe | Same declaration. Driver loss closes the client. Use exit_on_error on the context for process exit. |
-| `new(&AeronContext) -> Result<Self, AeronCError>` | safe | `new(&AeronContext) -> Result<Self, AeronCError>` | safe | Same declaration. Driver loss closes the client. Use exit_on_error on the context for process exit. |
-| `parse_duration_ns(&CStr) -> Result<u64, AeronCError>` | safe | `parse_duration_ns(&CStr) -> Result<u64, AeronCError>` | safe | Same declaration. Invalid text gives Validation with its own message. |
-| `parse_size64(&CStr) -> Result<u64, AeronCError>` | safe | `parse_size64(&CStr) -> Result<u64, AeronCError>` | safe | Same declaration. Invalid text gives Validation with its own message. |
+| `parse_duration_ns(&CStr) -> Result<u64, AeronCError>` | safe | `parse_duration_ns(&CStr) -> Result<u64, AeronCError>` | safe | Needs `internals`. Same declaration. Invalid text gives Validation with its own message. |
+| `parse_size64(&CStr) -> Result<u64, AeronCError>` | safe | `parse_size64(&CStr) -> Result<u64, AeronCError>` | safe | Needs `internals`. Same declaration. Invalid text gives Validation with its own message. |
 | `start(&self) -> Result<i32, AeronCError>` | safe | `start(&self) -> Result<i32, AeronCError>` | safe | Same declaration. Call once. A second start reaches C and can fail. |
 
 ## `AeronContext`
@@ -71,6 +72,7 @@ your code uses. Read the [migration guide](migrating_from_rusteron.md) first. It
 | `get_idle_strategy_init_args(&self) -> &str` | unsafe | `get_idle_strategy(&self) -> Option<NativeIdleStrategy>` | safe | Read the native variant and settings. This client query allocates. No exact text round trip. Aliases collapse and custom strategies return None. |
 | `get_idle_strategy_init_args_owned(&self) -> String` | safe | `get_idle_strategy(&self) -> Option<NativeIdleStrategy>` | safe | Read the native variant and settings. This client query allocates. No exact text round trip. Aliases collapse and custom strategies return None. |
 | `get_idle_strategy_owned(&self) -> String` | safe | `get_idle_strategy(&self) -> Option<NativeIdleStrategy>` | safe | Read the native variant and settings. This client query allocates. No exact text round trip. Aliases collapse and custom strategies return None. |
+| `new() -> Result<Self, AeronCError>` | safe | `new() -> Result<Self, AeronCError>` | safe | Driver loss closes the client. Use exit_on_error on the context for process exit. |
 | `set_agent_on_start_function(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | — | — | Only the driver has a working hook. The bundled C client declares this function without defining it. |
 | `set_error_handler(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | `set_error_handler(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | Use an owned handle. Set before use. Late calls can succeed without effect. The client saves each error first and skips a busy handler. |
 | `set_idle_strategy(&self, &CStr) -> Result<i32, AeronCError>` | safe | `with_idle_strategy(NativeIdleStrategy) -> Result<Self, AeronCError>` | safe | Pass NativeIdleStrategy with its settings at creation. No client option loads an arbitrary C symbol or its argument string. |
@@ -82,10 +84,9 @@ your code uses. Read the [migration guide](migrating_from_rusteron.md) first. It
 | `set_on_new_publication(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | `set_on_new_publication(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | Use an owned handle. Set before use. Late calls can succeed without effect. |
 | `set_on_new_subscription(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | `set_on_new_subscription(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | Use an owned handle. Set before use. Late calls can succeed without effect. |
 | `set_on_unavailable_counter(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | `set_on_unavailable_counter(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | Use an owned handle. Set before use. Late calls can succeed without effect. |
-| `set_publication_error_frame_handler(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | `set_publication_error_frame_handler(&self, F) -> Result<SharedHandler<F>, AeronCError>` | safe | Pass the handler, not `Some(..)`, and do not call it to pass `None`. Use an owned handle. Set before use. Late calls can succeed without effect. |
+| `set_publication_error_frame_handler(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | `set_publication_error_frame_handler(&self, F) -> Result<SharedHandler<F>, AeronCError>` | safe | Use an owned handle. Pass the handler, not `Some(..)`, and drop a call that passed `None`. Set before use. Late calls can succeed without effect. |
 | — | — | `with_client_name(&self, impl FnOnce(&str) -> R) -> R` | safe |  |
 | — | — | `with_dir(&self, impl FnOnce(&str) -> R) -> R` | safe |  |
-| `new() -> Result<Self, AeronCError>` | safe | `new() -> Result<Self, AeronCError>` | safe | Same declaration. Driver loss closes the client. Use exit_on_error on the context for process exit. |
 
 Call these before you create the client or driver, as before. A call that comes too late may now return no error and have no effect: `set_client_name`, `set_dir`, `set_driver_timeout_ms`, `set_idle_sleep_duration_ns`, `set_keepalive_interval_ns`, `set_pre_touch_mapped_memory`, `set_resource_linger_duration_ns`, `set_use_conductor_agent_invoker`.
 
@@ -99,7 +100,7 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_drive
 | `async_remove_destination(&self, &Aeron, &CStr) -> Result<AeronAsyncDestination, AeronCError>` | safe | `async_remove_destination(&self, &CStr) -> Result<AeronAsyncDestination, AeronCError>` | safe |  |
 | `async_remove_destination_by_id(&self, &Aeron, i64) -> Result<AeronAsyncDestination, AeronCError>` | safe | `async_remove_destination_by_id(&self, i64) -> Result<AeronAsyncDestination, AeronCError>` | safe |  |
 | `channel_status(&self) -> i64` | safe | `channel_status(&self) -> ChannelStatus` | safe | Check is_connected for IPC and spies. |
-| `is_archive_position_with(&self, usize) -> bool` | safe | `RecordingProgress::check(&self) -> Result<RecordingState, AeronCError>` | safe | For one check compare position() minus get_archive_position()? with the byte limit. In a loop use RecordingProgress::new and check. |
+| `is_archive_position_with(&self, usize) -> bool` | safe | `RecordingProgress::check(&self) -> Result<RecordingState, AeronCError>` | safe | Call AeronArchive::poll_for_recording in your loop until it returns a RecordingProgress, then check. For one look compare position() minus get_archive_position()? with the byte limit. |
 | `is_ready(&self) -> bool` | safe | `is_connected(&self) -> bool` | safe | The old test also required position_limit() != 0. For headroom compare position_limit() > position(). Handle offer refusal. |
 | — | — | `local_addresses(&self) -> Result<Vec<SocketAddr>, AeronCError>` | safe |  |
 | `local_sockaddrs(&self, &AeronIovec, usize) -> Result<i32, AeronCError>` | unsafe | `local_sockaddrs(&self, &AeronIovec, usize) -> Result<i32, AeronCError>` | unsafe | The safe `local_addresses` returns every address as a SocketAddr. |
@@ -128,7 +129,7 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_drive
 | `async_remove_destination(&self, &Aeron, &CStr) -> Result<AeronAsyncDestination, AeronCError>` | safe | `async_remove_destination(&self, &CStr) -> Result<AeronAsyncDestination, AeronCError>` | safe |  |
 | `async_remove_destination_by_id(&self, &Aeron, i64) -> Result<AeronAsyncDestination, AeronCError>` | safe | `async_remove_destination_by_id(&self, i64) -> Result<AeronAsyncDestination, AeronCError>` | safe |  |
 | `channel_status(&self) -> i64` | safe | `channel_status(&self) -> ChannelStatus` | safe | Check is_connected for IPC and spies. |
-| `is_archive_position_with(&self, usize) -> bool` | safe | `RecordingProgress::check(&self) -> Result<RecordingState, AeronCError>` | safe | For one check compare position() minus get_archive_position()? with the byte limit. In a loop use RecordingProgress::new and check. |
+| `is_archive_position_with(&self, usize) -> bool` | safe | `RecordingProgress::check(&self) -> Result<RecordingState, AeronCError>` | safe | Call AeronArchive::poll_for_recording in your loop until it returns a RecordingProgress, then check. For one look compare position() minus get_archive_position()? with the byte limit. |
 | `is_ready(&self) -> bool` | safe | `is_connected(&self) -> bool` | safe | The old test also required position_limit() != 0. For headroom compare position_limit() > position(). Handle offer refusal. |
 | — | — | `local_addresses(&self) -> Result<Vec<SocketAddr>, AeronCError>` | safe |  |
 | `local_sockaddrs(&self, &AeronIovec, usize) -> Result<i32, AeronCError>` | unsafe | `local_sockaddrs(&self, &AeronIovec, usize) -> Result<i32, AeronCError>` | unsafe | The safe `local_addresses` returns every address as a SocketAddr. |
@@ -242,6 +243,7 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_drive
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
 | `archive_proxy(&self) -> Ref<AeronArchiveProxy>` | safe | `proxy(&self) -> Ref<AeronArchiveProxy>` | safe |  |
+| — | — | `check_open(&self) -> Result<(), AeronCError>` | safe | For your loop. It never waits. |
 | `extend_recording(&self, i64, &CStr, i32, AeronArchiveSourceLocation, bool) -> Result<i64, AeronArchiveError>` | safe | `extend_recording(&self, i64, &CStr, i32, SourceLocation, AutoStop) -> Result<RecordingSubscriptionId, AeronArchiveError>` | safe |  |
 | `find_last_matching_recording(&self, i64, &CStr, i32, i32) -> Result<i64, AeronArchiveError>` | safe | `find_last_matching_recording(&self, i64, &CStr, i32, i32) -> Result<Option<i64>, AeronArchiveError>` | safe | None if nothing matches. |
 | `get_recording_position(&self, i64) -> Result<i64, AeronArchiveError>` | safe | `get_recording_position(&self, i64) -> Result<Option<i64>, AeronArchiveError>` | safe | None when recording has stopped. |
@@ -251,6 +253,8 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_drive
 | `list_recording_subscriptions_fn(&self, &mut i32, i32, i32, &CStr, i32, bool, F) -> Result<i32, AeronArchiveError>` | safe | `list_recording_subscriptions_fn(&self, i32, i32, &CStr, Option<i32>, F) -> Result<i32, AeronArchiveError>` | safe |  |
 | `list_recordings_fn(&self, &mut i32, i64, i32, F) -> Result<i32, AeronArchiveError>` | safe | `list_recordings_fn(&self, i64, i32, F) -> Result<i32, AeronArchiveError>` | safe |  |
 | `list_recordings_for_uri_fn(&self, &mut i32, i64, i32, &CStr, i32, F) -> Result<i32, AeronArchiveError>` | safe | `list_recordings_for_uri_fn(&self, i64, i32, &CStr, i32, F) -> Result<i32, AeronArchiveError>` | safe |  |
+| — | — | `poll_for_recording(&self, i32, i32) -> Result<Option<RecordingProgress>, AeronCError>` | safe | Looks once for the recording of a stream ID and session ID. |
+| — | — | `poll_for_recording_id(&self, i64) -> Result<Option<RecordingProgress>, AeronCError>` | safe | Looks once for a recording ID. |
 | `recording_descriptor_poller(&self) -> Ref<AeronArchiveRecordingDescriptorPoller>` | safe | `AeronArchiveRecordingDescriptorPoller::new(&AeronArchive, i32, &Handler<H>) -> Result<Self, AeronCError>` | safe | Supply a consumer. Creates a separate poller. Cannot borrow the one used by the Archive. |
 | `recording_subscription_descriptor_poller(&self) -> Ref<AeronArchiveRecordingSubscriptionDescriptorPoller>` | safe | `AeronArchiveRecordingSubscriptionDescriptorPoller::new(&AeronArchive, i32, &Handler<H>) -> Result<Self, AeronCError>` | safe | Supply a consumer. Creates a separate poller. Cannot borrow the one used by the Archive. |
 | `start_recording(&self, &CStr, i32, AeronArchiveSourceLocation, bool) -> Result<i64, AeronArchiveError>` | safe | `start_recording(&self, &CStr, i32, SourceLocation, AutoStop) -> Result<RecordingSubscriptionId, AeronArchiveError>` | safe |  |
@@ -258,8 +262,6 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_drive
 | `stop_recording_subscription(&self, i64) -> Result<i32, AeronArchiveError>` | safe | `stop_recording_subscription(&self, RecordingSubscriptionId) -> Result<i32, AeronArchiveError>` | safe |  |
 | `stop_replay(&self, i64) -> Result<i32, AeronArchiveError>` | safe | `stop_replay(&self, ReplaySessionId) -> Result<i32, AeronArchiveError>` | safe |  |
 | `try_stop_recording_subscription(&self, i64) -> Result<bool, AeronArchiveError>` | safe | `try_stop_recording_subscription(&self, RecordingSubscriptionId) -> Result<bool, AeronArchiveError>` | safe |  |
-| — | — | `poll_for_recording(&self, i32, i32) -> Result<Option<RecordingProgress>, AeronCError>` | safe | Looks once for the recording of a stream ID and session ID. |
-| — | — | `poll_for_recording_id(&self, i64) -> Result<Option<RecordingProgress>, AeronCError>` | safe | Looks once for a recording ID. |
 
 ## `AeronArchiveContext`
 
@@ -268,6 +270,8 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_drive
 | `aeron_archive_async_connect(&self) -> Result<AeronArchiveAsyncConnect, AeronCError>` | safe | `async_connect(&self) -> Result<AeronArchiveAsyncConnect, AeronCError>` | safe |  |
 | `aeron_archive_connect(&self, Duration) -> Result<AeronArchive, AeronCError>` | safe | `connect(&self, Duration) -> Result<AeronArchive, AeronCError>` | safe |  |
 | `get_aeron(&self) -> Ref<Aeron>` | safe | `get_aeron(&self) -> Option<Ref<Aeron>>` | safe | None until set_aeron. |
+| `idle(&self)` | safe | `idle(&self)` | unsafe | Needs `internals`. Needs an idle strategy. Requests wait with the one from with_idle_strategy. |
+| `invoke_error_handler(&self, i64, i32, &CStr)` | safe | `invoke_error_handler(&self, i64, i32, &CStr)` | unsafe | Needs `internals`. Needs an error handler. Call your handler yourself. |
 | `set_aeron_directory_name(&self, &CStr) -> Result<i32, AeronCError>` | safe | — | — | It had no effect on a connection. Use Aeron::connect_dir and set_aeron. |
 | `set_credentials(&mut self, &[u8]) -> Result<(), AeronCError>` | safe | `set_credentials(&mut self, &[u8])` | safe |  |
 | `set_credentials_supplier(&self, credentials callback, challenge callback, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | `set_credentials_supplier(&self, credentials callback, challenge callback, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | Use an owned handle. The setter no longer checks whether the context is in use. Use set_credentials_supplier_handler for safe callbacks. |
@@ -347,8 +351,8 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_messa
 |---|---|---|---|---|
 | `add_duty_cycle_tracker(&self, DutyCycleRole, T) -> Result<(), AeronCError>` | safe | `add_duty_cycle_tracker(&self, DutyCycleRole, T)` | safe | Set before use. Late calls can succeed without effect. |
 | `aeron_driver_validate_and_apply_affinity_configuration(&self) -> Result<i32, AeronCError>` | safe | `aeron_driver_validate_and_apply_affinity_configuration(&self) -> Result<i32, AeronCError>` | safe | Use an owned handle. Set before use. Late calls can succeed without effect. Invalid CPUs for active threads fail. Unused roles are ignored. |
-| `bindings_clientd_find(&self, &CStr) -> Result<i32, AeronCError>` | safe | `bindings_clientd_find(&self, &CStr) -> Option<c_int>` | safe |  |
-| `bindings_clientd_find_first_free_index(&self) -> Result<i32, AeronCError>` | safe | `bindings_clientd_find_first_free_index(&self) -> Option<c_int>` | safe |  |
+| `bindings_clientd_find(&self, &CStr) -> Result<i32, AeronCError>` | safe | `bindings_clientd_find(&self, &CStr) -> Option<c_int>` | safe | Needs `internals`. |
+| `bindings_clientd_find_first_free_index(&self) -> Result<i32, AeronCError>` | safe | `bindings_clientd_find_first_free_index(&self) -> Option<c_int>` | safe | Needs `internals`. |
 | — | — | `busy_spins(&self, IdleStrategyRole) -> bool` | safe |  |
 | — | — | `get_conductor_cycle_threshold(&self) -> Duration` | safe |  |
 | `get_conductor_idle_strategy(&self) -> &str` | unsafe | `get_idle_strategy(&self, IdleStrategyRole) -> Option<NativeIdleStrategy>` | safe | Read the native variant and settings for Conductor. No exact text round trip. Aliases collapse and custom strategies return None. |
@@ -387,6 +391,7 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_messa
 | `get_udp_channel_incoming_interceptors(&self) -> Option<Ref<AeronUdpChannelInterceptorBindings>>` | safe | — | — | Keep your own list when adding interceptors. No wrapper reads back the incoming native chain. |
 | `get_udp_channel_outgoing_interceptors(&self) -> Option<Ref<AeronUdpChannelInterceptorBindings>>` | safe | — | — | Keep your own list when adding interceptors. No wrapper reads back the outgoing native chain. |
 | — | — | `get_untethered_linger_timeout(&self) -> Option<Duration>` | safe |  |
+| `run_storage_checks(&self, u64) -> Result<i32, AeronCError>` | safe | `run_storage_checks(&self, u64) -> Result<i32, AeronCError>` | unsafe | Needs `internals`. Needs an initialised driver. The driver runs these checks itself. |
 | `set_agent_on_start_function(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | `set_agent_on_start_function(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | Use an owned handle. Set before use. Late calls can succeed without effect. |
 | — | — | `set_conductor_cycle_threshold(&self, Duration)` | safe |  |
 | `set_conductor_idle_strategy(&self, &CStr) -> Result<i32, AeronCError>` | safe | `with_idle_strategies(DriverIdleStrategies) -> Result<Self, AeronCError>` | safe | Use .with(Conductor, strategy). Include the settings in the variant. Select a C plug-in through the role environment variable. |
@@ -413,7 +418,7 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_messa
 | `set_receiver_idle_strategy_kind(&self, AeronIdleStrategyKind) -> Result<i32, AeronCError>` | safe | `with_idle_strategies(DriverIdleStrategies) -> Result<Self, AeronCError>` | safe | Use .with(Receiver, strategy). Carry over the role’s existing settings. |
 | — | — | `set_resolver_bootstrap_neighbor_resolution_interval(&self, Duration) -> Result<i32, AeronCError>` | safe |  |
 | `set_resolver_name(&self, &CStr) -> Result<i32, AeronCError>` | safe | `new_with_resolver_name(&CStr, DriverIdleStrategies) -> Result<Self, AeronCError>` | safe | Pass the name and idle strategies when creating the context. |
-| `set_send_channel_loss_supplier(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | `set_send_channel_loss_supplier(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | Use an owned handle. Set before use. Late calls can succeed without effect. |
+| `set_send_channel_loss_supplier(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | `set_send_channel_loss_supplier(&self, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | safe | Needs `internals`. Use an owned handle. Set before use. Late calls can succeed without effect. |
 | — | — | `set_sender_cycle_threshold(&self, Duration)` | safe |  |
 | `set_sender_idle_strategy(&self, &CStr) -> Result<i32, AeronCError>` | safe | `with_idle_strategies(DriverIdleStrategies) -> Result<Self, AeronCError>` | safe | Use .with(Sender, strategy). Include the settings in the variant. Select a C plug-in through the role environment variable. |
 | `set_sender_idle_strategy_init_args(&self, &CStr) -> Result<i32, AeronCError>` | safe | `with_idle_strategies(DriverIdleStrategies) -> Result<Self, AeronCError>` | safe | Use .with(Sender, strategy). Include the settings in the variant. Select a C plug-in through the role environment variable. |
@@ -480,14 +485,6 @@ Unchanged, but these no longer return an error when the context is already in us
 | — | — | `with_error_message(&self, impl FnOnce(&str) -> R) -> R` | safe |  |
 | `error_message(&self) -> &str` | unsafe | `error_message(&self) -> &str` | unsafe | Same declaration. Keep the response buffer unchanged throughout the borrow. |
 
-## `AeronArchiveReplayParamsBuilder`
-
-| rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
-|---|---|---|---|---|
-| `follow_live(mut self) -> Self` | safe | `limit(mut self, ReplayLimit) -> Self` | safe | Pass ReplayLimit::FollowLive. |
-| `length(mut self, i64) -> Self` | safe | `limit(mut self, ReplayLimit) -> Self` | safe | Pass ReplayLimit::Bytes(n) for positive lengths. Use FollowLive for -1 or Available for -2. |
-| `build(self) -> Result<AeronArchiveReplayParams, AeronCError>` | safe | `build(self) -> Result<AeronArchiveReplayParams, AeronCError>` | safe | Same declaration. Rejects non-positive byte limits. |
-
 ## `RecordingPos`
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
@@ -498,6 +495,14 @@ Unchanged, but these no longer return an error when the context is already in us
 | `find_counter_id_by_session_in_archive(&AeronCountersReader, i32, i64) -> i32` | safe | `find_counter_id_by_session(&AeronCountersReader, i32, Option<i64>) -> Option<i32>` | safe | Pass Some(archive_id). None in the result means no counter. |
 | — | — | `find_counter_id_by_stream(&AeronCountersReader, i32, i32, Option<i64>) -> Result<Option<i32>, AeronCError>` | safe | Checks the stream ID too. |
 | `get_recording_id_block(&AeronCountersReader, i32, Duration) -> Result<i64, AeronCError>` | safe | `testing::get_recording_id_blocking(&AeronCountersReader, i32, Duration) -> Result<i64, AeronCError>` | safe | In production call AeronArchive::poll_for_recording in your loop. On expiry the test helper returns TimedOut. Only the message retains the last lookup error. |
+
+## `AeronArchiveReplayParamsBuilder`
+
+| rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
+|---|---|---|---|---|
+| `follow_live(mut self) -> Self` | safe | `limit(mut self, ReplayLimit) -> Self` | safe | Pass ReplayLimit::FollowLive. |
+| `length(mut self, i64) -> Self` | safe | `limit(mut self, ReplayLimit) -> Self` | safe | Pass ReplayLimit::Bytes(n) for positive lengths. Use FollowLive for -1 or Available for -2. |
+| `build(self) -> Result<AeronArchiveReplayParams, AeronCError>` | safe | `build(self) -> Result<AeronArchiveReplayParams, AeronCError>` | safe | Same declaration. Rejects non-positive byte limits. |
 
 ## `AeronArchiveRecordingSubscriptionDescriptor`
 
@@ -584,17 +589,43 @@ Unchanged, but these no longer return an error when the context is already in us
 |---|---|---|---|---|
 | — | — | `get(self) -> i64` | safe |  |
 
+## `extensions::OutgoingPacket`
+
+| rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
+|---|---|---|---|---|
+| `drop_as_sent(self) -> i32` | safe | `drop_as_sent(self) -> SendResult` | safe | Return what next.send, drop_as_sent or not_sent gives you, not a number. |
+| — | — | `not_sent(self) -> SendResult` | safe | Drops the batch and tells Aeron that it was not sent. |
+
 ## `extensions::NameResolver`
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
 | `do_work(&mut self, i64) -> Result<i32, AeronCError>` | safe | `do_work(&mut self, i64) -> Result<i32, AeronCError>` | safe | Same declaration. Errors reach the driver log and Errors counter. The agent continues. |
 
+## `extensions::IncomingInterceptor`
+
+| rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
+|---|---|---|---|---|
+| `on_notification(&mut self, InterceptorNotification) -> i32` | safe | `on_notification(&mut self, InterceptorNotification)` | safe | Remove `-> i32` and the number that you returned. |
+
 ## `extensions::NativeTransportBindings`
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
 | `from_callbacks(transport table, S) -> Result<Self, AeronCError>` | unsafe | `from_callbacks(transport table, S) -> Self` | unsafe |  |
+
+## `extensions::OutgoingInterceptor`
+
+| rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
+|---|---|---|---|---|
+| `on_notification(&mut self, InterceptorNotification) -> i32` | safe | `on_notification(&mut self, InterceptorNotification)` | safe | Remove `-> i32` and the number that you returned. |
+| `send(&mut self, OutgoingNext, OutgoingPacket) -> i32` | safe | `send(&mut self, OutgoingNext, OutgoingPacket) -> SendResult` | safe | Return what next.send, drop_as_sent or not_sent gives you, not a number. |
+
+## `extensions::OutgoingNext`
+
+| rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
+|---|---|---|---|---|
+| `send(self, OutgoingPacket) -> i32` | safe | `send(self, OutgoingPacket) -> SendResult` | safe | Return what next.send, drop_as_sent or not_sent gives you, not a number. |
 
 ## `AeronUriStringBuilder`
 
@@ -641,8 +672,8 @@ Unchanged, but these no longer return an error when the context is already in us
 |---|---|---|---|---|
 | `aeron_diver_uri_publication_params(&self, &AeronDriverUriPublicationParams, &AeronDriverConductor, bool) -> Result<i32, AeronCError>` | safe | — | — | The driver derives these settings when you register the channel. No standalone publication parameter calculation with a driver conductor. The conductor wrapper is gone. |
 | `aeron_driver_uri_subscription_params(&self, &AeronDriverUriSubscriptionParams, &AeronDriverConductor) -> Result<i32, AeronCError>` | safe | — | — | The driver derives these settings when you register the channel. No standalone subscription parameter calculation with a driver conductor. The conductor wrapper is gone. |
-| `parse(&self, usize, &CStr) -> Result<i32, AeronCError>` | safe | `parse(&self, usize, &CStr) -> Result<i32, AeronCError>` | safe | Use an owned handle. Frees the previous parameters on reuse. |
-| `parse_decimal(&CStr, *mut c_longlong) -> Result<i32, AeronCError>` | unsafe | `parse_decimal(&CStr, *mut c_longlong) -> Result<i32, AeronCError>` | unsafe | Same declaration. Invalid text gives Validation with its own message. |
+| `parse(&self, usize, &CStr) -> Result<i32, AeronCError>` | safe | `parse(&self, usize, &CStr) -> Result<i32, AeronCError>` | safe | Needs `internals`. Use an owned handle. Frees the previous parameters on reuse. |
+| `parse_decimal(&CStr, *mut c_longlong) -> Result<i32, AeronCError>` | unsafe | `parse_decimal(&CStr, *mut c_longlong) -> Result<i32, AeronCError>` | unsafe | Needs `internals`. Same declaration. Invalid text gives Validation with its own message. |
 
 ## `AeronCError`
 
@@ -689,18 +720,30 @@ Unchanged, but these no longer return an error when the context is already in us
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
-| `aeron_uri_find_param_value(*const native URI parameters, &CStr) -> &str` | unsafe | `aeron_uri_find_param_value(*const native URI parameters, &CStr) -> Option<String>` | unsafe |  |
-| `aeron_uri_get_bool(&self, &CStr) -> Result<bool, AeronCError>` | safe | `aeron_uri_get_bool(&self, &CStr) -> Result<Option<bool>, AeronCError>` | safe |  |
-| `aeron_uri_get_int32(&self, &CStr) -> Result<i32, AeronCError>` | safe | `aeron_uri_get_int32(&self, &CStr) -> Result<Option<i32>, AeronCError>` | safe |  |
-| `aeron_uri_get_int64(&self, &CStr, i64) -> Result<i64, AeronCError>` | safe | `aeron_uri_get_int64(&self, &CStr) -> Result<Option<i64>, AeronCError>` | safe |  |
-| `aeron_uri_get_timeout(&self, &CStr) -> Result<u64, AeronCError>` | safe | `aeron_uri_get_timeout(&self, &CStr) -> Result<Option<Duration>, AeronCError>` | safe |  |
-| — | — | `aeron_uri_get_timeout_ns(&self, &CStr) -> Result<Option<u64>, AeronCError>` | safe |  |
+| `aeron_uri_find_param_value(*const native URI parameters, &CStr) -> &str` | unsafe | `aeron_uri_find_param_value(*const native URI parameters, &CStr) -> Option<String>` | unsafe | Needs `internals`. |
+| `aeron_uri_get_bool(&self, &CStr) -> Result<bool, AeronCError>` | safe | `aeron_uri_get_bool(&self, &CStr) -> Result<Option<bool>, AeronCError>` | safe | Needs `internals`. |
+| `aeron_uri_get_int32(&self, &CStr) -> Result<i32, AeronCError>` | safe | `aeron_uri_get_int32(&self, &CStr) -> Result<Option<i32>, AeronCError>` | safe | Needs `internals`. |
+| `aeron_uri_get_int64(&self, &CStr, i64) -> Result<i64, AeronCError>` | safe | `aeron_uri_get_int64(&self, &CStr) -> Result<Option<i64>, AeronCError>` | safe | Needs `internals`. |
+| `aeron_uri_get_timeout(&self, &CStr) -> Result<u64, AeronCError>` | safe | `aeron_uri_get_timeout(&self, &CStr) -> Result<Option<Duration>, AeronCError>` | safe | Needs `internals`. |
+| — | — | `aeron_uri_get_timeout_ns(&self, &CStr) -> Result<Option<u64>, AeronCError>` | safe | Needs `internals`. |
 
 ## `AeronErrorType`
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
 | `to_string(&self) -> &str` | safe | `as_str(&self) -> &str` | safe | Use as_str for static text. Display supplies the allocating to_string(). |
+
+## `testing`
+
+| rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
+|---|---|---|---|---|
+| `find_counter_id_by_session_blocking(&AeronCountersReader, i32, Duration) -> Result<i32, AeronCError>` | safe | `find_counter_id_by_session_blocking(&AeronCountersReader, i32, Option<i64>, Duration) -> Result<i32, AeronCError>` | safe | For tests. |
+| `find_counter_id_by_session_in_archive_blocking(&AeronCountersReader, i32, i64, Duration) -> Result<i32, AeronCError>` | safe | `find_counter_id_by_session_blocking(&AeronCountersReader, i32, Option<i64>, Duration) -> Result<i32, AeronCError>` | safe | For tests. Pass Some(archive_id) before the timeout. |
+| `find_unused_udp_port(u16) -> Option<u16>` | safe | `find_unused_udp_port(u16) -> Option<u16>` | safe | Available with all features. Starts at a process offset and skips reserved ports. |
+| — | — | `find_unused_udp_ports(u16) -> Option<[u16; N]>` | safe |  |
+| `set_panic_hook()` | safe | — | — | Install your test hook with std::panic::set_hook. No bundled hook formats a backtrace for the IDE and aborts the process. |
+| — | — | `wait_for_recording(&AeronArchive, i32, i32, Duration) -> Result<RecordingProgress, AeronCError>` | safe | For tests. Blocks. In production call AeronArchive::poll_for_recording in your loop. |
+| — | — | `wait_for_recording_id(&AeronArchive, i64, Duration) -> Result<RecordingProgress, AeronCError>` | safe | For tests. Blocks. In production call AeronArchive::poll_for_recording_id in your loop. |
 
 ## `AeronLossReporter`
 
@@ -740,18 +783,6 @@ Unchanged, but these no longer return an error when the context is already in us
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
 | — | — | `reserve_session_buffer(&mut self, i32, usize) -> Result<(), AeronCError>` | safe |  |
-
-## `testing`
-
-| rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
-|---|---|---|---|---|
-| `find_counter_id_by_session_blocking(&AeronCountersReader, i32, Duration) -> Result<i32, AeronCError>` | safe | `find_counter_id_by_session_blocking(&AeronCountersReader, i32, Option<i64>, Duration) -> Result<i32, AeronCError>` | safe | For tests. |
-| `find_counter_id_by_session_in_archive_blocking(&AeronCountersReader, i32, i64, Duration) -> Result<i32, AeronCError>` | safe | `find_counter_id_by_session_blocking(&AeronCountersReader, i32, Option<i64>, Duration) -> Result<i32, AeronCError>` | safe | For tests. Pass Some(archive_id) before the timeout. |
-| `find_unused_udp_port(u16) -> Option<u16>` | safe | `find_unused_udp_port(u16) -> Option<u16>` | safe | Available with all features. Starts at a process offset and skips reserved ports. |
-| — | — | `find_unused_udp_ports(u16) -> Option<[u16; N]>` | safe |  |
-| — | — | `wait_for_recording(&AeronArchive, i32, i32, Duration) -> Result<RecordingProgress, AeronCError>` | safe | For tests. Blocks. In production call AeronArchive::poll_for_recording in your loop. |
-| — | — | `wait_for_recording_id(&AeronArchive, i64, Duration) -> Result<RecordingProgress, AeronCError>` | safe | For tests. Blocks. In production call AeronArchive::poll_for_recording_id in your loop. |
-| `set_panic_hook()` | safe | — | — | Install your test hook with std::panic::set_hook. No bundled hook formats a backtrace for the IDE and aborts the process. |
 
 ## `testing::EmbeddedDriver`
 
@@ -891,9 +922,9 @@ Unchanged, but these no longer return an error when the context is already in us
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
-| — | — | `ifa_name_owned(&self) -> String` | safe |  |
-| — | — | `with_ifa_name(&self, impl FnOnce(&str) -> R) -> R` | safe |  |
-| `ifa_name(&self) -> &str` | unsafe | `ifa_name(&self) -> &str` | unsafe | Same declaration. For a copy use ifa_name_owned. |
+| — | — | `ifa_name_owned(&self) -> String` | safe | Needs `internals`. |
+| — | — | `with_ifa_name(&self, impl FnOnce(&str) -> R) -> R` | safe | Needs `internals`. |
+| `ifa_name(&self) -> &str` | unsafe | `ifa_name(&self) -> &str` | unsafe | Needs `internals`. Same declaration. For a copy use ifa_name_owned. |
 
 ## `ManualAeronDriver`
 
@@ -902,6 +933,14 @@ Unchanged, but these no longer return an error when the context is already in us
 | — | — | `close(self) -> Result<(), AeronCError>` | safe |  |
 | — | — | `context(&self) -> Ref<AeronDriverContext>` | safe |  |
 | — | — | `name_thread_as_conductor(&self) -> Result<(), AeronCError>` | safe |  |
+
+## `MessageTooLong`
+
+| rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
+|---|---|---|---|---|
+| — | — | `length(&self) -> usize` | safe |  |
+| — | — | `max_length(&self) -> usize` | safe |  |
+| — | — | `new(usize, usize) -> Self` | safe | For tests of your own error handling. |
 
 ## `WorkCount`
 
@@ -915,15 +954,16 @@ Unchanged, but these no longer return an error when the context is already in us
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
-| — | — | `resolve(&Aeron, Option<i64>, i32, Instant) -> Result<Self, AeronCError>` | safe |  |
-| — | — | `resolve_recording(&Aeron, Option<i64>, i64, Instant) -> Result<Self, AeronCError>` | safe |  |
-| — | — | `wait_until(&self, i64, Instant) -> Result<RecordingWait, AeronCError>` | safe |  |
+| — | — | `resolve(&Aeron, Option<i64>, i32, Instant) -> Result<Self, AeronCError>` | safe | For tests. Blocks. |
+| — | — | `resolve_recording(&Aeron, Option<i64>, i64, Instant) -> Result<Self, AeronCError>` | safe | For tests. Blocks. |
+| — | — | `wait_until(&self, i64, Instant) -> Result<RecordingWait, AeronCError>` | safe | For tests. Blocks. |
 
 ## `AeronImageConstants`
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
 | `new(&AeronSubscription, &CStr, i64, i64, usize, usize, usize, i32, i32, i32) -> Result<Self, AeronCError>` | unsafe | `new(&AeronSubscription, &CStr, i64, i64, usize, usize, usize, i32, i32, i32) -> Result<Self, AeronCError>` | safe |  |
+| `subscription(&self) -> AeronSubscriptionLent` | safe | `subscription(&self) -> Option<AeronSubscriptionLent>` | safe | None in constants that you read after the stream of the image has ended. |
 
 ## `AeronPublicationErrorValuesOwned`
 
@@ -938,14 +978,6 @@ Unchanged, but these no longer return an error when the context is already in us
 |---|---|---|---|---|
 | — | — | `code(self) -> i64` | safe |  |
 | — | — | `from_code(i64) -> Self` | safe |  |
-
-## `MessageTooLong`
-
-| rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
-|---|---|---|---|---|
-| — | — | `length(&self) -> usize` | safe |  |
-| — | — | `max_length(&self) -> usize` | safe |  |
-| — | — | `new(usize, usize) -> Self` | safe | For tests of your own error handling. |
 
 ## `ReplaySessionId`
 
@@ -971,7 +1003,7 @@ Unchanged, but these no longer return an error when the context is already in us
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
-| `handle_aeron_ifaddr_func(&mut self, &str, &SockaddrRef, &SockaddrRef, c_uint) -> c_int` | safe | `handle_aeron_ifaddr_func(&mut self, &str, &SockaddrRef, Option<&SockaddrRef>, c_uint) -> c_int` | safe | The netmask is optional. |
+| `handle_aeron_ifaddr_func(&mut self, &str, &SockaddrRef, &SockaddrRef, c_uint) -> c_int` | safe | `handle_aeron_ifaddr_func(&mut self, &str, &SockaddrRef, Option<&SockaddrRef>, c_uint) -> c_int` | safe | Needs `internals`. The netmask is optional. |
 
 ## `AeronPosition`
 
@@ -1001,7 +1033,7 @@ Unchanged, but these no longer return an error when the context is already in us
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
-| `new(&CStr, &CStr) -> Result<Self, AeronCError>` | unsafe | `new(&CStr, &CStr) -> Result<Self, AeronCError>` | safe |  |
+| `new(&CStr, &CStr) -> Result<Self, AeronCError>` | unsafe | `new(&CStr, &CStr) -> Result<Self, AeronCError>` | safe | Needs `internals`. |
 
 ## `ChannelCongestionControl`
 
@@ -1013,7 +1045,40 @@ Unchanged, but these no longer return an error when the context is already in us
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
-| `aeron_poll(&self, c_ulong, c_int) -> Result<i32, AeronCError>` | safe | `aeron_poll(&self, c_ulong, c_int) -> Result<i32, AeronCError>` | unsafe | Now unsafe, because C trusts the count. |
+| `aeron_poll(&self, c_ulong, c_int) -> Result<i32, AeronCError>` | safe | `aeron_poll(&self, c_ulong, c_int) -> Result<i32, AeronCError>` | unsafe | Needs `internals`. Now unsafe, because C trusts the count. |
+
+## Types and constants
+
+| rusteron 0.3.8 | ergo-aeron | What to do |
+|---|---|---|
+| `AeronArchiveReplicationParamsOwned` | `AeronArchiveReplicationParams` |  |
+| `AeronArchiveSourceLocation` | `SourceLocation` |  |
+| `AeronAgentRunner` | Your own loop, on a `std::thread` |  |
+| `AeronIdleStrategyKind` | `NativeIdleStrategy` |  |
+| `PERSISTENT_SUBSCRIPTION_FROM_LIVE` | `StartPosition::Live` |  |
+| `PERSISTENT_SUBSCRIPTION_FROM_START` | `StartPosition::Beginning` |  |
+| `SOURCE_LOCATION_LOCAL` | `SourceLocation::Local` |  |
+| `SOURCE_LOCATION_REMOTE` | `SourceLocation::Remote` |  |
+| `MAX_OFFER_PARTS` | `MAX_OFFER_PARTS` | 64, up from 8. |
+| `AeronOfferError::Error` | `AeronOfferError::Error` | Holds a `Box<AeronCError>`. Make one with `AeronOfferError::from(error)`. |
+| `AeronErrorType::GenericError` | The cause, such as `AeronErrorType::Native(errno)` | A failed call no longer gives it. |
+| `AeronErrorType::PublicationError` | The cause, such as `AeronErrorType::Native(errno)` | A failed call no longer gives it. |
+
+New: `RecordingProgress`, `RecordingSignal`, `RecordingSubscriptionId`, `RecordingState`, `extensions::DriverIdleStrategies`, `extensions::DriverIdleStrategy`, `extensions::NativeNameResolver`, `extensions::SendResult`, `testing::DataInRangeLoss`, `testing::SetupAtPositionLoss`, `ManualAeronDriver`, `MessageTooLong`, `WorkCount`, `testing::RecordingProgressExt`, `ChannelStatus`, `ReplaySessionId`, `RunningAeronDriver`, `ChannelCongestionControl`, `AeronClaimError`, `AutoStop`, `ChannelFlowControl`, `BUILD`, `NativeIdleStrategy`, `ReplayLimit`, `ReplayMergeClock`, `SessionId`, `StartPosition`, `TimestampOffset`, `UnknownSystemCounterId`, `extensions::STRATEGY_COUNTER_TYPE_ID`, `testing::RecordingWait`.
+
+Gone, because they are the inside of the client or the driver: `AeronDriverConductor`, `AeronDriverConductorClientCommand`, `AeronDriverConductorDriverCommand`, `AeronDriverConductorProxy`, `AeronDriverContextBindingsClientdEntry`, `AeronDriverManagedResource`, `AeronDriverNativeResourceAgent`, `AeronDriverNativeResourceAgentCommandResult`, `AeronDriverNativeResourceAgentProxy`, `AeronDriverNativeResourceAgentProxyCmdFreeLogBuffer`, `AeronDriverNativeResourceAgentProxyCmdMapLogBuffer`, `AeronDriverNativeResourceAgentProxyCmdParseChannel`, `AeronDriverNativeResourceAgentProxyCmdResolveAddress`, `AeronDriverReceiver`, `AeronDriverReceiverImageEntry`, `AeronDriverReceiverPendingSetupEntry`, `AeronDriverReceiverProxy`, `AeronDriverSender`, `AeronDriverSenderNetworkPublicationEntry`, `AeronDriverSenderProxy`, `AeronDriverUriPublicationParams`, `AeronDriverUriSubscriptionParams`, `Addrinfo`, `AeronAtomicCounter`, `AeronBroadcastDescriptor`, `AeronBroadcastRecordDescriptor`, `AeronBroadcastTransmitter`, `AeronChannelEndpointStatusKeyLayout`, `AeronClient`, `AeronClientTimeout`, `AeronClockCache`, `AeronCongestionControlStrategy`, `AeronCorrelatedCommand`, `AeronCounterCommand`, `AeronCounterLink`, `AeronCounterUpdate`, `AeronCountersManager`, `AeronDataPacketDispatcher`, `AeronDataPacketDispatcherStreamInterest`, `AeronDeque`, `AeronDestinationByIdCommand`, `AeronDestinationCommand`, `AeronDistinctErrorLog`, `AeronDistinctErrorLogObservationList`, `AeronDistinctObservation`, `AeronDlLoadedLibsState`, `AeronDutyCycleStallTracker`, `AeronEndOfLifeResource`, `AeronErrorLogEntry`, `AeronErrorResponse`, `AeronFeedbackDelayGeneratorState`, `AeronFlowControlMaxOptions`, `AeronFlowControlStrategy`, `AeronFlowControlStrategySupplierFuncTableEntry`, `AeronFlowControlTaggedOptions`, `AeronGetNextAvailableSessionIdCommand`, `AeronHeartbeatTimestampKeyLayout`, `AeronImageBuffersReady`, `AeronImageMessage`, `AeronInt64CounterMap`, `AeronInt64ToPtrHashMap`, `AeronInt64ToTaggedPtrEntry`, `AeronInt64ToTaggedPtrHashMap`, `AeronIpcPublication`, `AeronIpcPublicationEntry`, `AeronLingerResourceEntry`, `AeronLocalSockaddrKeyLayout`, `AeronLossDetector`, `AeronLossDetectorGap`, `AeronLossGenerator`, `AeronMpscRb`, `AeronNamedInterface`, `AeronNetworkPublication`, `AeronNetworkPublicationEntry`, `AeronNextAvailableSessionIdResponse`, `AeronOperationSucceeded`, `AeronParsedAddress`, `AeronParsedInterface`, `AeronPublicationBuffersReady`, `AeronPublicationCommand`, `AeronPublicationError`, `AeronPublicationImage`, `AeronPublicationImageConnection`, `AeronPublicationImageEntry`, `AeronPublicationLink`, `AeronRbDescriptor`, `AeronRbRecordDescriptor`, `AeronReceiveChannelEndpoint`, `AeronReceiveChannelEndpointEntry`, `AeronReceiveDestination`, `AeronReceiveDestinationEntry`, `AeronRejectImageCommand`, `AeronRemoveCounterCommand`, `AeronRemovePublicationCommand`, `AeronRemoveSubscriptionCommand`, `AeronRetransmitAction`, `AeronRetransmitHandler`, `AeronSendChannelEndpoint`, `AeronSendChannelEndpointEntry`, `AeronSpscConcurrentArrayQueue`, `AeronSpscRb`, `AeronStaticCounterCommand`, `AeronStaticCounterResponse`, `AeronStreamPositionCounterKeyLayout`, `AeronSubscribable`, `AeronSubscribableListEntry`, `AeronSubscriptionCommand`, `AeronSubscriptionLink`, `AeronSubscriptionReady`, `AeronSystemCounters`, `AeronTerminateDriverCommand`, `AeronTetherablePosition`, `AeronUdpChannel`, `AeronUdpChannelAsyncParse`, `AeronUdpChannelDataPaths`, `AeronUdpChannelIncomingInterceptor`, `AeronUdpChannelInterceptorBindings`, `AeronUdpChannelOutgoingInterceptor`, `AeronUdpDestinationEntry`, `AeronUdpDestinationTracker`, `AeronWildcardPortManager`, `Mmsghdr`. The types that end in `Ref`, `Callback` or `Logger` for them are gone too. The raw types are in `ergo_aeron::bindings`.
+
+## Calls that need the `internals` feature
+
+Whole types: `AeronClientRegisteringResource`, `AeronDataHeader`, `AeronDataHeaderAsLongs`, `AeronErrorHeader`, `AeronFrameHeader`, `AeronIdleStrategy`, `AeronIfaddrFuncCallback`, `AeronIpcChannelParams`, `AeronLogbufferMetadata`, `AeronMappedBuffer`, `AeronMappedRawLog`, `AeronNakHeader`, `AeronOptionHeader`, `AeronPerThreadError`, `AeronResolutionHeader`, `AeronResolutionHeaderIpv4`, `AeronResolutionHeaderIpv6`, `AeronResponseSetupHeader`, `AeronRttmHeader`, `AeronSendChannelLossSupplierFuncCallback`, `AeronSendChannelLossSupplierFuncLogger`, `AeronSetupHeader`, `AeronStatusMessageHeader`, `AeronStatusMessageOptionalHeader`, `AeronStrToPtrHashMapForEachFuncCallback`, `AeronStrToPtrHashMapForEachFuncLogger`, `AeronUdpChannelParams`, `AeronUri`, `AeronUriParam`, `AeronUriParams`, `AeronUriParseCallbackCallback`, `Ifaddrs`, `In6Addr`, `InAddr`, `Iovec`, `Msghdr`, `Pollfd`, `Sockaddr`, `Timespec`.
+
+- `Aeron`: `agent_on_start_load`, `close_socket`, `config_parse_duration_ns`, `config_parse_inferable_boolean`, `config_parse_int32`, `config_parse_int64`, `config_parse_size64`, `config_parse_uint32`, `config_parse_uint64`, `config_prop_warning`, `delete_file`, `digit_count`, `err_append`, `err_clear`, `err_set`, `error_code_str`, `file_exists`, `file_length`, `file_resolve`, `find_interface`, `find_unicast_interface`, `flow_control_calculate_retransmission_length`, `format_date`, `format_duration_ns`, `format_number_to_locale`, `format_size64`, `format_source_identity`, `format_to_hex`, `free`, `ftell`, `getsockopt`, `interface_parse_and_resolve`, `ip_addr_resolver`, `ipc_publication_location`, `ipv4_addr_resolver`, `ipv4_netmask_from_prefixlen`, `ipv6_addr_resolver`, `is_directory`, `logbuffer_check_page_size`, `logbuffer_check_term_length`, `lookup_interfaces`, `lookup_interfaces_from_ifaddrs`, `micro_sleep`, `mkdir_recursive`, `msync`, `mutex_destroy`, `mutex_init`, `mutex_lock`, `mutex_unlock`, `nano_sleep`, `net_init`, `netutil_get_so_buf_lengths`, `network_publication_location`, `open_file_append`, `parse_bool`, `parse_duration_ns`, `parse_get_line`, `parse_port_range`, `parse_size64`, `randomised_int32`, `realpath`, `recvmsg`, `res_header_entry_length`, `sendmsg`, `set_errno`, `set_getifaddrs`, `set_socket_non_blocking`, `setsockopt`, `socket`, `socket_bind`, `socket_send`, `temp_dir`, `temp_filename`, `thread_get_affinity`, `thread_get_name`, `thread_set_affinity`, `thread_set_name`, `tmpdir`, `try_parse_ipv4`, `try_parse_ipv6`, `udp_port_resolver`, `usable_fs_space`, `usable_fs_space_disabled`
+- `AeronArchiveContext`: `conclude`, `idle`, `invoke_aeron_client`, `invoke_error_handler`
+- `AeronDriver`: `subscribable_is_active_state`, `uri_get_offset_info`
+- `AeronDriverContext`: `aeron_cnc_length`, `aeron_driver_fill_cnc_metadata`, `aeron_driver_validate_unblock_timeout`, `aeron_driver_validate_untethered_timeouts`, `apply_cpuset_affinity`, `bindings_clientd_create_entries`, `bindings_clientd_find`, `bindings_clientd_find_first_free_index`, `run_storage_checks`, `set_send_channel_loss_supplier`, `validate_mtu_length`
+- `AeronMappedFile`: `aeron_map_existing_file`, `aeron_map_new_file`, `aeron_map_readonly_file`, `aeron_unmap`
+- `AeronPublication`: `image_location`
+- `SockaddrStorage`: `aeron_e_cmp`, `aeron_is_addr_multicast`, `aeron_is_wildcard_addr`, `aeron_is_wildcard_port`, `aeron_set_ipv4_wildcard_host_and_port`, `aeron_set_ipv6_wildcard_host_and_port`
 
 ## Removed callback slots
 
@@ -1025,5 +1090,6 @@ The `..Slot` types, which let you replace a callback while it was in use, are go
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
-| `Ifaddrs::aeron_frees(&self)` | safe | `Ifaddrs::aeron_frees(&self)` | unsafe | Free the matching list exactly once. Prefer Aeron::lookup_interfaces. |
+| `AeronDriverContext::aeron_driver_fill_cnc_metadata(&self)` | safe | `AeronDriverContext::aeron_driver_fill_cnc_metadata(&self)` | unsafe | Needs `internals`. Needs a mapped CnC file. The driver fills it itself. |
+| `Ifaddrs::aeron_frees(&self)` | safe | `Ifaddrs::aeron_frees(&self)` | unsafe | Needs `internals`. Free the matching list exactly once. Prefer Aeron::lookup_interfaces. |
 | `AeronMappedFile::aeron_is_driver_active_with_cnc(&self, i64, i64, log callback) -> bool` | safe | `AeronMappedFile::aeron_is_driver_active_with_cnc(&self, i64, i64, log callback) -> bool` | unsafe | Keep the whole CnC file mapped and pass a non-null logger. Prefer Aeron::is_driver_active. |

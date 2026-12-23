@@ -7,7 +7,8 @@ of a stream, saved to disk. It has a **recording ID**. A message keeps its **pos
 can start a replay at a position that `offer` or `header.position()` gave you. That is the end of the message, so the
 replay starts with the next one.
 
-Requests to the Archive wait for its answer. Make them on a thread that may wait, not on your trading thread.
+Requests on an `AeronArchive` wait for the Archive's answer. Make them before your loop starts, or send them [without
+waiting](failure-recovery.md#no-step-waits) through `archive.proxy()`.
 A replay is a subscription like any other, so you can poll it on the trading thread. See
 [what each call costs](archive-guide.md#what-each-call-costs).
 

@@ -1,5 +1,5 @@
-//! Aeron's C sources, for `ergo-aeron-sys`'s `vendored` build. Building needs CMake and a C
-//! compiler only: no Java, Gradle or network.
+//! Aeron's C sources, for `ergo-aeron-sys`'s `vendored` build. Building needs CMake, C and C++
+//! compilers and, except on Windows, Make. It needs no Java, Gradle or network.
 
 use std::path::PathBuf;
 

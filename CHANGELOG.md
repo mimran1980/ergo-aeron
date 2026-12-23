@@ -31,9 +31,6 @@
 - `MessageTooLong::new` is public, so that you can make an `AeronOfferError::MessageTooLong` in your own tests.
 - `extensions::STRATEGY_COUNTER_TYPE_ID` is the type ID of a flow control strategy's counter, so that a monitor can find
   it.
-- In a checkout, `just benchmark-embedded-ping-pong-rust-profiler` (macOS) and `just benchmark-ipc-throughput-rust-profiler`
-  (Linux) run a benchmark for a profiler. The embedded Rust benchmarks start their own media driver by
-  default.
 
 ### Changed
 
@@ -43,16 +40,17 @@
   `AeronArchiveContext::conclude`. 0.1.0 had them by default. To keep them, add `features = ["internals"]`.
   `AeronUriStringBuilder` reads a channel without it, with `"aeron:ipc".parse()`. The Archive proxy and pollers, the CnC
   file, the loss report, the error log, the counters and the driver's settings stay as they are.
-- `AeronArchiveContext::idle` and `invoke_error_handler`, now of the `internals` feature, are `unsafe`: C calls a
-  callback that a new context does not have.
+- Four of these methods are also `unsafe` now, because C uses something that a new context does not have yet:
+  `AeronArchiveContext::idle` and `invoke_error_handler`, and `AeronDriverContext::run_storage_checks` and
+  `aeron_driver_fill_cnc_metadata`.
 - `Aeron::error_log_read`, `error_log_read_fn` and `error_log_exists` are `unsafe`, because C trusts the lengths in the
-  buffer. `AeronCnc::error_log_read_fn` reads a running driver's log and stays safe.
+  buffer. They return the plain value: remove the `?`. `AeronCnc::error_log_read_fn` reads a running driver's log and
+  stays safe.
 - `Aeron::is_driver_active` looks once and never waits, so you can call it in a loop before you create a client, which
   blocks while no driver runs. It no longer needs the `media-driver` feature, and it works where the driver's directory is
   read-only.
 - The [`failure_recovery`](https://github.com/mimran1980/ergo-aeron/tree/main/ergo-aeron/examples/failure_recovery) example
-  replaces `reconnect`. The writer of the Docker ticker sample connects again in its loop, and waits for no answer there. The
-  other examples wait with an idle strategy, not with a sleep.
+  replaces `reconnect`. The writer of the Docker ticker sample no longer waits while it connects again.
 - `AeronImageConstants::subscription()` returns an `Option`. It is `None` in constants that you read after the stream of
   the image has ended.
 - `OutgoingInterceptor::send` returns `SendResult<'a>`, not `i32`. Return what `next.send(packet)`,
@@ -66,7 +64,6 @@
 
 ### Fixed
 
-- On Windows, `Aeron::realpath` says why a path has no absolute form. It gave the text of an unrelated error.
 - `AeronCountersReader` names a counter ID that is out of range in its error. The error had the message of whatever
   failed before.
 - A request through your own `AeronArchiveProxy` no longer crashes when the publication refuses it and the context has no

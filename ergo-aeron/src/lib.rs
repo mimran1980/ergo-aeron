@@ -101,7 +101,9 @@ pub mod prelude {
 }
 
 /// Helpers for tests: free UDP ports, and with their features an embedded media driver, an Archive
-/// run from Aeron's Java jar, and packet loss.
+/// run from Aeron's Java jar, calls that wait for a recording, and packet loss.
+///
+/// The calls that wait block their thread, so do not use them in the loop of a service.
 pub mod testing {
     #[cfg(feature = "test-loss")]
     mod loss;

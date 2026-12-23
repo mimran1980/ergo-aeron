@@ -53,7 +53,7 @@ look, so keep them out of a busy loop:
 | `client.last_error` | A lock | `client.check_open` |
 | `counters.get_counter_value` | Looks the counter up again | `counters.addr_atomic(id)` once, then load it. Once its owner has closed the counter, another one can take the place |
 | `publication.get_archive_position` | A lock and a scan of every counter | [`RecordingProgress::check`](archive-guide.md#waiting-for-a-recording) |
-| `archive.do_work`, `archive.poll_for_error` | A lock in Aeron | A thread of its own for the Archive |
+| `archive.do_work`, `archive.poll_for_error` | A lock in Aeron | `archive.check_open()`. Call `do_work` while you wait for the answer to a request, and else every few seconds |
 | `ps.poll_messages` on a persistent subscription | Polls its Archive connection as well | A plain subscription, if you need no replay |
 | `handler.lock()` | A lock | An atomic that you share with the callback |
 

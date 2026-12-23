@@ -12,7 +12,7 @@ subscriptions](https://github.com/aeron-io/aeron/wiki/Persistent-Subscriptions).
 ## What each call costs
 
 Only the first three calls belong in a busy loop. The next three do not wait for the Archive, but they take a lock or
-scan counters. A request blocks the thread, so make it at start-up or on a thread that may wait.
+scan counters. A request blocks the thread, so make it before your loop starts or on a thread that may wait.
 
 | Call | Cost |
 | --- | --- |
@@ -23,7 +23,7 @@ scan counters. A request blocks the thread, so make it at start-up or on a threa
 | `publication.get_archive_position()` | A lock and a scan of all the driver's counters |
 | `archive.poll_for_recording(..)` | Two scans of all the driver's counters. Stop calling it once it has found the recording |
 | `context.async_connect()` | Waits for one answer of the media driver, some 30 ms, and up to the driver timeout if the driver is frozen. On the Archive's host, the response channel `aeron:ipc?control-mode=response` avoids that |
-| Every request, such as `start_recording`, `start_replay` or `list_recordings_fn` | **Blocks** until the Archive answers. By default it gives up after 10 seconds without an answer. Sleeps for up to 1 ms between looks |
+| Every request, such as `start_recording`, `start_replay` or `list_recordings_fn` | **Blocks** until the Archive answers. By default it gives up after 10 seconds without an answer. Sleeps for up to 1 ms between looks. `archive.proxy()` sends the same request [without waiting](failure-recovery.md#no-step-waits) |
 
 To change how requests wait, create the context with
 `AeronArchiveContext::with_idle_strategy(NativeIdleStrategy::Yielding)` or another
