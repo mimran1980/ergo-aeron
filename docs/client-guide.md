@@ -124,8 +124,8 @@ A setter takes your closure and returns a `SharedHandler`. Call `handler.lock()`
   hold the lock briefly, or share an atomic with the callback, as `count_errors` does.
 - **Dropping your `SharedHandler` does not remove the callback.** The conductor can call it even after you close
   the subscription, so the client keeps it until the client itself has closed.
-- Each stream that you add with a handler therefore keeps one more closure in memory. In a client that adds many,
-  put large state in an `Arc`.
+- So a program that adds streams with handlers in a loop uses more and more memory until it closes the client. If you pass
+  the same `SharedHandler` to every stream, the client keeps your closure once and only a small entry for each stream.
 
 If a callback can panic, read [callback panics](callback-panics.md).
 
