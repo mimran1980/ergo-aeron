@@ -17,16 +17,17 @@ import sys
 # State that library code keeps today, by file. Lower a number when you remove one. Raise none: a new entry
 # means a check on each call, which costs time on hot paths. Say in the doc comment what the caller must not do.
 # A field, static or argument that a shared reference can change, and what asks for the borrow or the thread.
-GUARD_SHAPES = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?(static\s+(mut\s+)?)?\w+:\s.*(Cell<|\bAtomic[A-Z])"
+GUARD_SHAPES = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?(static\s+(mut\s+)?)?\w+:\s.*(Cell<|\b(Mutex|RwLock|\w+Lock)<|\bCondvar\b|\bAtomic[A-Z])"
                           r"|thread_local!|try_borrow|ThreadId|thread::current")
 GUARDS_TODAY = {
     "code-gen/src/aeron_custom.rs": 5,
-    "code-gen/src/common.rs": 13,
+    "code-gen/src/common.rs": 16,
     "ergo-aeron/src/media_driver/extensions/congestion.rs": 2,
     "ergo-aeron/src/media_driver/extensions/duty_cycle.rs": 2,
     "ergo-aeron/src/media_driver/extensions/flow.rs": 1,
     "ergo-aeron/src/media_driver/extensions/ports.rs": 1,
     "ergo-aeron/src/media_driver/mod.rs": 1,
+    "ergo-aeron/src/windows_paths.rs": 1,
 }
 LIBRARY = ("code-gen/src", "ergo-aeron/src", "ergo-aeron-sys/src", "ergo-aeron-driver/src")
 
@@ -34,7 +35,12 @@ LIBRARY = ("code-gen/src", "ergo-aeron/src", "ergo-aeron-sys/src", "ergo-aeron-d
 C_NAME = re.compile(r'"((?:aeron|[gs]et)_\w*[a-z0-9]|ifaddrs|iovec|in6?_addr|msghdr|pollfd|sockaddr\w*|timespec)"')
 # A method compared with a name that is not one of these, which any C type can have
 METHOD_NAME = re.compile(r'struct_method_name\b.*?(?:[!=]=|,)\s*("\w+"(?:\s*\|\s*"\w+")*)')
-CONVENTIONS = {"close", "constants", "poll", "put", "reset"}
+CONVENTIONS = {"close", "constants", "copy", "from_native", "from_ptr", "get", "new", "poll", "put", "reset", "set"}
+# Any other place that compares a name: `name == "x"`, `["x"].contains(&name)`, or a match arm. Only the names of methods
+# that ergo-aeron has count. These lines are about arguments, not methods: `arg.name == "x"`, and these words.
+COMPARED = re.compile(r'[!=]=|=>|matches!\(|\.contains\(')
+ARGUMENT = re.compile(r"\b(?!method\b)\w+\.name\b")
+ARGUMENT_NAMES = {"clientd", "errcode", "message", "state"}
 # c_facts.rs is the place for names. thread_safety.rs lists the reviewed handles, and docs/thread-safety.md links to it.
 # The rest is not generating code: ergo-aeron gets it as it is.
 MAY_NAME = ("c_facts.rs", "thread_safety.rs", "common.rs", "aeron_custom.rs", "aeron_custom_archive.rs")
@@ -102,21 +108,30 @@ def guards(root):
     return problems
 
 
-def c_name(line):
-    """The C function, type or method that this line of the generator names."""
+def methods(root):
+    """The names of all functions in the wrappers that the generator writes."""
+    return {name for path in (root / "ergo-aeron/src/generated").rglob("*.rs")
+            for name in re.findall(r"\bfn (\w+)", path.read_text())}
+
+
+def c_name(line, known):
+    """The C function, type or method that this line of the generator names. `known` are the methods."""
     if found := C_NAME.search(line):
         return found[1]
     compared = [name for names in METHOD_NAME.findall(line) for name in re.findall(r"\w+", names)]
+    if COMPARED.search(line) and not ARGUMENT.search(line):
+        # What an arm returns is not compared
+        compared += known.intersection(re.findall(r'"(\w+)"', line.partition("=>")[0])) - ARGUMENT_NAMES
     return next((name for name in compared if name not in CONVENTIONS), None)
 
 
 def names(root):
-    problems = []
+    problems, known = [], methods(root)
     for path in sorted((root / "code-gen/src").rglob("*.rs")):
         if path.name in MAY_NAME or path.name.endswith("_tests.rs"):
             continue
         for number, line in outside_tests(path.read_text()):
-            if found := c_name(line):
+            if found := c_name(line, known):
                 problems.append(f"{path.relative_to(root)}:{number}: do not treat {found} by its name here. Find a "
                                 "rule in its signature or docs, write the method by hand in aeron_custom.rs, or add a "
                                 "fact with its reason to code-gen/src/c_facts.rs and ask for that\n"
@@ -157,8 +172,8 @@ def documented(root, words, kinds="fn"):
 
 
 def code_only(text):
-    """Rust without its comments and strings, at the same places."""
-    return RUST_TEXT.sub(lambda found: re.sub(r"[^\n]", " ", found[0]), text)
+    """Rust without its comments and the text of its strings, at the same places."""
+    return RUST_TEXT.sub(lambda found: re.sub(r'[^\n"]', " ", found[0]), text)
 
 
 def calls_in_loops(code, waits):
@@ -207,7 +222,9 @@ def blocking(root):
     functions = "|".join(sorted(f"{owner}::{name}" for owner, name, takes_self in slow if not takes_self)) or "-"
     # The Archive proxy has requests of the same names, which do not wait
     waits = re.compile(rf"(?<!proxy)(?<!proxy\(\))(?<!\s)\s*\.({methods})\s*\(|\b({functions})\s*\("
-                       r"|\bsleep\((?![^;]*\)\s*\.await)")
+                       # The waits of Rust's own library: for a time, a thread, a message or a signal
+                       r"|\bsleep\((?![^;]*\)\s*\.await)|\b(?:park|park_timeout|block_on)\s*\("
+                       r"|\.(?:join\s*\(\s*\)|(?:recv|recv_timeout|wait|wait_timeout|wait_while)\s*\()")
     for_tests = "|".join(sorted(name for _, name, _ in documented(root, "For tests:", "fn|trait"))) or "-"
     tests_only = re.compile(rf"\b({for_tests})\b")
     problems = []

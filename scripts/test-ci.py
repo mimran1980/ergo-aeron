@@ -94,7 +94,8 @@ echo "test result: ok. 1 passed; 0 failed;"
         self.rules("guards", {"ergo-aeron/src/client/new.rs": "// AtomicBool in a comment\nfn offer() {}\n"}, None)
         self.rules("guards", {"ergo-aeron/src/client/new.rs": "#[cfg(test)]\nmod tests {\n    static N: AtomicU32 = X;\n}\n"}, None)
         for field in ("frozen: AtomicBool,", "busy: Cell<u8>,", "pub(crate) owner: RefCell<Option<u64>>,",
-                      "state: std::sync::atomic::AtomicU8,", "static BUSY: AtomicU8 = AtomicU8::new(0);"):
+                      "state: std::sync::atomic::AtomicU8,", "static BUSY: AtomicU8 = AtomicU8::new(0);",
+                      "in_callback: std::sync::Mutex<bool>,", "owner: RwLock<Option<u64>>,", "seen: OnceLock<u64>,"):
             self.rules("guards", {"ergo-aeron/src/client/new.rs": f"struct Context {{\n    {field}\n}}\n"}, "client/new.rs")
 
     def test_name_rule(self):
@@ -107,6 +108,14 @@ echo "test result: ok. 1 passed; 0 failed;"
                      'if method.struct_method_name == "errmsg" { return; }',
                      'matches!(&*method.struct_method_name, "poll" | "errmsg")']:
             self.rules("names", {source: tests + f"fn a() {{\n    {line}\n}}\n"}, "generator.rs:6: do not treat ")
+        # Any comparison with the name of a method that ergo-aeron has
+        wrappers = {"ergo-aeron/src/generated/aeron.rs": "    pub fn position(&self) -> i64 {\n"}
+        for line in ['"position" => format_ident!("current_position"),', '"limit" | "position" if owned => {',
+                     'if name == "position" {', 'if ["position", "limit"].contains(&name) {',
+                     'matches!(name, "limit" | "position")']:
+            self.rules("names", {source: f"{line}\n", **wrappers}, "generator.rs:1: do not treat position")
+        for line in ['"limit" => format_ident!("position"),', 'if arg.name == "position" {', 'let first = "position";']:
+            self.rules("names", {source: f"{line}\n", **wrappers}, None)
         # What every type of a kind has, and a module of the generator
         self.rules("names", {source: 'fn a() {\n    method.struct_method_name == "poll"\n}\n'}, None)
         self.rules("names", {source: "", "code-gen/src/generator/safety_tests.rs": 'const A: &str = "aeron_errmsg";\n',
@@ -154,6 +163,7 @@ pub fn wait_for_recording(archive: &AeronArchive) {}
             .list_fn(id);
         let level = Level::new(&settings);
         sleep(Duration::from_millis(1)).await;
+        let path = folder.join("prices");
         for _ in 0..2 { idle.idle(0); }
     }
     archive.list_fn(|_| {})?;
@@ -167,7 +177,8 @@ pub fn wait_for_recording(archive: &AeronArchive) {}
                    None)
         for line in ("let result = adding.poll_blocking(TIMEOUT)?;", "std::thread::sleep(Duration::from_millis(500));",
                      "archive\n        .list_fn(|_| {})?;", "let client = Aeron::new(&context)?;",
-                     "let client = Aeron::new(&context)?; // blocks:"):
+                     "let client = Aeron::new(&context)?; // blocks:", "std::thread::park_timeout(Duration::from_millis(1));",
+                     "worker.join().unwrap();", "let price = prices.recv()?;", "ready.wait_timeout(guard, T);"):
             for shape in ("fn main() {{\n    loop {{\n    {}\n    }}\n}}\n",
                           "fn main() {{\n    'a: while let Some(x) = next() {{\n    if x {{\n    {}\n    }}\n    }}\n}}\n",
                           "fn main() {{\n    for i in 0..3 {{\n    {}\n    }}\n}}\n",

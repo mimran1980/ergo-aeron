@@ -89,7 +89,7 @@ impl Servers {
     pub fn kill(&mut self, server: Server) -> Result<(), Box<dyn Error>> {
         if let Some(mut child) = self.running[server as usize].take() {
             child.kill()?;
-            child.wait()?;
+            child.wait()?; // blocks: for a moment, because the process was just killed
         }
         Ok(())
     }

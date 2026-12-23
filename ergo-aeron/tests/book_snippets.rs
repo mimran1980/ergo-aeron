@@ -189,7 +189,7 @@ fn share_publication(client: &Aeron) -> Result<(), Box<dyn std::error::Error>> {
         Ok(received)
     });
     for producer in producers {
-        producer.join().map_err(|_| "producer panicked")??;
+        producer.join().map_err(|_| "producer panicked")??; // blocks: each thread ends by itself
     }
     let received = consumer.join().map_err(|_| "consumer panicked")??;
     assert_eq!(received, 4);
