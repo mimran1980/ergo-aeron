@@ -23,6 +23,17 @@ class Checks(unittest.TestCase):
                                 env={**os.environ, "PATH": f"{self.root}:{os.environ['PATH']}", **env})
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
 
+    def rules(self, rule, files, bad, *args):
+        """Run one rule of check-rules.py on a tree with these files, and demand `bad` in its message."""
+        for name, text in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        cmd = [sys.executable, "-I", SCRIPTS / "check-rules.py", rule, *args, "--root", self.root]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1 if bad else 0, result.stderr)
+        self.assertIn(bad or "", result.stderr)
+
     def test_filter(self):
         suite = 'echo "test result: ok. $COUNT passed; 0 failed;"; exit "$STATUS"'
         for count, status in [("1", "0"), ("0", "0"), ("1", "1")]:
@@ -69,6 +80,11 @@ echo "test result: ok. 1 passed; 0 failed;"
         page.write_text(page.read_text().replace(":ipc_hello", ":missing"))
         with self.assertRaisesRegex(SystemExit, "missing"):
             sources(self.root)
+
+
+    def test_guard_rule(self):
+        self.rules("guards", {"ergo-aeron/src/client/new.rs": "// AtomicBool in a comment\nfn offer() {}\n"}, None)
+        self.rules("guards", {"ergo-aeron/src/client/new.rs": "struct Context { frozen: AtomicBool }\n"}, "client/new.rs")
 
 
 if __name__ == "__main__":
