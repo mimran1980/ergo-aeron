@@ -27,9 +27,9 @@ rust-version = "1.95.0"
 bindgen         = "=0.73.2" # the checked-in bindings depend on its exact output
 cc              = "1.0.38"  # Display for cc::Error
 cmake           = "0.1.22"  # Config::env
-ergo-aeron      = { path = "ergo-aeron", version = "=0.1.0" }
-ergo-aeron-src  = { path = "ergo-aeron-src", version = "=0.1.0" }
-ergo-aeron-sys  = { path = "ergo-aeron-sys", version = "=0.1.0" }
+ergo-aeron      = { path = "ergo-aeron", version = "=0.1.1" }
+ergo-aeron-src  = { path = "ergo-aeron-src", version = "=0.1.1" }
+ergo-aeron-sys  = { path = "ergo-aeron-sys", version = "=0.1.1" }
 criterion       = "0.8"
 ctrlc           = "3.5"
 hdrhistogram    = "7.6"

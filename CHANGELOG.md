@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.1+aeron.1.54.4 - 2026-12-23
+
 ### Added
 
 - Windows on x86-64 (`x86_64-pc-windows-msvc`): the client, the Archive client, the media driver and the three driver

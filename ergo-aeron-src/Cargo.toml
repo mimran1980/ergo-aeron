@@ -1,6 +1,6 @@
 [package]
 name = "ergo-aeron-src"
-version = "0.1.0+aeron.1.54.4"
+version = "0.1.1+aeron.1.54.4"
 authors.workspace = true
 edition = "2024"
 rust-version.workspace = true
