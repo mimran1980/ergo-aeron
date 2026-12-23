@@ -42,8 +42,10 @@ Look with `client.check_open()` on each pass. A poll does not tell you: on a dea
 | `Aeron::is_driver_active` returns `false` | Nothing. Look again before you create a client | – | No driver runs yet | – |
 
 **A dead driver or your own pause?** The log tells you. `MediaDriver keepalive: age=10124ms` is a silent driver, so look
-there. `service interval exceeded` and `client timeout from driver` are pauses of your own process. Look for a frozen
-container, a debugger, or a machine without a free CPU. If the whole machine stood still, you can see either.
+there. `service interval exceeded` and `client timeout from driver` are pauses of your own process. So is
+`unexpected close of heartbeat timestamp counter`, although its kind is `ClientErrorDriverTimeout`: the driver gave your
+client up just before the pause ended. Look for a frozen container, a debugger, or a machine without a free CPU. If the
+whole machine stood still, you can see either.
 
 When the driver goes, or is frozen for that long, an Archive on the same host ends too. Something must start both again,
 such as systemd or Kubernetes. After a crash, a new one refuses to start for about 10 seconds.
