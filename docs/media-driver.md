@@ -30,21 +30,25 @@ cargo binstall ergo-aeron-driver                                       # downloa
 ERGO_AERON_SYS_C_MARCH=native cargo install --force ergo-aeron-driver  # compile Aeron's C code for this CPU
 ```
 
-The last one needs the tools for a [source build](../BUILD.md#building-from-source). To compile for another host, name
+The last one is for Linux and macOS, and needs the tools for a [source build](../BUILD.md#building-from-source). To
+compile for another host, name
 its CPU, such as `x86-64-v3`.
 
 - `-Dname=value` sets a property, such as `-Daeron.dir=/dev/shm/orders`. Each property also has an environment
   variable, here
   `AERON_DIR`. A property wins over the variable. Aeron's wiki [lists the
-  properties](https://github.com/aeron-io/aeron/wiki/Configuration-Options) and what each one does.
-- `aeronmd aeron.properties` reads properties from a file. The file wins over `-D`.
-- To stop the driver, send SIGTERM or SIGINT, as Kubernetes and systemd do. A client can stop it too, if you start it with
+  properties](https://github.com/aeron-io/aeron/wiki/Configuration-Options) and what each one does. Do not end the
+  value with a backslash, as in `-Daeron.dir=C:\aeron\`: Aeron then ignores the option.
+- `aeronmd aeron.properties` reads properties from a file. The file wins over `-D`. Aeron ignores a file that does not
+  exist. On Windows it reads the file in the code page of the computer, not in UTF-8, so keep the paths in it to ASCII
+  or set them with `AERON_DIR`.
+- To stop the driver, send SIGTERM or SIGINT, as Kubernetes and systemd do. On Windows, press Ctrl+C. A client can stop it too, if you start it with
   `-Daeron.driver.termination.validator=allow`.
 
 | Exit status after | `aeronmd` | `media_driver` |
 | --- | --- | --- |
 | A client's request | 0 | 0 |
-| SIGTERM or SIGINT | 15 or 2 | 0 |
+| SIGTERM or SIGINT, or Ctrl+C | 15 or 2 | 0 |
 | SIGHUP | Killed by the signal | 0 |
 | A failed start | 1 | 1 |
 
@@ -60,7 +64,7 @@ and fill in these two functions, which run before the driver is created. See [dr
 ## The driver directory
 
 The driver and its clients share files in one directory. By default it is `/dev/shm/aeron-<user name>` on Linux, which
-is shared memory, and `aeron-<user name>` in `$TMPDIR` on macOS.
+is shared memory. It is `aeron-<user name>` in `$TMPDIR` on macOS and in `%TEMP%` on Windows.
 
 - **Both sides must use the same directory.** If the client runs as another user or in another container, set
   `AERON_DIR` for both. A client that looks in the wrong place fails after 10 seconds with `CnC file not created:

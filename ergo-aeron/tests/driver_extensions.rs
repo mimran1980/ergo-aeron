@@ -8,6 +8,11 @@ use std::{
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+fn temp_dir(name: &str) -> String {
+    let name = format!("ergo-aeron-{name}-{}", std::process::id());
+    std::env::temp_dir().join(name).to_string_lossy().into_owned()
+}
+
 #[test]
 fn manual_work_errors_leave_message_capture_to_the_caller() {
     unsafe extern "C" fn fail_work(_: *mut std::ffi::c_void) -> i32 {
@@ -15,9 +20,7 @@ fn manual_work_errors_leave_message_capture_to_the_caller() {
     }
 
     let context = AeronDriverContext::new().unwrap();
-    context
-        .set_dir(&format!("/tmp/ergo-aeron-work-error-{}", std::process::id()).into_c_string())
-        .unwrap();
+    context.set_dir(&temp_dir("work-error").into_c_string()).unwrap();
     context.set_dir_delete_on_start(true).unwrap();
     context.set_dir_delete_on_shutdown(true).unwrap();
     context.set_threading_mode(AeronThreadingMode::Invoker).unwrap();
@@ -646,9 +649,7 @@ fn idle_context<T: ergo_aeron::extensions::IdleStrategy>(strategy: impl Fn(usize
 #[serial_test::serial(driver_extensions)]
 fn added_duty_trackers_preserve_native_stall_counters_for_every_role() {
     let context = AeronDriverContext::new().unwrap();
-    context
-        .set_dir(&format!("/tmp/ergo-aeron-duty-observer-{}", std::process::id()).into_c_string())
-        .unwrap();
+    context.set_dir(&temp_dir("duty-observer").into_c_string()).unwrap();
     context.set_dir_delete_on_start(true).unwrap();
     context.set_dir_delete_on_shutdown(true).unwrap();
     context.set_threading_mode(AeronThreadingMode::Invoker).unwrap();

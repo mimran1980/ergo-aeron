@@ -35,7 +35,8 @@ impl OutgoingPacket<'_> {
             if iov.iov_len == 0 {
                 &[]
             } else {
-                std::slice::from_raw_parts(iov.iov_base.cast(), iov.iov_len)
+                // Windows declares a 32-bit length
+                std::slice::from_raw_parts(iov.iov_base.cast(), iov.iov_len as usize)
             }
         }
     }
@@ -719,7 +720,7 @@ mod tests {
             let data = if vector.iov_len == 0 {
                 &[]
             } else {
-                unsafe { std::slice::from_raw_parts(vector.iov_base.cast::<u8>(), vector.iov_len) }
+                unsafe { std::slice::from_raw_parts(vector.iov_base.cast::<u8>(), vector.iov_len as usize) }
             };
             state.datagrams.push(data.to_vec());
             unsafe { *bytes_sent += vector.iov_len as i64 };

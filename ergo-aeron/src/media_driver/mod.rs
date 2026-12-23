@@ -385,13 +385,16 @@ fn check_cpus(set: [i32; 4], resolved: [i32; 4]) -> Result<(), AeronCError> {
 /// The thread could not start.
 fn can_pin_to(cpu: u8) -> std::io::Result<bool> {
     use std::os::raw::{c_int, c_void};
+    // Aeron defines both for Windows, under its own names.
     unsafe extern "C" {
+        #[cfg_attr(windows, link_name = "aeron_thread_create")]
         fn pthread_create(
             thread: *mut aeron_thread_t,
             attributes: *const c_void,
             start: extern "C" fn(*mut c_void) -> *mut c_void,
             argument: *mut c_void,
         ) -> c_int;
+        #[cfg_attr(windows, link_name = "aeron_thread_join")]
         fn pthread_join(thread: aeron_thread_t, result: *mut *mut c_void) -> c_int;
     }
     /// Returns null when the thread was pinned.
@@ -721,10 +724,15 @@ mod tests {
 
     #[test]
     fn ipv4_prefix_comparison_uses_both_addresses() {
-        // SAFETY: in_addr contains one initialized integer and owns no external storage.
-        let first = unsafe { InAddr::new(u32::from_ne_bytes([192, 168, 1, 10])).unwrap() };
-        let same_subnet = unsafe { InAddr::new(u32::from_ne_bytes([192, 168, 1, 11])).unwrap() };
-        let other_subnet = unsafe { InAddr::new(u32::from_ne_bytes([192, 168, 2, 10])).unwrap() };
+        let address = |octets: [u8; 4]| {
+            let address = InAddr::new_zeroed_on_heap();
+            // SAFETY: in_addr is four bytes: an integer, which Windows wraps in a union.
+            unsafe { address.get_inner().cast::<[u8; 4]>().write(octets) };
+            address
+        };
+        let first = address([192, 168, 1, 10]);
+        let same_subnet = address([192, 168, 1, 11]);
+        let other_subnet = address([192, 168, 2, 10]);
         assert!(first.aeron_ipv4_does_prefix_match(&same_subnet, 24).unwrap());
         assert!(!first.aeron_ipv4_does_prefix_match(&same_subnet, 32).unwrap());
         assert!(!first.aeron_ipv4_does_prefix_match(&other_subnet, 24).unwrap());
@@ -777,6 +785,11 @@ mod tests {
     #[test]
     fn realpath_reports_a_missing_path_as_an_error() -> Result<(), Box<dyn std::error::Error>> {
         let mut resolved = vec![0u8; 4096];
+        if cfg!(windows) {
+            // Aeron calls `_fullpath` there, which does not check that the path exists
+            assert!(Path::new(&Aeron::realpath(c"/", &mut resolved)?).is_absolute());
+            return Ok(());
+        }
         assert!(Aeron::realpath(c"/no/such/ergo-aeron/path", &mut resolved).is_err());
         assert_eq!(Aeron::realpath(c"/", &mut resolved)?, "/");
         Ok(())
@@ -796,7 +809,7 @@ mod tests {
 
     #[test]
     fn invalid_ip_prefixes_are_rejected_before_calling_native_code() {
-        let ipv4 = InAddr::new(0).unwrap();
+        let ipv4 = InAddr::new_zeroed_on_heap();
         let ipv6 = In6Addr::new_zeroed_on_heap();
         for prefix in [33, usize::MAX] {
             assert!(ipv4.aeron_ipv4_does_prefix_match(&ipv4, prefix).is_err());
@@ -931,6 +944,8 @@ mod tests {
         let stream_id = 32;
 
         let aeron_context = AeronDriverContext::new()?;
+        // The default directory may be that of a driver in use, so it is never deleted
+        aeron_context.set_dir(&crate::media_driver::testing::unique_dir(&aeron_context).into_c_string())?;
         aeron_context.set_dir_delete_on_shutdown(true)?;
         aeron_context.set_dir_delete_on_start(true)?;
 

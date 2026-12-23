@@ -45,6 +45,10 @@ include!("generated/target/aarch64-unknown-linux-gnu.rs");
 include!("generated/target/x86_64-unknown-linux-gnu.rs");
 #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "musl"))]
 include!("generated/target/x86_64-unknown-linux-musl.rs");
+#[cfg(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc"))]
+include!("generated/target/x86_64-pc-windows-msvc.rs");
+#[cfg(windows)]
+include!("windows_paths.rs");
 include!("generated/aeron_custom.rs");
 #[cfg(feature = "archive")]
 include!("generated/aeron_custom_archive.rs");

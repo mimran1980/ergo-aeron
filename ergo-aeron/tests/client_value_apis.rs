@@ -88,6 +88,12 @@ fn stateless_idle_calls_accept_unused_pointers() {
 }
 
 #[test]
+fn connecting_to_a_directory_with_a_nul_is_an_error() {
+    let error = Aeron::connect_dir("a\0b").expect_err("C text ends at the NUL");
+    assert!(error.to_string().contains("NUL"), "{error}");
+}
+
+#[test]
 fn temporary_directory_text_borrows_the_caller_buffer() {
     fn temporary_directory(buffer: &mut [u8]) -> &str {
         Aeron::tmpdir(buffer)

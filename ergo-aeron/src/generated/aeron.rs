@@ -3525,11 +3525,7 @@ impl Aeron {
             let result = aeron_errmsg();
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> {:?}", result);
-            if result.is_null() {
-                String::new()
-            } else {
-                unsafe { std::ffi::CStr::from_ptr(result).to_str().unwrap_or("").to_owned() }
-            }
+            native_text::decoded_text(result, None).into_owned()
         }
     }
     #[inline]
@@ -8358,12 +8354,14 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
     }
     #[doc = r" Read native text without allocating. The borrow is valid only inside the closure."]
     #[doc = r" Missing text and invalid UTF-8 are returned as an empty string."]
+    #[doc = r" On Windows, a directory with letters that are not ASCII is converted, which allocates and takes a lock."]
     #[doc = "Do not call a setter on this object inside the closure."]
     #[inline]
     pub fn with_dir<R>(&self, f: impl FnOnce(&str) -> R) -> R {
         native_text::with_native_text!(native_text_from_ptr(aeron_context_get_dir(self.get_inner())), f)
     }
     #[doc = r" Borrow native text without allocating. Missing text and invalid UTF-8 return an empty string."]
+    #[doc = r" On Windows, a directory with letters that are not ASCII is converted, which allocates and takes a lock."]
     #[doc = r""]
     #[doc = r" # Safety"]
     #[doc = "The `&str` is valid until you call a setter on this object or a clone of it, pass it to `Aeron::new`, or drop it."]
@@ -25391,14 +25389,7 @@ unsafe extern "C" fn aeron_error_handler_t_callback<F: AeronErrorHandlerCallback
         }
         let mut state = unsafe { Handler::<F, P>::lock_raw(clientd) };
         let closure: &mut F = &mut *state;
-        closure.handle_aeron_error_handler(
-            errcode.into(),
-            if message.is_null() {
-                ""
-            } else {
-                unsafe { std::ffi::CStr::from_ptr(message).to_str().unwrap_or("") }
-            },
-        )
+        closure.handle_aeron_error_handler(errcode.into(), &unsafe { native_text::decoded_text(message, None) })
     })
 }
 #[allow(dead_code)]
@@ -25411,14 +25402,7 @@ unsafe extern "C" fn aeron_error_handler_t_callback_shared<F: AeronErrorHandlerC
     message: *const ::std::os::raw::c_char,
 ) -> () {
     let closure = unsafe { &*(clientd as *mut ClientErrorHandler<F>) };
-    closure.report(
-        errcode.into(),
-        if message.is_null() {
-            ""
-        } else {
-            unsafe { std::ffi::CStr::from_ptr(message).to_str().unwrap_or("") }
-        },
-    )
+    closure.report(errcode.into(), &unsafe { native_text::decoded_text(message, None) })
 }
 #[doc = "The error frame handler to be called when the driver notifies the client about an error frame being received."]
 #[doc = " The data passed to this callback will only be valid for the lifetime of the callback. The user should use"]
@@ -28208,17 +28192,7 @@ unsafe extern "C" fn aeron_error_log_reader_func_t_callback<F: AeronErrorLogRead
             observation_count.into(),
             first_observation_timestamp.into(),
             last_observation_timestamp.into(),
-            if error.is_null() {
-                ""
-            } else {
-                unsafe {
-                    std::str::from_utf8(std::slice::from_raw_parts(
-                        error as *const u8,
-                        error_length.try_into().unwrap(),
-                    ))
-                    .unwrap_or("")
-                }
-            },
+            &unsafe { native_text::decoded_text(error, Some(error_length as usize)) },
         )
     })
 }
@@ -28275,17 +28249,7 @@ unsafe extern "C" fn aeron_error_log_reader_func_t_callback_catch<
             observation_count.into(),
             first_observation_timestamp.into(),
             last_observation_timestamp.into(),
-            if error.is_null() {
-                ""
-            } else {
-                unsafe {
-                    std::str::from_utf8(std::slice::from_raw_parts(
-                        error as *const u8,
-                        error_length.try_into().unwrap(),
-                    ))
-                    .unwrap_or("")
-                }
-            },
+            &unsafe { native_text::decoded_text(error, Some(error_length as usize)) },
         )
     })
 }
@@ -28343,17 +28307,7 @@ unsafe extern "C" fn aeron_error_log_reader_func_t_callback_for_once_closure_cat
             observation_count.into(),
             first_observation_timestamp.into(),
             last_observation_timestamp.into(),
-            if error.is_null() {
-                ""
-            } else {
-                unsafe {
-                    std::str::from_utf8(std::slice::from_raw_parts(
-                        error as *const u8,
-                        error_length.try_into().unwrap(),
-                    ))
-                    .unwrap_or("")
-                }
-            },
+            &unsafe { native_text::decoded_text(error, Some(error_length as usize)) },
         )
     })
 }
@@ -30135,6 +30089,7 @@ impl<S: ResourceStorage<aeron_archive_context_t>> AeronArchiveContext<S> {
     }
     #[doc = r" Read native text without allocating. The borrow is valid only inside the closure."]
     #[doc = r" Missing text and invalid UTF-8 are returned as an empty string."]
+    #[doc = r" On Windows, a directory with letters that are not ASCII is converted, which allocates and takes a lock."]
     #[doc = "Do not call a setter on this object or a clone inside the closure."]
     #[inline]
     pub fn with_aeron_directory_name<R>(&self, f: impl FnOnce(&str) -> R) -> R {
@@ -30144,6 +30099,7 @@ impl<S: ResourceStorage<aeron_archive_context_t>> AeronArchiveContext<S> {
         )
     }
     #[doc = r" Borrow native text without allocating. Missing text and invalid UTF-8 return an empty string."]
+    #[doc = r" On Windows, a directory with letters that are not ASCII is converted, which allocates and takes a lock."]
     #[doc = r""]
     #[doc = r" # Safety"]
     #[doc = "The `&str` is valid until you call a setter on this object or a clone of it, or drop it."]
@@ -42310,12 +42266,14 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
     }
     #[doc = r" Read native text without allocating. The borrow is valid only inside the closure."]
     #[doc = r" Missing text and invalid UTF-8 are returned as an empty string."]
+    #[doc = r" On Windows, a directory with letters that are not ASCII is converted, which allocates and takes a lock."]
     #[doc = "Do not call a setter on this object inside the closure."]
     #[inline]
     pub fn with_dir<R>(&self, f: impl FnOnce(&str) -> R) -> R {
         native_text::with_native_text!(native_text_from_ptr(aeron_driver_context_get_dir(self.get_inner())), f)
     }
     #[doc = r" Borrow native text without allocating. Missing text and invalid UTF-8 return an empty string."]
+    #[doc = r" On Windows, a directory with letters that are not ASCII is converted, which allocates and takes a lock."]
     #[doc = r""]
     #[doc = r" # Safety"]
     #[doc = "The `&str` is valid until you call a setter on this object or a clone of it, pass it to `AeronDriver::new`, or drop it."]

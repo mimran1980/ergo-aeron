@@ -22,6 +22,31 @@ mod native_text {
         (!pointer.is_null()).then(|| unsafe { native_text_from_ptr(pointer) })
     }
 
+    /// Text from C that can name a path, such as an error. It is NUL-terminated if there is no `length`.
+    /// Invalid UTF-8 is an empty string. On Windows C writes paths in the code page of the computer, so
+    /// there such text is converted.
+    ///
+    /// # Safety
+    /// The pointer is null, or its text stays live and unchanged for `'a`.
+    pub(super) unsafe fn decoded_text<'a>(
+        pointer: *const std::ffi::c_char,
+        length: Option<usize>,
+    ) -> std::borrow::Cow<'a, str> {
+        // SAFETY: the caller's contract.
+        let bytes: &'a [u8] = unsafe {
+            match length {
+                _ if pointer.is_null() => &[],
+                Some(length) => std::slice::from_raw_parts(pointer.cast(), length),
+                None => std::ffi::CStr::from_ptr(pointer).to_bytes(),
+            }
+        };
+        #[cfg(windows)]
+        if std::str::from_utf8(bytes).is_err() {
+            return super::from_code_page(bytes).into();
+        }
+        std::str::from_utf8(bytes).unwrap_or_default().into()
+    }
+
     // The generator emits tokens, which discard comments in `quote!` blocks.
     macro_rules! borrow_native_text {
         ($read:expr) => {{
@@ -700,7 +725,7 @@ impl Aeron {
     /// The conductor records faults for [`Self::last_error`] and leaves recovery to the caller.
     pub fn connect_dir(dir: &str) -> Result<Aeron, AeronCError> {
         let context = AeronContext::new()?;
-        context.set_dir(&dir.into_c_string())?;
+        context.set_dir(&std::ffi::CString::new(dir).map_err(|_| nul_in_text())?)?;
         Self::connect_with(&context)
     }
 
@@ -1726,7 +1751,8 @@ impl std::error::Error for AeronOfferError {
 }
 
 impl Aeron {
-    /// Read this thread's native error message without a heap allocation.
+    /// Read this thread's native error message without a heap allocation. On Windows, a message that
+    /// names a path with letters that are not ASCII allocates.
     /// The stack copy stays valid if the callback changes the native error buffer.
     #[cold]
     #[inline(never)]
@@ -1755,8 +1781,8 @@ impl Aeron {
         };
         // SAFETY: the first length bytes were initialized above. The callback
         // only borrows this local copy, not native memory.
-        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), length) };
-        callback(code, std::str::from_utf8(bytes).unwrap_or(""))
+        let text = unsafe { native_text::decoded_text(buffer.as_ptr().cast(), Some(length)) };
+        callback(code, &text)
     }
 }
 

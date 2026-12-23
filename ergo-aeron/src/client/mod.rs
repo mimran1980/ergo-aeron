@@ -2644,8 +2644,15 @@ mod tests {
 
         info!("stopping client");
 
-        #[cfg(not(target_os = "windows"))] // not sure why windows version doesn't fire event
-        assert!(available_counter_handler.lock().found_counter);
+        // The conductor hands out the counter before it calls the handlers
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !available_counter_handler.lock().found_counter {
+            assert!(
+                Instant::now() < deadline,
+                "the available counter handler was not called"
+            );
+            sleep(Duration::from_millis(1));
+        }
 
         let reader = aeron.counters_reader();
         assert_eq!(reader.get_counter_label_owned(counter_id, 256)?, "label_buffer");
@@ -6209,7 +6216,7 @@ mod tests {
     // `mprotect` works at page level on malloc'd heap memory on Linux/macOS. The test
     // forks so the mprotect runs in a child and the parent test runner is never at risk.
     //
-    // The test passes when the child exits with SIGABRT.
+    // The test passes when the child exits with SIGABRT. Windows has no `fork`, so it runs on Unix.
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     const PROT_NONE: i32 = 0;
@@ -6219,6 +6226,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     const SYS_PAGESIZE: i32 = 30;
 
+    #[cfg(unix)]
     unsafe extern "C" {
         fn mprotect(addr: *mut core::ffi::c_void, len: usize, prot: i32) -> i32;
         fn sysconf(name: i32) -> isize;
@@ -6226,12 +6234,14 @@ mod tests {
     }
 
     /// Async-signal-safe write of a fixed message to stderr.
+    #[cfg(unix)]
     unsafe fn uaf_write_msg(msg: &[u8]) {
         write(2, msg.as_ptr() as *const core::ffi::c_void, msg.len());
     }
 
     /// Signal handler for SIGBUS / SIGSEGV caught during the mprotect test.
     /// Converts the crash into a clean abort with a diagnostic message.
+    #[cfg(unix)]
     extern "C" fn uaf_sigbus_handler(_sig: i32) {
         unsafe {
             uaf_write_msg(b"\n\n*** CORRECT TEARDOWN *** aeron_close() freed the publication memory\n");
@@ -6258,6 +6268,7 @@ mod tests {
     /// | `_exit(0)` | `mprotect` unsupported on this platform | pass (skip) |
     /// | SIGABRT | freed memory detected via signal handler | **pass (teardown proven)** |
     /// | other signal or non-zero exit | unexpected failure | fail |
+    #[cfg(unix)]
     #[test]
     #[serial]
     fn prove_rc_teardown_frees_via_mprotect() {

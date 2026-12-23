@@ -1455,6 +1455,17 @@ impl<'a> ReturnType<'a> {
     /// safe `From` there) and `&AeronImage::from(image)` otherwise
     pub fn handle_c_to_rs_callback_arg(&self, arg: TokenStream, handlers: &[CHandler], nullable: bool) -> TokenStream {
         let Some(wrapper) = self.callback_wrapper() else {
+            // The error handler's message and the error log's text
+            if self.original.is_c_string_any() && matches!(self.original.name.as_str(), "message" | "error") {
+                let length = match &self.original.processing {
+                    ArgProcessing::StringWithLength(args) => {
+                        let length = args[1].as_ident();
+                        quote! { Some(#length as usize) }
+                    }
+                    _ => quote! { None },
+                };
+                return quote! { &unsafe { native_text::decoded_text(#arg, #length) } };
+            }
             return self.handle_c_to_rs_return(arg, false);
         };
         let class = parse_str::<Type>(&wrapper.class_name).expect("Invalid class name in wrapper");
@@ -2294,6 +2305,9 @@ impl CWrapper {
                     converter = ReturnType::new(&method.return_type, wrappers)
                         .with_owned_strings()
                         .handle_c_to_rs_return(quote! { result }, false);
+                }
+                if method.fn_name == "aeron_errmsg" {
+                    converter = quote! { native_text::decoded_text(result, None).into_owned() };
                 }
                 if keyed_text {
                     return_type = quote! { Option<String> };

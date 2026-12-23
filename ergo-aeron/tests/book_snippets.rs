@@ -814,6 +814,10 @@ fn the_pinned_loop_gets_whole_messages_and_stops() -> TestResult {
 fn sigterm_clears_the_running_flag() -> TestResult {
     let running = running_until_sigterm()?;
     assert!(running.load(Ordering::Relaxed));
+    if cfg!(windows) {
+        // Windows has no SIGTERM to send. Ctrl+C would also reach the test's parents
+        return Ok(());
+    }
     let pid = std::process::id().to_string();
     std::process::Command::new("kill").args(["-TERM", &pid]).status()?;
     let start = Instant::now();

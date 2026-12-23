@@ -148,7 +148,7 @@ fn interceptor_send(c: &mut Criterion) {
     let mut payload = [0u8; 64];
     let mut iov = iovec {
         iov_base: payload.as_mut_ptr().cast(),
-        iov_len: payload.len(),
+        iov_len: payload.len() as _,
     };
     let mut bytes_sent = 0i64;
     let mut group = c.benchmark_group("outgoing_interceptor_send");

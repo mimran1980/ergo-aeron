@@ -37,12 +37,18 @@ pub struct Driver {
 impl Driver {
     pub fn start(binary: &str, extra_args: &[&str]) -> Result<Self, Box<dyn Error>> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let files = Files(std::env::temp_dir().join(format!(
-            "ergo-aeron-driver-test-{}-{}",
+        // As in the home folder of many users: a space, and a letter that is not ASCII where Windows'
+        // code page lets Aeron use one
+        let accepted = AeronContext::new()?.set_dir(c"tést").is_ok();
+        let root = std::env::temp_dir().join(format!(
+            "ergo-aeron driver {}-{}-{}",
+            if accepted { "tést" } else { "test" },
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        )));
-        std::fs::create_dir(&files.0)?;
+        ));
+        // `Files` deletes the folder, so it gets one that this call has made
+        std::fs::create_dir(&root)?;
+        let files = Files(root);
         let dir = files.0.join("aeron");
         let properties = files.0.join("driver.properties");
         std::fs::write(
@@ -82,10 +88,13 @@ impl Driver {
     pub fn start_too_soon(&mut self) -> Result<(ExitStatus, String), Box<dyn Error>> {
         self.child = spawn(&self.binary, &self.args, Stdio::piped())?;
         let status = self.wait_for_exit()?;
-        let mut printed = String::new();
+        let mut printed = Vec::new();
         if let Some(mut stderr) = self.child.stderr.take() {
-            stderr.read_to_string(&mut printed)?;
+            stderr.read_to_end(&mut printed)?;
         }
+        // On Windows C prints paths in the code page, where the test's letters are as in Latin-1
+        let printed = String::from_utf8(printed)
+            .unwrap_or_else(|error| error.as_bytes().iter().map(|&byte| char::from(byte)).collect());
         Ok((status, printed))
     }
 
@@ -144,7 +153,23 @@ impl Driver {
         Ok(())
     }
 
+    /// Sends Ctrl+Break, the only way on Windows to ask one other process to stop.
+    #[cfg(windows)]
+    #[allow(dead_code)] // each test file compiles this module and only `media_driver` calls this
+    pub fn signal(&self, _name: &str) -> TestResult {
+        unsafe extern "system" {
+            fn GenerateConsoleCtrlEvent(event: u32, process_group: u32) -> i32;
+        }
+        const CTRL_BREAK_EVENT: u32 = 1;
+        // SAFETY: the call takes two integers. `spawn` gave the driver a process group of its own.
+        if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.child.id()) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
     /// Sends a signal such as `TERM`, as Kubernetes and systemd do.
+    #[cfg(unix)]
     pub fn signal(&self, name: &str) -> TestResult {
         let sent = Command::new("kill")
             .arg(format!("-{name}"))
@@ -180,11 +205,18 @@ impl Drop for Driver {
 }
 
 fn spawn(binary: &str, args: &[String], stderr: Stdio) -> std::io::Result<Child> {
-    Command::new(binary)
+    let mut command = Command::new(binary);
+    command
+        .env_remove("AERON_DIR")
         .args(args)
         .stdout(Stdio::null())
-        .stderr(stderr)
-        .spawn()
+        .stderr(stderr);
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NEW_PROCESS_GROUP);
+    }
+    command.spawn()
 }
 
 /// Runs `binary` on a properties file with a line that has no `=`.
@@ -208,7 +240,11 @@ pub fn run(binary: &str, args: &[&str]) -> Result<(ExitStatus, String, String), 
     let (running, finished) = std::sync::mpsc::channel::<()>();
     let watchdog = std::thread::spawn(move || {
         if finished.recv_timeout(Duration::from_secs(30)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-            let _ = Command::new("kill").args(["-KILL", &id]).status();
+            let _ = if cfg!(windows) {
+                Command::new("taskkill").args(["/F", "/PID", &id]).status()
+            } else {
+                Command::new("kill").args(["-KILL", &id]).status()
+            };
         }
     });
     let output = child.wait_with_output();

@@ -224,14 +224,10 @@ fn exit_on_error_ends_the_process_as_aeron_does() {
             .unwrap()
     };
     let (aeron, ours) = (run("aeron"), run("exit_on_error"));
-    assert_eq!(
-        String::from_utf8_lossy(&aeron.stderr),
-        "ERROR: (-1000): driver gone\nsecond line\n"
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&ours.stderr),
-        String::from_utf8_lossy(&aeron.stderr)
-    );
+    // C's stderr ends lines with CRLF on Windows
+    let text = |output: &std::process::Output| String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    assert_eq!(text(&aeron), "ERROR: (-1000): driver gone\nsecond line\n");
+    assert_eq!(text(&ours), text(&aeron));
     assert_eq!(aeron.status.code(), Some(1));
     assert_eq!(ours.status.code(), aeron.status.code());
 }

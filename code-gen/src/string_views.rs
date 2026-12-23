@@ -191,10 +191,16 @@ pub(crate) fn getter_variants(
             }
         };
     }
+    let cost = matches!(name_text.as_str(), "get_dir" | "get_aeron_directory_name").then(|| {
+        quote! {
+            /// On Windows, a directory with letters that are not ASCII is converted, which allocates and takes a lock.
+        }
+    });
     let closure = (!shared_closure).then(|| {
         quote! {
             /// Read native text without allocating. The borrow is valid only inside the closure.
             /// Missing text and invalid UTF-8 are returned as an empty string.
+            #cost
             #[doc = #mutation]
             #[inline]
             pub fn #with_name<R>(&self, f: impl FnOnce(&str) -> R) -> R {
@@ -206,6 +212,7 @@ pub(crate) fn getter_variants(
         #closure
 
         /// Borrow native text without allocating. Missing text and invalid UTF-8 return an empty string.
+        #cost
         ///
         /// # Safety
         #[doc = #validity]

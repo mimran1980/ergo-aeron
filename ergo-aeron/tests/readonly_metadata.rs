@@ -1,7 +1,7 @@
-use ergo_aeron::{Aeron, AeronCError, AeronCncMetadata};
+use ergo_aeron::{AeronCError, AeronCncMetadata};
 use std::ffi::CString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The first field of the file: Aeron C's `AERON_CNC_VERSION`, 0.2.0
 const VERSION: i32 = 0x200;
@@ -18,12 +18,17 @@ fn cnc_file(version: i32, driver_buffer_length: i32) -> [u8; 4096] {
 
 /// What both readers find for `contents`, with the file read-only. `None` means no file.
 fn read(contents: Option<&[u8]>) -> std::io::Result<[Result<Option<i64>, AeronCError>; 2]> {
-    let dir = std::env::temp_dir().join(format!("ergo-cnc-{}", Aeron::nano_clock()));
+    // Not a clock reading: Windows' clock steps by 100 ns, so two tests can read the same time
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ergo-cnc-{}-{id}", std::process::id()));
     fs::create_dir(&dir)?;
     let path = dir.join("cnc.dat");
     if let Some(bytes) = contents {
         fs::write(&path, bytes)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+        let mut permissions = fs::metadata(&path)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions)?;
     }
     let name = CString::new(dir.to_string_lossy().into_owned())?;
     let found = [
