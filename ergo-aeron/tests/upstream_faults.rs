@@ -227,36 +227,42 @@ fn a_persistent_subscription_keeps_the_reason_when_its_recording_ended_before_th
 }
 
 // TODO: C does not map the Archive's error number for a replay merge: an unknown recording reads as the
-// system error 5. When this passes, remove the ignore and any doc note on that code.
+// system error 5. When this passes, remove the ignore, and `SetsAnswerNumber` with `answer_error` in
+// code-gen.
 #[test]
 #[serial]
 #[ignore = "Aeron does not map the Archive's error number here"]
 fn a_replay_merge_reports_the_archive_error_code() {
     let running = Running::start();
     let [live] = ports(17900);
-    let mut manual = subscription(&running.aeron, c"aeron:udp?control-mode=manual|session-id=5");
-    let merge = AeronArchiveReplayMerge::new(
-        &mut manual,
-        running.archive.clone(),
-        c"aeron:udp?session-id=5",
-        c"aeron:udp?endpoint=localhost:0",
-        &cformat!("aeron:udp?endpoint=localhost:{live}"),
-        4242,
-        0,
-        TIMEOUT,
-    )
-    .unwrap();
-    let mut failure = None;
-    wait_for("the refusal", || {
-        failure = merge.poll_fragments(|_, _| {}, 10).err();
-        failure.is_some()
+    let manual = subscription(&running.aeron, c"aeron:udp?control-mode=manual|session-id=5");
+    let live = cformat!("aeron:udp?endpoint=localhost:{live}");
+    let mut merge = null_mut();
+    // SAFETY: the subscription and the Archive outlive the merge, and C copies the texts.
+    let made = unsafe {
+        aeron_archive_replay_merge_init(
+            &mut merge,
+            manual.get_inner(),
+            running.archive.get_inner(),
+            c"aeron:udp?session-id=5".as_ptr(),
+            c"aeron:udp?endpoint=localhost:0".as_ptr(),
+            live.as_ptr(),
+            4242,
+            0,
+            Aeron::epoch_clock(),
+            TIMEOUT.as_millis() as i64,
+        )
+    };
+    assert_eq!(made, 0, "{}", Aeron::errmsg_owned());
+    // SAFETY: the merge is open, and C accepts a null work count.
+    wait_for("the refusal", || unsafe {
+        aeron_archive_replay_merge_do_work(null_mut(), merge) < 0
     });
-    let error = failure.unwrap();
-    let code = AeronArchiveErrorCode::from_native_code(error.native_code().unwrap());
-    assert!(
-        matches!(code, AeronArchiveErrorCode::UnknownRecording),
-        "{code:?}: {error}"
-    );
+    // SAFETY: C keeps this thread's error code until the next call that sets one.
+    let code = AeronArchiveErrorCode::from_native_code(unsafe { aeron_errcode() });
+    // SAFETY: the merge is open, and this is its only close.
+    unsafe { aeron_archive_replay_merge_close(merge) };
+    assert!(matches!(code, AeronArchiveErrorCode::UnknownRecording), "{code:?}");
 }
 
 // TODO: the same for a listing that the Archive refuses while it works on another: it reads as

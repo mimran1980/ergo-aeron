@@ -166,7 +166,7 @@ fn blocks_doc(until: &str, instead: &str) -> String {
 }
 
 /// C's docs do not say that a request to the Archive waits
-const ARCHIVE_REQUEST: &str = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait.";
+const ARCHIVE_REQUEST: &str = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer.";
 
 /// What C's docs leave out, as paragraphs after them
 fn undocumented(method: &Method) -> impl Iterator<Item = TokenStream> {
@@ -1468,6 +1468,7 @@ impl CWrapper {
     fn status_outcome(&self, method: &Method) -> TokenStream {
         let failure = method.failure();
         let error = match failure {
+            _ if method.has(FnFact::SetsAnswerNumber) => quote! { self.answer_error },
             Failure::SetsError if self.has(TypeFact::ArchiveRequests) => quote! { AeronCError::from_code },
             Failure::SetsError if method.return_type.is_c_raw_int() && !method.is_hot_call() => {
                 return quote! { let __outcome = AeronCError::check_status(result); };

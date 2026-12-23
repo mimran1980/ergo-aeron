@@ -2190,6 +2190,39 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn a_refused_replay_merge_gives_the_archive_error_code() -> Result<(), Box<dyn std::error::Error>> {
+        let (aeron, context, _process, _publication_errors, _errors) = start_aeron_archive()?;
+        let archive = context.connect(valgrind_timeout(60))?;
+        let [live] = find_unused_udp_ports(23_400).ok_or("no free UDP port")?;
+        let live = format!("aeron:udp?endpoint=localhost:{live}").into_c_string();
+        for with_fragments in [false, true] {
+            let channel = c"aeron:udp?control-mode=manual|session-id=5";
+            let mut subscription = aeron.add_subscription(channel, STREAM_ID, valgrind_timeout(30))?;
+            let merge = AeronArchiveReplayMerge::new(
+                &mut subscription,
+                archive.clone(),
+                c"aeron:udp?session-id=5",
+                c"aeron:udp?endpoint=localhost:0",
+                &live,
+                4242, // no such recording
+                0,
+                valgrind_timeout(60),
+            )?;
+            let error = wait_for("the refusal", || {
+                if with_fragments {
+                    merge.poll_fragments(|_, _| {}, 10).err()
+                } else {
+                    merge.do_work().err()
+                }
+            });
+            let code = error.native_code().map(AeronArchiveErrorCode::from_native_code);
+            assert_eq!(code, Some(AeronArchiveErrorCode::UnknownRecording), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn version_check() {
         crate::assert_bundled_aeron_version();
     }

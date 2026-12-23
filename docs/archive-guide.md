@@ -257,8 +257,8 @@ The loop:
 
 - If a deadline passes, drop the merge. Start a new one when the publisher is back: at your last position if it
   continues the recording, or at the beginning if it makes a new one.
-- If the Archive refuses the replay, for example because the recording does not exist, the error of the poll has the
-  wrong `kind()`. Match on its message.
+- If the Archive refuses the replay, for example because the recording does not exist, the poll fails. To see why, pass
+  the error's `native_code()` to `AeronArchiveErrorCode::from_native_code`, which gives for example `UnknownRecording`.
 - Dropping an unfinished merge waits for the driver. If the driver has died, that takes up to 10.5 seconds by default.
 
 ## Errors

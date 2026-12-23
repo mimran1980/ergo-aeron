@@ -777,6 +777,31 @@ impl<'a> AeronArchiveReplayMerge<ReplayMergeStorage<'a>> {
     }
 }
 
+impl<S: ResourceStorage<aeron_archive_replay_merge_t>> AeronArchiveReplayMerge<S> {
+    /// The error of a failed `do_work` or poll. When the Archive refused a request, the code is the
+    /// Archive's, as for a direct request. C leaves the number in the Archive's answer there, which
+    /// reads as a system error. The merge's response poller still holds the answer, so it tells the two
+    /// apart
+    #[cold]
+    fn answer_error(&self, status: i32) -> AeronCError {
+        let error = AeronCError::from_status(status);
+        let (Some(number), Some(archive)) = (error.native_code(), self.inner.get_handle_dependency::<AeronArchive>())
+        else {
+            return error;
+        };
+        let answer = archive.control_response_poller();
+        let refused = answer.is_code_error()
+            && answer.control_session_id() == archive.control_session_id()
+            && answer.relevant_id() == i64::from(number);
+        if !refused {
+            return error;
+        }
+        let code = AeronArchiveErrorCode::from_code(number);
+        let message = error.message().unwrap_or_default().to_owned().into();
+        AeronArchiveError { code, message }.into()
+    }
+}
+
 /// The two times of [`AeronArchiveReplayMerge::new_at`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplayMergeClock {

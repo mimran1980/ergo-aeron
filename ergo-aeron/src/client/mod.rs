@@ -122,39 +122,6 @@ mod owned_assembler_borrow_contract {}
 #[cfg(doctest)]
 mod controlled_owned_assembler_contract {}
 
-impl Aeron {
-    /// Whether a media driver runs in `aeron_dir`: it wrote its heartbeat at most `timeout` ago. It looks
-    /// once, never waits, and needs no client.
-    ///
-    /// Creating a client with [`Self::new`] or [`Self::connect_dir`] blocks while no driver runs. In a
-    /// loop that must not wait, call this on each pass, and create the client once it returns `true`:
-    ///
-    /// ```no_run
-    /// # use ergo_aeron::*;
-    /// # use std::time::Duration;
-    /// # fn pass(client: &mut Option<Aeron>) -> Result<(), AeronCError> {
-    /// if client.is_none() && Aeron::is_driver_active(c"/dev/shm/aeron-app", Duration::from_secs(3)) {
-    ///     *client = Some(Aeron::connect_dir("/dev/shm/aeron-app")?);
-    /// }
-    /// # Ok(()) }
-    /// ```
-    ///
-    /// A driver writes its heartbeat about once a second, so a `timeout` of 3 seconds is enough. After a
-    /// crash, this returns `true` until the `timeout` has passed. After a clean stop it returns `false`
-    /// at once.
-    ///
-    /// `false` can also mean that this process may not read the driver's files, or that the driver is an
-    /// incompatible version. [`AeronCnc::read`] returns the error.
-    ///
-    /// Cost: it maps the driver's `cnc.dat` and closes it again.
-    pub fn is_driver_active(aeron_dir: &std::ffi::CStr, timeout: std::time::Duration) -> bool {
-        // C's function of this name waits for a driver that is starting, and needs to write to the file
-        let mut heartbeat = None;
-        let _ = AeronCnc::read(aeron_dir, |cnc| heartbeat = cnc.driver_heartbeat_ms());
-        heartbeat.is_some_and(|heartbeat| Self::epoch_clock() - heartbeat <= duration_to_millis(timeout) as i64)
-    }
-}
-
 // Not in the generator's custom code, because the public C header hides the reader's fields
 impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
     /// The current value of a counter. An error if `counter_id` is not a counter id, for

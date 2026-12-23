@@ -7,6 +7,7 @@ archive::recovery_tests::
 archive::slow_consumer_test::
 archive::testing::tests::a_process_removes_only_its_own_directory
 archive::tests::a_recording_survives_an_archive_restart_and_the_hole_is_exact
+archive::tests::a_refused_replay_merge_gives_the_archive_error_code
 archive::tests::a_replay_resumes_after_the_archive_restarts
 archive::tests::a_reused_context_connects_through_its_new_agent_invoker_client
 archive::tests::abandoned_async_connect_releases_its_subscription

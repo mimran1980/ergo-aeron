@@ -45,6 +45,8 @@
 - A persistent subscription always gives a failure reason. It gave code 0 and no text when its recording had stopped
   while the live stream went on.
 - `Aeron::connect_dir` returns an error for a directory with a NUL inside. It panicked.
+- A replay merge that the Archive refuses gives the Archive's error code, such as `UnknownRecording`. It gave the code of
+  a system error, such as 5 for an I/O error.
 - The tests of the crate from crates.io compile and run with `cargo test --all-features`.
 
 ## 0.1.0+aeron.1.54.4 - 2026-12-23

@@ -219,6 +219,9 @@ const TRYBUILD_ARCHIVE_ERROR_STUB: &str = r#"
     impl<S: ResourceStorage<aeron_archive_context_t>> AeronArchiveContext<S> {
         fn retained_aeron(&self) -> Result<Aeron, AeronCError> { Err(AeronCError::from_code(-1)) }
     }
+    impl<S: ResourceStorage<aeron_archive_replay_merge_t>> AeronArchiveReplayMerge<S> {
+        fn answer_error(&self, status: i32) -> AeronCError { AeronCError::from_status(status) }
+    }
 "#;
 
 pub fn append_to_file(file_path: &str, code: &str) -> std::io::Result<()> {

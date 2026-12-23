@@ -34,6 +34,9 @@ pub(crate) enum FnFact {
     /// It returns -1 for text that it cannot parse and sets no error, so C's message would be that
     /// of an earlier failure
     FailsSilently,
+    /// For a refused request its error code is the number in the Archive's answer, 0 to 16, which C
+    /// does not map to its codes from 200. The response poller still holds that answer
+    SetsAnswerNumber,
     /// It writes its output whenever it succeeds, so the wrapper need not zero it first. Other calls
     /// can succeed without an output, such as the lookup of a parameter that a URI does not have
     WritesOutput,
@@ -188,7 +191,7 @@ const FREE: &str =
 
 const LOCAL_SOCKADDRS: &str = "C writes each address and a NUL into an iovec's `iov_base`, trusting `iov_len` as its size. Every iovec up to the count must point to `iov_len` writable bytes. `local_addresses` returns the same addresses as text.";
 
-const RECORDING_REQUEST: &str = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then. Next, call `do_work` and `poll_for_recording` on each pass of your loop, before any other request. `do_work` returns that error, unless the Archive context has an error handler, which then gets it.";
+const RECORDING_REQUEST: &str = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then: [`Self::do_work`] returns that refusal, or the context's error handler gets it if you set one. So call `do_work` and [`Self::poll_for_recording`] on each pass of your loop, before any other request.";
 
 const REPLAY_CHANNEL: &str = "Keep the context open throughout the borrow, including inside the closure.
 
@@ -265,6 +268,7 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
             "Cost: every call takes a mutex in Aeron C. The `_as_string` and `_into` forms also clear the whole buffer on every call, and `_as_string` allocates it. Use `poll_for_error` in a loop.",
         )],
     ),
+    ("aeron_archive_replay_merge_do_work", &[SetsAnswerNumber]),
     // A replay merge has no image until it finds the replay's (aeron_archive_replay_merge.c)
     (
         "aeron_archive_replay_merge_image",
@@ -273,7 +277,7 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
             Undocumented("`None` until the merge finds the replay's image, which takes several polls."),
         ],
     ),
-    ("aeron_archive_replay_merge_poll", &[Unwinds]),
+    ("aeron_archive_replay_merge_poll", &[SetsAnswerNumber, Unwinds]),
     ("aeron_archive_start_recording", &[Undocumented(RECORDING_REQUEST)]),
     // aeron_client.c accepts both counter types
     (
@@ -447,7 +451,7 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
     (
         "aeron_is_driver_active_with_cnc",
         &[Trusts(
-            "Keep a complete CnC file mapped and pass a non-null log function because C reads the mapping and calls the function unchecked. Use `Aeron::is_driver_active` to let Aeron open the file.",
+            "Keep a complete CnC file mapped and pass a non-null log function because C reads the mapping and calls the function unchecked. Use [`Aeron::is_driver_active`] to let Aeron open the file.",
         )],
     ),
     ("aeron_local_sockaddr_find_addrs", &[Trusts(LOCAL_SOCKADDRS)]),

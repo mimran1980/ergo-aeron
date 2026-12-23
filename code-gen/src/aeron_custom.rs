@@ -786,10 +786,41 @@ impl Aeron {
         })
     }
 
+    /// Whether a media driver runs in `aeron_dir`: it wrote its heartbeat at most `timeout` ago. It looks
+    /// once, never waits, and needs no client.
+    ///
+    /// Creating a client with [`Self::new`] or [`Self::connect_dir`] blocks while no driver runs. In a
+    /// loop that must not wait, call this on each pass, and create the client once it returns `true`:
+    ///
+    /// ```no_run
+    /// # use ergo_aeron::*;
+    /// # use std::time::Duration;
+    /// # fn pass(client: &mut Option<Aeron>) -> Result<(), AeronCError> {
+    /// if client.is_none() && Aeron::is_driver_active(c"/dev/shm/aeron-app", Duration::from_secs(3)) {
+    ///     *client = Some(Aeron::connect_dir("/dev/shm/aeron-app")?);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// A driver writes its heartbeat about once a second, so a `timeout` of 3 seconds is enough. After a
+    /// crash, this returns `true` until the `timeout` has passed. After a clean stop it returns `false`
+    /// at once.
+    ///
+    /// `false` can also mean that this process may not read the driver's files, or that the driver is an
+    /// incompatible version. [`AeronCnc::read`] returns the error.
+    ///
+    /// Cost: it maps the driver's `cnc.dat` and closes it again.
+    pub fn is_driver_active(aeron_dir: &std::ffi::CStr, timeout: std::time::Duration) -> bool {
+        // C's function of this name waits for a driver that is starting, and needs to write to the file
+        let mut heartbeat = None;
+        let _ = AeronCnc::read(aeron_dir, |cnc| heartbeat = cnc.driver_heartbeat_ms());
+        heartbeat.is_some_and(|heartbeat| Self::epoch_clock() - heartbeat <= duration_to_millis(timeout) as i64)
+    }
+
     /// Create a `Aeron` client struct and initialize from the `AeronContext` struct.
     ///
     /// Blocks the thread while no media driver runs, at most for the driver timeout, 10 seconds by
-    /// default. In a loop, call `Aeron::is_driver_active` on each pass first, and connect once it
+    /// default. In a loop, call [`Self::is_driver_active`] on each pass first, and connect once it
     /// returns `true`.
     ///
     /// The given `AeronContext` struct will be used exclusively by the client. Do not reuse between clients.
@@ -832,7 +863,7 @@ impl Aeron {
     /// [`Self::connect_dir`].
     ///
     /// Blocks the thread while no media driver runs, at most for the driver timeout, 10 seconds by
-    /// default. In a loop, call `Aeron::is_driver_active` on each pass first, and connect once it
+    /// default. In a loop, call [`Self::is_driver_active`] on each pass first, and connect once it
     /// returns `true`.
     pub fn connect_default() -> Result<Aeron, AeronCError> {
         Self::connect_with(&AeronContext::new()?)
@@ -841,7 +872,7 @@ impl Aeron {
     /// Connect to the media driver in `dir` in one call: context, client and conductor start.
     ///
     /// Blocks the thread while no media driver runs, at most for the driver timeout, 10 seconds by
-    /// default. In a loop, call `Aeron::is_driver_active` on each pass first, and connect once it
+    /// default. In a loop, call [`Self::is_driver_active`] on each pass first, and connect once it
     /// returns `true`.
     ///
     /// To set an error handler, the driver timeout or an idle strategy, build the

@@ -35551,7 +35551,7 @@ impl<S: ResourceStorage<aeron_archive_replay_merge_t>> AeronArchiveReplayMerge<S
             );
             let result = aeron_archive_replay_merge_do_work(&mut mut_result, self.get_inner());
             let __outcome = if result < 0 {
-                Err(AeronCError::from_status(result as i32))
+                Err(self.answer_error(result as i32))
             } else {
                 Ok(result)
             };
@@ -35611,7 +35611,7 @@ impl<S: ResourceStorage<aeron_archive_replay_merge_t>> AeronArchiveReplayMerge<S
             resume_caught_panic();
         }
         let __outcome = if result < 0 {
-            Err(AeronCError::from_status(result as i32))
+            Err(self.answer_error(result as i32))
         } else {
             Ok(result)
         };
@@ -35659,7 +35659,7 @@ impl<S: ResourceStorage<aeron_archive_replay_merge_t>> AeronArchiveReplayMerge<S
                 fragment_limit.into(),
             );
             let __outcome = if result < 0 {
-                Err(AeronCError::from_status(result as i32))
+                Err(self.answer_error(result as i32))
             } else {
                 Ok(result)
             };
@@ -36745,7 +36745,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " it will be recorded twice."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe subscription id of the recording"]
     #[doc = " \n # Parameters
@@ -36754,7 +36754,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " \n - `source_location` the source location of the publication to be recorded"]
     #[doc = " \n - `auto_stop` should the recording be automatically stopped when complete"]
     #[doc = ""]
-    #[doc = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then. Next, call `do_work` and `poll_for_recording` on each pass of your loop, before any other request. `do_work` returns that error, unless the Archive context has an error handler, which then gets it."]
+    #[doc = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then: [`Self::do_work`] returns that refusal, or the context's error handler gets it if you set one. So call `do_work` and [`Self::poll_for_recording`] on each pass of your loop, before any other request."]
     pub fn start_recording(
         &self,
         recording_channel: &std::ffi::CStr,
@@ -36802,7 +36802,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "Fetch the position recorded for the specified recording."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe recording position of the specified recording"]
     #[doc = " \n # Parameters
@@ -36841,7 +36841,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "Fetch the start position for the specified recording."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe start position of the specified recording"]
     #[doc = " \n # Parameters
@@ -36876,7 +36876,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "Fetch the stop position for the specified recording."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe stop position of the specified recording"]
     #[doc = " \n # Parameters
@@ -36913,7 +36913,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "Fetch the stop or active position for the specified recording."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe stop or active position of the specified recording"]
     #[doc = " \n # Parameters
@@ -36952,7 +36952,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " This is the subscription id returned from aeron_archive_start_recording or aeron_archive_extend_recording."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `subscription_id` the subscription id for the recording in the Aeron Archive"]
     pub fn stop_recording_subscription(
@@ -36987,7 +36987,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " This is the subscription id returned from aeron_archive_start_recording or aeron_archive_extend_recording."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\ntrue if stopped, or false if the subscription is not currently active"]
     #[doc = " \n # Parameters
@@ -37031,7 +37031,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " session id specific recordings that use the same channel and stream id."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `channel` the channel of the recording to be stopped"]
     #[doc = " \n - `stream_id` the stream id of the recording to be stopped"]
@@ -37072,7 +37072,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " session id specific recordings that use the same channel and stream id."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\ntrue if stopped, or false if the channel/stream pair is not currently active"]
     #[doc = " \n # Parameters
@@ -37118,7 +37118,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "Stop recording for the specified recording id."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\ntrue if stopped, or false if the recording is not currently active"]
     #[doc = " \n # Parameters
@@ -37154,7 +37154,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "Stop recording a session id specific recording that pertains to the given publication."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `publication` the publication to stop recording"]
     pub fn stop_recording_publication(&self, publication: &AeronPublication) -> Result<i32, AeronArchiveError> {
@@ -37182,7 +37182,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "Stop recording a session id specific recording that pertains to the given exclusive publication."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `exclusive_publication` the exclusive publication to stop recording"]
     pub fn stop_recording_exclusive_publication(
@@ -37214,7 +37214,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "Find the last recording that matches the given criteria."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe recording id that matches"]
     #[doc = " \n # Parameters
@@ -37268,7 +37268,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "List a recording descriptor for a single recording id."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of descriptors found"]
     #[doc = " \n # Parameters
@@ -37345,7 +37345,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "List a recording descriptor for a single recording id."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of descriptors found"]
     #[doc = " \n # Parameters
@@ -37412,7 +37412,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "List all recording descriptors starting at a particular recording id, with a limit of total descriptors delivered."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of descriptors found"]
     #[doc = " \n # Parameters
@@ -37493,7 +37493,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "List all recording descriptors starting at a particular recording id, with a limit of total descriptors delivered."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of descriptors found"]
     #[doc = " \n # Parameters
@@ -37564,7 +37564,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "List all recording descriptors for a given channel fragment and stream id, starting at a particular recording id, with a limit of total descriptors delivered."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of descriptors found"]
     #[doc = " \n # Parameters
@@ -37653,7 +37653,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "List all recording descriptors for a given channel fragment and stream id, starting at a particular recording id, with a limit of total descriptors delivered."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of descriptors found"]
     #[doc = " \n # Parameters
@@ -37736,7 +37736,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " All 64-bits are required to uniquely identify the replay when calling aeron_archive_stop_replay."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe replay session id"]
     #[doc = " \n # Parameters
@@ -37794,7 +37794,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " Truncating a recording will stop any concurrent replays of that recording."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of segments deleted"]
     #[doc = " \n # Parameters
@@ -37836,7 +37836,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "Stop a replay session."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `replay_session_id` the replay session id indicating the replay to stop"]
     pub fn stop_replay(&self, replay_session_id: ReplaySessionId) -> Result<i32, AeronArchiveError> {
@@ -37868,7 +37868,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " If recording_id is AERON_NULL_VALUE then match all replays."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `recording_id` the id of the recording for which all replays will be stopped"]
     pub fn stop_all_replays(&self, recording_id: i64) -> Result<i32, AeronArchiveError> {
@@ -37900,7 +37900,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " The subscription id in the returned descriptor can be used when calling aeron_archive_stop_recording_subscription."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe count of matched subscriptions"]
     #[doc = " \n # Parameters
@@ -37994,7 +37994,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " The subscription id in the returned descriptor can be used when calling aeron_archive_stop_recording_subscription."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe count of matched subscriptions"]
     #[doc = " \n # Parameters
@@ -38080,7 +38080,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " The space in the Catalog will be reclaimed upon compaction."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of deleted segments"]
     #[doc = " \n # Parameters
@@ -38119,7 +38119,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " The details required to initialize can be found by calling aeron_archive_list_recording."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe subscription id of the recording"]
     #[doc = " \n # Parameters
@@ -38129,7 +38129,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " \n - `source_location` the source location of the publication to be recorded"]
     #[doc = " \n - `auto_stop` should the recording be automatically stopped when complete"]
     #[doc = ""]
-    #[doc = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then. Next, call `do_work` and `poll_for_recording` on each pass of your loop, before any other request. `do_work` returns that error, unless the Archive context has an error handler, which then gets it."]
+    #[doc = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then: [`Self::do_work`] returns that refusal, or the context's error handler gets it if you set one. So call `do_work` and [`Self::poll_for_recording`] on each pass of your loop, before any other request."]
     pub fn extend_recording(
         &self,
         recording_id: i64,
@@ -38188,7 +38188,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " Errors will be reported asynchronously and can be checked for with aeron_archive_check_for_error_response and aeron_archive_poll_for_error_response."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe replication id that can be used to stop the replication"]
     #[doc = " \n # Parameters
@@ -38242,7 +38242,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "Stop a replication by the replication id."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `replication_id` the replication id retrieved when calling aeron_archive_replicate"]
     pub fn stop_replication(&self, replication_id: i64) -> Result<i32, AeronArchiveError> {
@@ -38272,7 +38272,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "Try to stop a replication by the replication id."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\ntrue if stopped, or false if the recording is not currently active"]
     #[doc = " \n # Parameters
@@ -38311,7 +38311,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " It is not possible to detach segments which are active for recording or being replayed."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `recording_id` the id of an existing recording"]
     #[doc = " \n - `new_start_position` the new starting position for the recording after the segments are detached"]
@@ -38344,7 +38344,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "Delete segments which have been previously detached from a recording."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of segments deleted"]
     #[doc = " \n # Parameters
@@ -38383,7 +38383,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " It is not possible to detach segments which are active for recording or being replayed."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of segments deleted"]
     #[doc = " \n # Parameters
@@ -38427,7 +38427,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " Segment files must match the existing recording and join exactly to the start position of the recording they are being attached to."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of segments attached"]
     #[doc = " \n # Parameters
@@ -38468,7 +38468,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " The source recording will be effectively truncated back to its start position after the migration."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of segments deleted"]
     #[doc = " \n # Parameters
@@ -38510,7 +38510,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "Update the channel for a recording, i.e. replace original and stripped channel information in the catalog."]
     #[doc = ""]
     #[doc = ""]
-    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `recording_id` the id of the recording."]
     #[doc = " \n - `new_channel` to use in the catalogue."]
@@ -49157,7 +49157,7 @@ impl<S: ResourceStorage<aeron_mapped_file_t>> AeronMappedFile<S> {
     #[inline]
     #[doc = ""]
     #[doc = "# Safety"]
-    #[doc = "Keep a complete CnC file mapped and pass a non-null log function because C reads the mapping and calls the function unchecked. Use `Aeron::is_driver_active` to let Aeron open the file."]
+    #[doc = "Keep a complete CnC file mapped and pass a non-null log function because C reads the mapping and calls the function unchecked. Use [`Aeron::is_driver_active`] to let Aeron open the file."]
     pub unsafe fn aeron_is_driver_active_with_cnc(
         &self,
         timeout_ms: i64,
