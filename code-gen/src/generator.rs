@@ -784,9 +784,13 @@ const REPLACED_FNS: &[(&str, &str)] = &[
     ("aeron_driver_main_idle_strategy", "ManualAeronDriver::idle"),
 ];
 
-/// Fields that hold a null handle until something sets them: `(struct, field)`. Their getters
-/// return `Option`
-const NULLABLE_FIELDS: &[(&str, &str)] = &[("aeron_archive_replication_params_t", "encoded_credentials")];
+/// Fields whose handle can be null in ordinary use: `(struct, field)`. Their getters return `Option`
+const NULLABLE_FIELDS: &[(&str, &str)] = &[
+    // Until something sets them
+    ("aeron_archive_replication_params_t", "encoded_credentials"),
+    // Once the stream has ended (see `add_getter_instead_of_mut_arg_if_applicable`)
+    ("aeron_image_constants_t", "subscription"),
+];
 
 /// Numbers that are `AERON_NULL_VALUE` when there is nothing to say: `(struct, field)`. Their getters
 /// return `Option`. A DELETE signal has no subscription and no position, and the poller has none
@@ -2998,6 +3002,17 @@ impl CWrapper {
             } else {
                 quote! { AeronCError::from_status }
             };
+            // Aeron closes an image when its stream ends, and clears its subscription some time later
+            let ended = (method.fn_name == "aeron_image_constants").then(|| {
+                quote! {
+                    // SAFETY: the image is live, and C has filled the value.
+                    unsafe {
+                        if aeron_image_is_closed(self.get_inner()) {
+                            (*value.as_mut_ptr()).subscription = std::ptr::null_mut();
+                        }
+                    }
+                }
+            });
             additional_methods.push(quote! {
                 #[inline]
                 #(#method_docs)*
@@ -3009,6 +3024,7 @@ impl CWrapper {
                     if code < 0 {
                         return Err(#failure(code));
                     }
+                    #ended
                     Ok(#class::from_resource(#output_storage))
                 }
             });
@@ -3273,6 +3289,7 @@ impl CWrapper {
                 } else {
                     fn_name
                 };
+                let nullable = NULLABLE_FIELDS.contains(&(self.type_name.as_str(), field_name.as_str()));
                 if let Some(lent) = rt.pointee_wrapper().filter(|child| {
                     lent_to_conductor_callbacks(child, handlers) && self.filled_by_lent_handle(cwrappers, handlers)
                 }) {
@@ -3285,8 +3302,14 @@ impl CWrapper {
                         // SAFETY: the value keeps the pointer it holds live while it is borrowed
                         #class::from_resource(unsafe { Lent::new(self.get_inner_ref().#fn_name) })
                     };
+                    if nullable {
+                        return_type = quote! { Option<#return_type> };
+                        converter = quote! {
+                            if self.get_inner_ref().#fn_name.is_null() { return None; }
+                            Some(#converter)
+                        };
+                    }
                 } else if let Some(child) = rt.pointee_wrapper().map(|w| format_ident!("{}", w.class_name)) {
-                    let nullable = NULLABLE_FIELDS.contains(&(self.type_name.as_str(), field_name.as_str()));
                     if nullable {
                         return_type = quote! { Option<Ref<'_, #child>> };
                         converter = quote! {
@@ -7508,8 +7531,14 @@ mod tests {
         }
         for (native, field) in NULLABLE_FIELDS {
             let getter = &api_methods(&archive, native)[*field].sig.output;
+            // The conductor thread can hold the image that fills its constants, so they lend the handle
+            let output = if *native == "aeron_image_constants_t" {
+                "-> Option < AeronSubscription < Lent <"
+            } else {
+                "-> Option < Ref <"
+            };
             assert!(
-                getter.to_token_stream().to_string().contains("Option < Ref"),
+                getter.to_token_stream().to_string().starts_with(output),
                 "{native}.{field}"
             );
         }
@@ -7598,7 +7627,8 @@ mod tests {
                 "{file}"
             );
             let image = owner_thread_methods(&bindings, "aeron_image_t");
-            assert!(image.contains("reject") && image.contains("poll"), "{image:?}");
+            // `reject` is hand-written, and the doctest `lent_image_cannot_reject` covers it
+            assert!(image.contains("poll"), "{image:?}");
             let shared = api_methods(&bindings, "aeron_image_t");
             for name in [
                 "get_constants",

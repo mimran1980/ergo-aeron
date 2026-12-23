@@ -9,8 +9,15 @@
   when time permits.
 - `RecordingPos::find_counter_id_by_stream` finds a recording by its stream ID and session ID.
 
+### Changed
+
+- `AeronImageConstants::subscription()` returns an `Option`. It is `None` in constants that you read after the stream of
+  the image has ended.
+
 ### Fixed
 
+- `AeronImage::reject` returns an error when the stream has ended. It crashed the program. `subscription()` on the constants
+  of such an image panicked.
 - `publication.get_archive_position()` and `get_archive_position_with` check the stream too. They returned another stream's
   position if both streams had the same session ID. If two channels match, they return an error.
 - A persistent subscription always gives a failure reason. It gave code 0 and no text when its recording had stopped

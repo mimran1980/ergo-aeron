@@ -594,7 +594,7 @@ fn image_callback_cannot_poll_its_image() {}
 /// ```compile_fail,E0599
 /// # use ergo_aeron::*;
 /// fn check(image: &AeronImageLent<'_>) -> Result<(), AeronCError> {
-///     image.get_constants()?.subscription().poll_fragments(|_, _| {}, 1)?;
+///     image.get_constants()?.subscription().unwrap().poll_fragments(|_, _| {}, 1)?;
 ///     Ok(())
 /// }
 /// ```

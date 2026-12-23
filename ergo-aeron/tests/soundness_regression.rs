@@ -121,3 +121,84 @@ fn unset_persistent_subscription_counters_are_none() {
     assert!(context.get_live_left_counter().is_none());
     assert!(context.get_live_joined_counter().is_none());
 }
+
+/// Keeps an image whose stream ends, and calls `check` in both states of it. Aeron closes the image
+/// first. It takes the subscription away only after the program has polled that subscription again
+fn check_an_image_that_has_ended(client: &Aeron, stream_id: i32, check: impl Fn(&AeronImage)) {
+    let timeout = Duration::from_secs(5);
+    let subscription = client.add_subscription(AERON_IPC_STREAM, stream_id, timeout).unwrap();
+    let publication = client.add_publication(AERON_IPC_STREAM, stream_id, timeout).unwrap();
+    let start = std::time::Instant::now();
+    let image = loop {
+        if let Some(image) = subscription.image_at_index(0) {
+            break image;
+        }
+        assert!(start.elapsed() < timeout, "no image");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(image.get_constants().unwrap().subscription().is_some());
+    drop(publication);
+    let detached = || {
+        // SAFETY: the image is retained, and C fills the whole value.
+        unsafe {
+            let mut constants = std::mem::zeroed();
+            assert_eq!(bindings::aeron_image_constants(image.get_inner(), &mut constants), 0);
+            constants.subscription.is_null()
+        }
+    };
+    while !image.is_closed() {
+        assert!(start.elapsed() < timeout, "the image stays open");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!detached(), "nothing has polled the subscription");
+    check(&image);
+    while !detached() {
+        subscription.poll_fragments(|_, _| {}, 1).unwrap();
+        assert!(start.elapsed() < timeout, "the image keeps its subscription");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    check(&image);
+}
+
+#[test]
+fn rejecting_an_image_that_has_ended_is_an_error() {
+    let driver = testing::EmbeddedDriver::launch().unwrap();
+    let client = Aeron::connect_dir(driver.dir()).unwrap();
+    check_an_image_that_has_ended(&client, 1201, |image| {
+        let error = image.reject(c"late").unwrap_err();
+        assert!(error.to_string().contains("the image has ended"), "{error}");
+    });
+}
+
+#[test]
+fn an_image_that_has_ended_has_no_subscription() {
+    let driver = testing::EmbeddedDriver::launch().unwrap();
+    let client = Aeron::connect_dir(driver.dir()).unwrap();
+    check_an_image_that_has_ended(&client, 1202, |image| {
+        let constants = image.get_constants().unwrap();
+        assert!(constants.subscription().is_none());
+        assert!(constants.term_buffer_length() > 0);
+    });
+}
+
+#[test]
+fn rejecting_a_live_image_ends_it() {
+    let driver = testing::EmbeddedDriver::launch().unwrap();
+    let client = Aeron::connect_dir(driver.dir()).unwrap();
+    let timeout = Duration::from_secs(5);
+    let subscription = client.add_subscription(AERON_IPC_STREAM, 1203, timeout).unwrap();
+    let _publication = client.add_publication(AERON_IPC_STREAM, 1203, timeout).unwrap();
+    let start = std::time::Instant::now();
+    let image = loop {
+        if let Some(image) = subscription.image_at_index(0) {
+            break image;
+        }
+        assert!(start.elapsed() < timeout, "no image");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    image.reject(c"unwanted").unwrap();
+    while !image.is_closed() {
+        assert!(start.elapsed() < timeout, "the driver kept the image");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}

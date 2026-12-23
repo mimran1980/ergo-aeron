@@ -12812,8 +12812,13 @@ impl AeronImageConstants<CResource<aeron_image_constants_t>> {
 impl<S: ResourceStorage<aeron_image_constants_t>> AeronImageConstants<S> {
     #[inline]
     #[must_use]
-    pub fn subscription(&self) -> AeronSubscription<Lent<'_, aeron_subscription_t>> {
-        AeronSubscription::from_resource(unsafe { Lent::new(self.get_inner_ref().subscription) })
+    pub fn subscription(&self) -> Option<AeronSubscription<Lent<'_, aeron_subscription_t>>> {
+        if self.get_inner_ref().subscription.is_null() {
+            return None;
+        }
+        Some(AeronSubscription::from_resource(unsafe {
+            Lent::new(self.get_inner_ref().subscription)
+        }))
     }
     #[inline]
     #[must_use]
@@ -13578,24 +13583,6 @@ impl<S: OwnerThread<aeron_image_t>> AeronImage<S> {
             __outcome
         }
     }
-    #[inline]
-    pub fn reject(&self, reason: &std::ffi::CStr) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(concat!(
-                "aeron_image_reject(image: ",
-                stringify!(*mut aeron_image_t),
-                ", reason: ",
-                stringify!(*const ::std::os::raw::c_char),
-                ")"
-            ));
-            let result = aeron_image_reject(self.get_inner(), reason.as_ptr());
-            let __outcome = AeronCError::check_status(result);
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            __outcome
-        }
-    }
     #[doc = r" Borrow this handle without cloning its owner."]
     #[inline(always)]
     pub fn as_ref(&self) -> Ref<'_, Self> {
@@ -13664,6 +13651,11 @@ impl<S: ResourceStorage<aeron_image_t>> AeronImage<S> {
         let code = unsafe { aeron_image_constants(self.get_inner(), value.as_mut_ptr()) };
         if code < 0 {
             return Err(AeronCError::from_status(code));
+        }
+        unsafe {
+            if aeron_image_is_closed(self.get_inner()) {
+                (*value.as_mut_ptr()).subscription = std::ptr::null_mut();
+            }
         }
         Ok(AeronImageConstants::from_resource(ScopedInline {
             value: Inline::new(unsafe { value.assume_init() }),

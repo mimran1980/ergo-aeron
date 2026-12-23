@@ -2823,6 +2823,44 @@ impl<S: ResourceStorage<aeron_exclusive_publication_t>> AeronExclusivePublicatio
     }
 }
 
+impl<S: OwnerThread<aeron_image_t>> AeronImage<S> {
+    /// Asks the media driver to end this image. The publisher gets `reason` in its publication error
+    /// frame handler.
+    ///
+    /// # Errors
+    ///
+    /// - The stream has ended, so [`Self::is_closed`] is true.
+    /// - The client has closed, or its command buffer to the driver is full.
+    pub fn reject(&self, reason: &std::ffi::CStr) -> Result<i32, AeronCError> {
+        unsafe extern "C" {
+            // `aeron_image_reject` reads the subscription from the image, which the conductor sets to null
+            // when the stream has ended, and does not check it
+            fn aeron_subscription_reject_image(
+                subscription: *mut aeron_subscription_t,
+                image_correlation_id: i64,
+                position: i64,
+                reason: *const std::os::raw::c_char,
+            ) -> std::os::raw::c_int;
+        }
+        // A copy with one read of the subscription, so the conductor cannot clear it between the check
+        // and the use. It is null if the image is closed
+        let constants = self.get_constants()?;
+        let subscription = constants.get_inner_ref().subscription;
+        if subscription.is_null() {
+            return Err(AeronCError::with_message(-1, "the image has ended"));
+        }
+        // SAFETY: this image keeps its subscription open, and C copies the text during the call.
+        AeronCError::check_status(unsafe {
+            aeron_subscription_reject_image(
+                subscription,
+                constants.correlation_id(),
+                aeron_image_position(self.get_inner()),
+                reason.as_ptr(),
+            )
+        })
+    }
+}
+
 impl<S: OwnerThread<aeron_subscription_t>> AeronSubscription<S> {
     /// High-level connection state derived from the subscription handle. Like
     /// `is_connected`, it must not run on the conductor thread

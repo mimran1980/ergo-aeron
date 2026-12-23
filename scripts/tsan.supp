@@ -12,3 +12,8 @@ race_top:^aeron_publication_image_on_gap_detected$
 # TSan reports its atomic probes against the receiver's payload memcpy.
 # This header contains only the native gap scanner, including when inlined.
 race_top:*/concurrent/aeron_term_gap_scanner.h$
+
+# The conductor sets image->subscription to null when the stream has ended, while the owner of a
+# retained image can copy it here. Both are one access to an aligned pointer, and the wrapper
+# handles null and the subscription, which the image keeps open.
+race_top:^aeron_image_constants$
