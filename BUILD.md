@@ -231,7 +231,8 @@ After a change to `code-gen`, regenerate the wrappers with
 every target's bindings, the header manifest and the wrappers. `just regen` does the same for the
 host target only, and `just regen-linux` makes one Linux target's bindings in Docker. `just regen`
 needs Java 17 or later and libclang, plus clang on Linux. `just regen-linux` needs Docker, and
-the update needs both.
+the update needs both. Then put the name and SHA-256 of the new `aeron-all` jar from Maven Central in
+`docker-samples/aeron-media-driver/aeron-all.sha256`. The Docker examples and CI stop until you do.
 
 Two functions work around faults in Aeron 1.54.4. When an Aeron release has the fix, remove `init_client`
 ([aeron#2304](https://github.com/real-logic/aeron/pull/2304)), and only the `aeron_image_release` call in

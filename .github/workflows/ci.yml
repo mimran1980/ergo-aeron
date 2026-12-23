@@ -97,7 +97,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: archive-jar
-          key: archive-jdk25-${{ hashFiles('scripts/prepare-archive.sh') }}-${{ steps.aeron.outputs.revision }}
+          key: archive-jdk25-${{ hashFiles('scripts/prepare-archive.sh', 'docker-samples/aeron-media-driver/aeron-all.sha256') }}-${{ steps.aeron.outputs.revision }}
 
       - run: bash scripts/prepare-archive.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

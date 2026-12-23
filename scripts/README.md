@@ -41,7 +41,7 @@ The steps and who runs them are in [RELEASING.md](../RELEASING.md).
 
 | Script | What it does |
 | --- | --- |
-| `prepare-archive.sh` | Check the JDK and prepare an Archive jar for the checked-out Aeron revision. |
+| `prepare-archive.sh` | Check the JDK and download the Archive jar of the bundled Aeron version. The checksum is in `docker-samples/aeron-media-driver/aeron-all.sha256`. |
 | `install-llvm.sh` | Install the LLVM version that rustc uses for `just test-lto` on Ubuntu. |
 | `require-tests.sh` | Fail a filtered Cargo run if no tests pass. |
 | `test-ci.py` | Test name filters, ASan coverage, book examples and source anchors offline. |
