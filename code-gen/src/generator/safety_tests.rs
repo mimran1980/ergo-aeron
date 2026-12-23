@@ -531,6 +531,26 @@ fn each_unsafe_method_has_one_safety_section() {
     assert!(checked > 100, "only {checked} unsafe methods were found");
 }
 
+/// `default()` cannot report an error, so a type whose `_init` may fail has none
+#[test]
+fn defaults_come_only_from_an_init_that_cannot_fail() {
+    let thing = "pub struct aeron_thing_stct { pub length: i64 }
+        pub type aeron_thing_t = aeron_thing_stct;";
+    let init = "extern \"C\" { pub fn aeron_thing_init(thing: *mut aeron_thing_t) -> c_int; }";
+    let has_default = |bindings: &crate::CBinding, native: &str| {
+        let code = crate::test_bindings::wrapper(bindings, native)
+            .to_token_stream()
+            .to_string();
+        code.contains("impl Default for")
+    };
+    assert!(has_default(&declared(thing), "aeron_thing_t"));
+    assert!(!has_default(&declared(&format!("{thing}{init}")), "aeron_thing_t"));
+    assert!(has_default(
+        &crate::test_bindings::archive(),
+        "aeron_archive_replay_params_t"
+    ));
+}
+
 /// `(C type, method, part of its signature)`. The wrapper fills in what follows from a Rust type,
 /// leaves to the caller what only the caller knows, and says how long a result lives
 #[test]

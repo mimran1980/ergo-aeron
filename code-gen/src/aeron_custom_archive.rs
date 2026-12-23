@@ -1170,10 +1170,10 @@ impl AeronArchive {
     /// [`AeronArchiveContext`] yourself, call [`AeronArchiveContext::async_connect`] and poll the
     /// result on each pass.
     ///
-    /// It gives up after the message timeout, 10 seconds by default, even if `timeout` is longer. To
-    /// wait longer, build the context yourself and call [`AeronArchiveContext::set_message_timeout`].
-    /// It can also take longer than `timeout`: the request starts with one round trip to the media
-    /// driver, which only the driver timeout ends, 10 seconds by default.
+    /// It gives up after `timeout`, or after the message timeout if that is shorter, but not while the
+    /// media driver answers its first request: only the driver timeout ends that wait. The message and
+    /// driver timeouts are 10 seconds by default. To wait longer for an Archive that is starting, build
+    /// the context yourself and call [`AeronArchiveContext::set_message_timeout`].
     ///
     /// To tune error handlers, credentials, recording-signal consumers or
     /// message timeouts, build the [`AeronArchiveContext`] yourself and use

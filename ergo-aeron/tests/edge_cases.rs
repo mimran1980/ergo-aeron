@@ -209,6 +209,7 @@ fn a_counter_id_out_of_range_does_not_borrow_an_earlier_error() {
         reader.counter_label(outside, &mut [0; 8]).unwrap_err(),
         reader.get_counter_label_into(outside, &mut label).unwrap_err(),
         reader.get_counter_key(outside).unwrap_err(),
+        reader.get_counter_value(outside).unwrap_err(),
     ] {
         assert_eq!(error.kind(), AeronErrorType::Validation, "{error}");
         assert_eq!(

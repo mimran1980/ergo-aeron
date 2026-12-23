@@ -789,8 +789,8 @@ mod tests {
             // Aeron calls `_fullpath` there, which does not check that the path exists
             assert!(Path::new(&Aeron::realpath(c"/", &mut resolved)?).is_absolute());
             let error = Aeron::realpath(&"a".repeat(5000).into_c_string(), &mut resolved).unwrap_err();
-            let message = error.message().unwrap_or_default();
-            assert!(message.contains("no absolute form"), "{message}");
+            const ERANGE: i32 = 34;
+            assert_eq!(error.kind(), AeronErrorType::Native(ERANGE), "{error}");
             return Ok(());
         }
         assert!(Aeron::realpath(c"/no/such/ergo-aeron/path", &mut resolved).is_err());

@@ -29775,18 +29775,15 @@ impl AeronArchiveContext {
     pub fn async_connect(&self) -> Result<AeronArchiveAsyncConnect, AeronCError> {
         AeronArchiveAsyncConnect::new(self)
     }
-    #[doc = " Blocks the thread until the Archive answers, at most for `timeout`. Call it at start-up. In a loop, call [`Self::async_connect`] and poll the result on each pass."]
+    #[doc = " Blocks the thread until the Archive answers. Call it at start-up. In a loop, call [`Self::async_connect`] and poll the result on each pass."]
     #[doc = r""]
-    #[doc = r" Wait for registration using exponential backoff. Submission,"]
-    #[doc = r" retries and polling share one timeout. Invoker clients run"]
-    #[doc = r" their conductor on this thread between attempts."]
-    #[doc = r""]
-    #[doc = r" It can take longer than `timeout`: the request starts with one round trip to the"]
-    #[doc = r" media driver, which only the driver timeout ends, 10 seconds by default."]
-    #[doc = r""]
-    #[doc = r" The context's message timeout ends the connect too, after 10 seconds by default. To"]
-    #[doc = r" wait longer for an Archive that is starting, raise it with"]
+    #[doc = r" It gives up after `timeout`, or after the context's message timeout if that is"]
+    #[doc = r" shorter, but not while the media driver answers its first request: only the driver"]
+    #[doc = r" timeout ends that wait. The message and driver timeouts are 10 seconds by default."]
+    #[doc = r" To wait longer for an Archive that is starting, raise the message timeout with"]
     #[doc = r" [`Self::set_message_timeout`]."]
+    #[doc = r""]
+    #[doc = r" Invoker clients run their conductor on this thread between attempts."]
     #[inline]
     pub fn connect(&self, timeout: std::time::Duration) -> Result<AeronArchive, AeronCError> {
         let mut idle = BackoffIdleStrategy::new();
@@ -36359,13 +36356,18 @@ impl<S: ResourceStorage<aeron_archive_replay_params_t>> AeronArchiveReplayParams
     pub fn init(&self) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
-            log::info!(concat!(
-                "aeron_archive_replay_params_init(params: ",
-                stringify!(*mut aeron_archive_replay_params_t),
-                ")"
-            ));
+            log::info!(
+                "{}({})",
+                stringify!(aeron_archive_replay_params_init),
+                [concat!("params", ": ", stringify!(*mut aeron_archive_replay_params_t)).to_string()].join(", ")
+            );
             let result = aeron_archive_replay_params_init(self.get_inner());
-            let __outcome = AeronCError::check_status(result);
+            let __outcome = if result < 0 {
+                std::hint::cold_path();
+                Err(AeronCError::from_code(result as i32))
+            } else {
+                Ok(result)
+            };
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> {:?}", result);
             __outcome

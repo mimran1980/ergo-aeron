@@ -31,7 +31,7 @@ pub(crate) enum FnFact {
     /// It fails only for a null argument, which the wrappers never pass (a test checks the C
     /// source). A busy loop or a message handler calls it, so its error keeps C's raw status: with
     /// code there that copies C's message and frees it, the compiler stopped inlining the loop
-    /// around a poll.
+    /// around a poll. An `_init` with this fact also gives its type a `default()`.
     NeverFails,
     /// It returns -1 for text that it cannot parse, or for a counter ID out of range, and sets no
     /// error, so C's message would be that of an earlier failure
@@ -320,9 +320,12 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
     ("aeron_archive_replay_merge_poll", &[SetsAnswerNumber, Unwinds]),
     (
         "aeron_archive_replay_params_init",
-        &[Undocumented(
-            "The defaults replay from the start of the recording and follow it while it is still recording. `AeronArchiveReplayParams::builder()` stops at what is recorded.",
-        )],
+        &[
+            NeverFails,
+            Undocumented(
+                "The defaults replay from the start of the recording and follow it while it is still recording. `AeronArchiveReplayParams::builder()` stops at what is recorded.",
+            ),
+        ],
     ),
     ("aeron_archive_start_recording", &[Undocumented(RECORDING_REQUEST)]),
     // aeron_client.c accepts both counter types

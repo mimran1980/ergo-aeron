@@ -2592,7 +2592,7 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
     }
 }
 
-/// C returns -1 for such an ID and sets no error
+/// C sets no error for such an ID
 #[cold]
 fn counter_id_out_of_range(counter_id: i32) -> AeronCError {
     AeronCError::with_message(-1, format!("counter ID {counter_id} is out of range"))

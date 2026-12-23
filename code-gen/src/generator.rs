@@ -157,12 +157,9 @@ const RAW_LIFECYCLE_SUFFIXES: &[&str] = &[
     "_delete", "_destroy", "_free", "_unmap", "_close", "_release", "_cancel",
 ];
 
-/// The first line of a call that waits, at most for its `timeout`: until when, and what a loop calls
-/// instead
+/// The first line of a call that waits: until when, and what a loop calls instead
 fn blocks_doc(until: &str, instead: &str) -> String {
-    format!(
-        " Blocks the thread until {until}, at most for `timeout`. Call it at start-up. In a loop, call {instead} on each pass."
-    )
+    format!(" Blocks the thread until {until}. Call it at start-up. In a loop, call {instead} on each pass.")
 }
 
 /// C's docs do not say that a request to the Archive waits
@@ -4674,17 +4671,23 @@ pub(crate) fn generate_wrapper(
             } else {
                 async_registration
             };
-            let connect_limit = handle_is_archive_context(&client_class.type_name).then(|| {
+            let waiting = if handle_is_archive_context(&client_class.type_name) {
                 quote! {
-                    ///
-                    /// It can take longer than `timeout`: the request starts with one round trip to the
-                    /// media driver, which only the driver timeout ends, 10 seconds by default.
-                    ///
-                    /// The context's message timeout ends the connect too, after 10 seconds by default. To
-                    /// wait longer for an Archive that is starting, raise it with
+                    /// It gives up after `timeout`, or after the context's message timeout if that is
+                    /// shorter, but not while the media driver answers its first request: only the driver
+                    /// timeout ends that wait. The message and driver timeouts are 10 seconds by default.
+                    /// To wait longer for an Archive that is starting, raise the message timeout with
                     /// [`Self::set_message_timeout`].
+                    ///
+                    /// Invoker clients run their conductor on this thread between attempts.
                 }
-            });
+            } else {
+                quote! {
+                    /// Wait for registration using exponential backoff. Submission,
+                    /// retries and polling share one timeout. Invoker clients run
+                    /// their conductor on this thread between attempts.
+                }
+            };
             let blocking_registration = quote! {
                 let mut idle = BackoffIdleStrategy::new();
                 let mut wait = RegistrationWait::new(timeout, &mut idle);
@@ -4697,7 +4700,7 @@ pub(crate) fn generate_wrapper(
             let answers = if handle_is_archive_context(&client_class.type_name) {
                 "the Archive answers"
             } else {
-                "the media driver answers"
+                "the media driver answers, at most for `timeout`"
             };
             let blocks =
                 |asynchronous: &str| blocks_doc(answers, &format!("[`Self::{asynchronous}`] and poll the result"));
@@ -4736,10 +4739,7 @@ pub(crate) fn generate_wrapper(
                 quote! {
                     #[doc = #plain_blocks]
                     ///
-                    /// Wait for registration using exponential backoff. Submission,
-                    /// retries and polling share one timeout. Invoker clients run
-                    /// their conductor on this thread between attempts.
-                    #connect_limit
+                    #waiting
                     #[inline]
                     pub fn #client_type_method_name_without_async #where_clause_async(
                         &self, #(#async_new_args_for_client,)* timeout: std::time::Duration,
@@ -4858,7 +4858,7 @@ pub(crate) fn generate_wrapper(
                 }
             });
 
-            let poll_blocks = blocks_doc("the operation finishes", "[`Self::poll`]");
+            let poll_blocks = blocks_doc("the operation finishes, at most for `timeout`", "[`Self::poll`]");
             quote! {
             impl #main_class_name {
                 #[inline]
@@ -5176,7 +5176,10 @@ pub(crate) fn generate_wrapper(
             method.fn_name.ends_with("_init")
                 && matches!(method.arguments.as_slice(), [argument] if argument.is_single_mut_pointer())
         });
-        let default_value = if wrapper.zeroed_is_valid(wrappers) || wrapper.has(TypeFact::OutputSlot) {
+        // `default()` cannot report an error
+        let init_can_fail = own_init.is_some_and(|init| !init.has(FnFact::NeverFails));
+        let has_empty_value = wrapper.zeroed_is_valid(wrappers) || wrapper.has(TypeFact::OutputSlot);
+        let default_value = if has_empty_value && !init_can_fail {
             let (docs, value) = match own_init {
                 Some(init) => {
                     let method = format_ident!("{}", init.struct_method_name);
@@ -5687,7 +5690,8 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../ergo-aeron-src/aeron/aeron-client/src/main/c"
         );
-        let source = ["aeron_subscription.c", "aeron_image.c"]
+        let replay_params = "../../../../aeron-archive/src/main/c/client/aeron_archive_replay_params.c";
+        let source = ["aeron_subscription.c", "aeron_image.c", replay_params]
             .map(|file| std::fs::read_to_string(format!("{dir}/{file}")).unwrap())
             .concat();
         let never_failing = crate::c_facts::function_facts().filter(|(_, fact)| *fact == FnFact::NeverFails);

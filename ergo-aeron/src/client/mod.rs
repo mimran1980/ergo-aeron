@@ -136,10 +136,7 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
         // Reading the field saves a second C call.
         let max_counter_id = unsafe { (*self.get_inner()).max_counter_id };
         if counter_id < 0 || counter_id > max_counter_id {
-            return Err(AeronCError::with_message(
-                -1,
-                "get_counter_value: counter id is outside the reader's range",
-            ));
+            return Err(counter_id_out_of_range(counter_id));
         }
         // SAFETY: the reader is live and the id is in its range, so the address is an aligned
         // counter value in the mapped values buffer. The driver writes counters while we read

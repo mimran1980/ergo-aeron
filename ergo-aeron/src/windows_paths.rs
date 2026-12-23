@@ -21,6 +21,12 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+// In the C runtime, which Aeron's C code and Rust's standard library share.
+unsafe extern "C" {
+    #[allow(dead_code)] // it belongs to a feature that may be off
+    fn _errno() -> *mut i32;
+}
+
 /// Replaces the active code page in a test, unless it is 0.
 #[cfg(test)]
 static TEST_PAGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -154,7 +160,8 @@ unsafe fn to_code_page<'a>(path: *const std::ffi::c_char) -> Option<std::borrow:
     if let Some(native) = path.to_str().ok().and_then(|text| encode(page, text)) {
         return Some(std::borrow::Cow::Owned(native));
     }
-    set_path_error(format!(
+    const EINVAL: i32 = 22;
+    set_path_error(EINVAL, format!(
         "cannot use \"{}\" with code page {page} of this computer. Use a path with ASCII characters only. \
          If it is Aeron's default directory, set AERON_DIR to such a path",
         path.to_string_lossy(),
@@ -162,14 +169,14 @@ unsafe fn to_code_page<'a>(path: *const std::ffi::c_char) -> Option<std::borrow:
     None
 }
 
-/// Makes `reason` this thread's Aeron error, as a C function that fails does.
-fn set_path_error(reason: String) {
+/// Makes this C error number, whose text Aeron adds, and `reason` this thread's Aeron error, as a C
+/// function that fails does.
+fn set_path_error(errno: i32, reason: String) {
     let reason = std::ffi::CString::new(reason).unwrap_or_default();
-    const EINVAL: i32 = 22;
     // SAFETY: every string is NUL-terminated, and C copies the text.
     unsafe {
         aeron_err_set(
-            EINVAL,
+            errno,
             c"set path".as_ptr(),
             c"ergo-aeron".as_ptr(),
             0,
@@ -304,15 +311,16 @@ unsafe fn aeron_realpath(
             return std::ptr::null();
         };
         let native = bindings::aeron_realpath(path.as_ptr(), resolved, length);
-        let refuse = || {
+        // C's `_fullpath` says why it failed here only, not in `GetLastError`, and a later call can
+        // change it
+        let errno = *_errno();
+        let refuse = |errno| {
             let path = from_code_page(path.to_bytes());
-            set_path_error(format!(
-                "\"{path}\" has no absolute form: the drive does not exist or the path is too long"
-            ));
+            set_path_error(errno, format!("cannot make an absolute path of \"{path}\""));
             std::ptr::null()
         };
         if native.is_null() {
-            return refuse();
+            return refuse(errno);
         }
         if std::ffi::CStr::from_ptr(native).to_bytes().is_ascii() {
             return native;
@@ -320,7 +328,8 @@ unsafe fn aeron_realpath(
         let text = std::ffi::CString::new(from_code_page(std::ffi::CStr::from_ptr(native).to_bytes())).unwrap_or_default();
         let bytes = text.as_bytes_with_nul();
         if bytes.len() > length {
-            return refuse();
+            const ERANGE: i32 = 34;
+            return refuse(ERANGE);
         }
         resolved.copy_from_nonoverlapping(bytes.as_ptr().cast(), bytes.len());
         resolved
