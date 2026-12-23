@@ -8,6 +8,7 @@
   `RecordingProgress`. `wait_for_recording_id` does it by recording ID. If there is no recording, the error says why
   when time permits.
 - `RecordingPos::find_counter_id_by_stream` finds a recording by its stream ID and session ID.
+- `MessageTooLong::new` is public, so that you can make an `AeronOfferError::MessageTooLong` in your own tests.
 - In a checkout, `just benchmark-embedded-ping-pong-rust-profiler` (macOS) and `just benchmark-ipc-throughput-rust-profiler`
   (Linux) run a benchmark for a profiler. The embedded Rust benchmarks start their own media driver by
   default.

@@ -941,6 +941,7 @@ Unchanged, but these no longer return an error when the context is already in us
 |---|---|---|---|---|
 | — | — | `length(&self) -> usize` | safe |  |
 | — | — | `max_length(&self) -> usize` | safe |  |
+| — | — | `new(usize, usize) -> Self` | safe | For tests of your own error handling. |
 
 ## `ReplaySessionId`
 

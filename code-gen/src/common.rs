@@ -1409,8 +1409,15 @@ pub struct MessageTooLong {
 }
 
 impl MessageTooLong {
-    #[allow(dead_code)] // the generator, which also compiles this file, publishes nothing
-    fn new(length: usize, max_length: usize) -> Self {
+    /// Makes the lengths for an [`AeronOfferError::MessageTooLong`] of your own, to test how your
+    /// program handles that error.
+    ///
+    /// ```
+    /// # use ergo_aeron_code_gen::{AeronOfferError, MessageTooLong};
+    /// let error = AeronOfferError::MessageTooLong(MessageTooLong::new(2_000, 1_408));
+    /// assert!(!error.is_retryable());
+    /// ```
+    pub fn new(length: usize, max_length: usize) -> Self {
         let narrow = |length| u32::try_from(length).unwrap_or(u32::MAX);
         Self {
             length: narrow(length),
