@@ -80,6 +80,23 @@ To hear about an error at once, set a handler before you create the client. This
 The handler runs on the conductor thread, and closing the client waits for that thread. So do not block, allocate or
 log in it.
 
+### A bug or your setup?
+
+Aeron's text names a C function, a file and a line, such as `[aeron_archive_poll_for_response, ..client.c:2187]`. That is
+only where Aeron noticed the problem. Most errors come from the setup:
+
+| You see | Cause |
+| --- | --- |
+| `ClientErrorDriverTimeout` when you connect | No driver runs in that directory. Compare it with the driver's `AERON_DIR` |
+| `Active media driver detected` | A driver runs in that directory, or one died there less than 10 seconds ago |
+| `insufficient usable storage`, `No space left on device`, exit by SIGBUS | The driver's shared memory is full. See [the driver directory](media-driver.md#the-driver-directory) |
+| `NotConnected` that does not end | No subscriber has the same channel and stream ID, or a firewall drops the packets |
+| `existing publication has clashing sessionId` | The old publication with your session ID still exists. Try again later |
+| A crash (`SIGSEGV`) in a program without `unsafe` | A bug in ergo-aeron or Aeron |
+
+[Report a bug](https://github.com/mimran1980/ergo-aeron/issues) with the ergo-aeron version, the driver's version, your
+system and the full error text.
+
 ## Callbacks
 
 Aeron calls your code in two ways.
