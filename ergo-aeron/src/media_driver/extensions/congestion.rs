@@ -1,6 +1,9 @@
 use super::*;
 
 /// A positive receiver window. The adapter also bounds it to half the image term.
+///
+/// Keep it at or above [`CongestionControlArgs::sender_mtu_length`]. The sender never sends a frame
+/// larger than the window, so the stream stalls at the first one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct ReceiverWindow(i32);
@@ -47,12 +50,18 @@ pub trait CongestionControl: Sized + 'static {
     fn new(args: &CongestionControlArgs<'_>) -> Result<(Self::Receiver, Self::Conductor, Self::Shared), AeronCError>;
     fn initial_window_length(c: &mut Self::Conductor, s: &Self::Shared) -> ReceiverWindow;
     fn max_window_length(c: &mut Self::Conductor, s: &Self::Shared) -> ReceiverWindow;
+    /// Runs on every conductor cycle for each image that has a subscriber. Return the window that
+    /// the receiver should ask for. Each change of the window, and each `*should_force_sm = true`,
+    /// sends a status message.
     fn on_track_rebuild(
         c: &mut Self::Conductor,
         s: &Self::Shared,
         rebuild: TrackRebuild,
         should_force_sm: &mut bool,
     ) -> ReceiverWindow;
+    /// Runs on nearly every receiver cycle for each image. Each time it returns `true`, Aeron sends
+    /// a request to measure the round trip time. Return `true` only when your own timer has expired,
+    /// or the requests flood the network.
     fn should_measure_rtt(r: &mut Self::Receiver, s: &Self::Shared, now_ns: i64) -> bool {
         false
     }

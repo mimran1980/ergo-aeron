@@ -12,6 +12,8 @@ pub trait NameResolver: Send + Sized + 'static {
     /// grow the buffer. Resolve-only implementations need no lookup storage.
     const LOOKUP_CAPACITY: usize = 0;
 
+    /// Return the address for `name`. Keep the same address family each time, matching the other
+    /// addresses of the channel. Aeron does not check it, and a send to the other family can fail.
     fn resolve(&mut self, name: &CStr, uri_parameter: &CStr, is_re_resolution: bool) -> Result<IpAddr, AeronCError>;
     /// Return a host:port replacement. The adapter copies it before any subsequent
     /// mutable callback, so `resolve` cannot invalidate the string C still uses.
@@ -20,10 +22,13 @@ pub trait NameResolver: Send + Sized + 'static {
     fn lookup(&self, name: &CStr, uri_parameter: &CStr, is_re_lookup: bool) -> Option<&CStr> {
         None
     }
+    /// Runs once, when the driver starts. An error goes to the driver's error log, and Aeron still
+    /// uses the resolver.
     fn on_start(&mut self) -> Result<(), AeronCError> {
         Ok(())
     }
-    /// Periodic work, such as refreshing addresses. Returns the amount of work done.
+    /// Periodic work, such as refreshing addresses. Returns the amount of work done, 0 for none.
+    /// A count that is always above 0 keeps the driver thread from ever sleeping.
     ///
     /// # Errors
     ///

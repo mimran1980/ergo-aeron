@@ -6,7 +6,7 @@ use ergo_aeron::testing::{EmbeddedDriver, find_unused_udp_ports};
 use ergo_aeron::*;
 use std::collections::HashSet;
 use std::ffi::CString;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -189,13 +189,72 @@ impl InterceptorStateFactory for Cut {
 }
 
 impl OutgoingInterceptor for Cut {
-    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> i32 {
+    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> SendResult<'a> {
         if self.0.load(Ordering::Acquire) {
             packet.drop_as_sent()
         } else {
             next.send(packet)
         }
     }
+}
+
+const REFUSALS: usize = 3;
+
+/// Reports the first data batches as not sent, and counts the NAKs that the driver sends
+struct Refuse(Arc<Refusals>);
+
+#[derive(Default)]
+struct Refusals {
+    data: AtomicUsize,
+    naks: AtomicUsize,
+}
+
+impl InterceptorStateFactory for Refuse {
+    type State = Arc<Refusals>;
+    fn new(state: &Self::State, _: StrategyContext, _: TransportAffinity) -> Result<Self, AeronCError> {
+        Ok(Self(Arc::clone(state)))
+    }
+}
+
+impl OutgoingInterceptor for Refuse {
+    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> SendResult<'a> {
+        let header = packet.datagram(0).unwrap();
+        // Frame type 1 is data and 2 is a NAK. A data frame of length 0 is a heartbeat
+        match header[6] {
+            1 if header[..4] != [0; 4] && self.0.data.load(Ordering::Relaxed) < REFUSALS => {
+                self.0.data.fetch_add(1, Ordering::Relaxed);
+                return packet.not_sent();
+            }
+            2 => {
+                self.0.naks.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        next.send(packet)
+    }
+}
+
+/// Data reported as not sent stays in the publication, and the driver sends it again by itself.
+/// The receiver never sees a gap, so it sends no NAK
+#[test]
+fn a_batch_that_is_not_sent_still_arrives() {
+    let by = deadline();
+    let refusals = Arc::new(Refusals::default());
+    let driver = driver_with(|context| context.add_outgoing_interceptor_with_state::<Refuse>(Arc::clone(&refusals)));
+    let client = client_for(driver.dir());
+    let [udp] = endpoints();
+    let channel = udp.into_c_string();
+    let mut stream = Numbers {
+        subscription: client.add_subscription(&channel, STREAM, left(by)).unwrap(),
+        publication: add_publication(by, &client, &channel),
+        sent: 0,
+        received: Vec::new(),
+    };
+    eventually(by, || stream.publication.is_connected().then_some(()));
+    stream.exchange(by, 1, 1);
+
+    assert_eq!(refusals.data.load(Ordering::Relaxed), REFUSALS);
+    assert_eq!(refusals.naks.load(Ordering::Relaxed), 0);
 }
 
 /// A cut longer than the image timeout loses messages, but the subscriber can tell exactly how

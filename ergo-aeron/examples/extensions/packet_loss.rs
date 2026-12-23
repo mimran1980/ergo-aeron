@@ -20,7 +20,7 @@ impl<const N: u64, const SEED: u64> InterceptorStateFactory for SeededLoss<N, SE
 }
 impl<const N: u64, const SEED: u64> OutgoingInterceptor for SeededLoss<N, SEED> {
     #[inline]
-    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> i32 {
+    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> SendResult<'a> {
         self.count = self.count.wrapping_add(1);
         if N != 0 && self.count.is_multiple_of(N) {
             packet.drop_as_sent()

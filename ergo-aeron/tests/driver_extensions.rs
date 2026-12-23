@@ -307,7 +307,7 @@ impl InterceptorFactory for Out {
 }
 impl OutgoingInterceptor for Out {
     const NOTIFICATIONS: bool = true;
-    fn on_notification(&mut self, notification: InterceptorNotification<'_>) -> i32 {
+    fn on_notification(&mut self, notification: InterceptorNotification<'_>) {
         assert_ne!(notification.transport.identity(), 0);
         match notification.resource {
             NotificationResource::Transport(channel) => assert!(!channel.uri().is_empty()),
@@ -317,10 +317,9 @@ impl OutgoingInterceptor for Out {
             other => panic!("unexpected {other:?}"),
         }
         NOTIFIED.fetch_add(1, Ordering::Relaxed);
-        0
     }
 
-    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> i32 {
+    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> SendResult<'a> {
         assert!(!packet.is_empty());
         assert!(packet.address().to_socket_addr().is_some());
         assert!(packet.datagram(0).is_some());
@@ -343,7 +342,7 @@ impl InterceptorFactory for Incoming {
 }
 impl IncomingInterceptor for Incoming {
     const NOTIFICATIONS: bool = true;
-    fn on_notification(&mut self, notification: InterceptorNotification<'_>) -> i32 {
+    fn on_notification(&mut self, notification: InterceptorNotification<'_>) {
         assert_ne!(notification.transport.identity(), 0);
         match notification.resource {
             NotificationResource::Transport(channel) => assert!(!channel.uri().is_empty()),
@@ -353,7 +352,6 @@ impl IncomingInterceptor for Incoming {
             other => panic!("unexpected {other:?}"),
         }
         NOTIFIED.fetch_add(1, Ordering::Relaxed);
-        0
     }
 
     fn on_datagram<'a>(&mut self, next: IncomingNext<'a>, packet: IncomingPacket<'a>) {

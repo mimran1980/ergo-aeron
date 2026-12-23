@@ -18,6 +18,8 @@
 - For your tests, `testing::wait_for_recording(&archive, stream_id, session_id, timeout)` waits until the Archive records
   a stream. `wait_for_recording_id` does it by recording ID. If there is no recording, the error says why when time permits.
 - `RecordingPos::find_counter_id_by_stream` finds a recording by its stream ID and session ID.
+- `OutgoingPacket::not_sent()` drops a batch in an outgoing interceptor and tells Aeron that it was not sent. Aeron
+  then sends data again by itself, without a NAK.
 - `MessageTooLong::new` is public, so that you can make an `AeronOfferError::MessageTooLong` in your own tests.
 - `extensions::STRATEGY_COUNTER_TYPE_ID` is the type ID of a flow control strategy's counter, so that a monitor can find
   it.
@@ -35,6 +37,11 @@
   a sleep.
 - `AeronImageConstants::subscription()` returns an `Option`. It is `None` in constants that you read after the stream of
   the image has ended.
+- `OutgoingInterceptor::send` returns `SendResult<'a>`, not `i32`. Return what `next.send(packet)`,
+  `packet.drop_as_sent()` or `packet.not_sent()` gives you. A wrong number, such as a count of bytes, made the media
+  driver read past the end of an array.
+- `on_notification` of `OutgoingInterceptor` and `IncomingInterceptor` returns nothing: remove `-> i32` and the returned
+  number. A negative number for a removal made the media driver use memory that it had freed.
 
 ### Fixed
 

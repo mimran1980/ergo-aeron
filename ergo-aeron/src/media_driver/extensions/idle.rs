@@ -32,6 +32,8 @@ pub trait IdleStrategy: Send + 'static {
     /// closure.
     const BUSY_SPIN: bool = false;
 
+    /// Runs after each cycle of work. Return promptly: closing the driver waits for this thread, so
+    /// a wait with no timeout hangs the shutdown.
     fn idle(&mut self, work_count: i32);
 }
 
