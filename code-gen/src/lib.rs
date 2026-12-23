@@ -137,18 +137,24 @@ fn public_records(bindings: &CBinding, surface: impl Fn(&str) -> DriverSurface) 
     used
 }
 
+/// Methods need the callback signatures first, but the callback definitions come last.
+fn render_handlers(bindings: &mut CBinding) -> TokenStream {
+    let mut handlers = bindings.handlers.clone();
+    let mut stream = TokenStream::new();
+    for handler in &mut handlers {
+        stream.extend(generate_handlers(handler, bindings));
+    }
+    bindings.handlers = handlers;
+    stream
+}
+
 fn generate_component(
     bindings: &mut CBinding,
     wrapper_type_filter: fn(&str) -> bool,
     surface: impl Fn(&str) -> DriverSurface,
 ) -> TokenStream {
-    // Populate callback signatures before generating methods that use them.
-    let bindings_copy = bindings.clone();
-    for handler in bindings.handlers.iter_mut() {
-        let _ = generate_handlers(handler, &bindings_copy);
-    }
-
     remove_unwrapped_types(bindings);
+    let handlers = render_handlers(bindings);
 
     // Preserve the full native graph for field layout and ownership analysis.
     let used = public_records(bindings, &surface);
@@ -174,10 +180,7 @@ fn generate_component(
     stream.extend(convenience::system_counter_enum(&bindings.constants));
     stream.extend(constant_enums::generate(&bindings.constants));
     stream.extend(native_enums::generate(&bindings.enums));
-    let bindings_copy = bindings.clone();
-    for handler in bindings.handlers.iter_mut() {
-        stream.extend(generate_handlers(handler, &bindings_copy));
-    }
+    stream.extend(handlers);
     stream
 }
 
@@ -343,12 +346,8 @@ mod tests {
 
         let driver = file == "media_driver.rs";
         let mut stream = TokenStream::new();
-        let bindings_copy = bindings.clone();
-        for handler in &mut bindings.handlers {
-            // Populate the FnMut signatures that generate_rust_code needs.
-            let _ = crate::generate_handlers(handler, &bindings_copy);
-        }
         crate::remove_unwrapped_types(&mut bindings);
+        let handlers = crate::render_handlers(&mut bindings);
         for (p, w) in bindings
             .wrappers
             .values()
@@ -368,10 +367,7 @@ mod tests {
         stream.extend(crate::convenience::system_counter_enum(&bindings.constants));
         stream.extend(crate::constant_enums::generate(&bindings.constants));
         stream.extend(crate::native_enums::generate(&bindings.enums));
-        let bindings_copy = bindings.clone();
-        for handler in &mut bindings.handlers {
-            stream.extend(crate::generate_handlers(handler, &bindings_copy));
-        }
+        stream.extend(handlers);
         let wrappers = format_with_rustfmt(&stream.to_string())?;
         let extra_bindings = if driver { String::new() } else { driver_names() };
         let extra_code = if file == "archive.rs" {
@@ -524,16 +520,7 @@ mod tests {
             .join("../tools/regen/bindings/aarch64-apple-darwin")
             .join("client.rs");
         let mut bindings = parse_bindings(&path);
-        // first pass populates the FnMut signatures, as in the snapshot test
-        let bindings_copy = bindings.clone();
-        for handler in bindings.handlers.iter_mut() {
-            let _ = crate::generate_handlers(handler, &bindings_copy);
-        }
-        let bindings_copy = bindings.clone();
-        let mut stream = TokenStream::new();
-        for handler in bindings.handlers.iter_mut() {
-            stream.extend(crate::generate_handlers(handler, &bindings_copy));
-        }
+        let stream = crate::render_handlers(&mut bindings);
         let file: syn::File = syn::parse2(stream).expect("generated handlers parse");
         // (abi, body tokens) of the generated fn with this exact name
         let trampoline = |name: &str| {
@@ -611,11 +598,11 @@ mod tests {
                 assert!(!custom.contains(&call), "duplicate custom {call}");
             }
         }
+        let syntax = syn::parse_file(&generated).unwrap();
         for class in [
             "AeronArchiveRecordingDescriptorPoller",
             "AeronArchiveRecordingSubscriptionDescriptorPoller",
         ] {
-            let syntax = syn::parse_file(&generated).unwrap();
             let methods: Vec<_> = syntax
                 .items
                 .iter()

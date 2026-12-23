@@ -15,7 +15,7 @@ pub(crate) enum StringView {
     Unchecked,
 }
 
-pub(crate) fn method(wrapper: &str, method: &Method) -> StringView {
+pub(crate) fn method(method: &Method) -> StringView {
     match method.fn_name.as_str() {
         "aeron_version_full"
         | "aeron_version_text"
@@ -30,10 +30,7 @@ pub(crate) fn method(wrapper: &str, method: &Method) -> StringView {
         "aeron_publication_channel" | "aeron_cnc_filename" => StringView::Borrowed,
         // POSIX returns constant text; Windows writes into this bounded buffer.
         "aeron_tmpdir" => StringView::Argument("path"),
-        _ => {
-            let _ = wrapper;
-            StringView::Unchecked
-        }
+        _ => StringView::Unchecked,
     }
 }
 
@@ -255,7 +252,7 @@ mod tests {
 
     #[test]
     fn unknown_text_requires_an_explicit_borrow_contract() {
-        assert_eq!(method("future_t", &native("aeron_future_text")), StringView::Unchecked);
+        assert_eq!(method(&native("aeron_future_text")), StringView::Unchecked);
         assert_eq!(
             field(
                 &crate::CWrapper {
@@ -266,12 +263,9 @@ mod tests {
             ),
             StringView::Unchecked
         );
-        assert_eq!(method("aeron_t", &native("aeron_errmsg")), StringView::Unchecked);
-        assert_eq!(method("aeron_t", &native("aeron_version_text")), StringView::Static);
-        assert_eq!(
-            method("aeron_publication_t", &native("aeron_publication_channel")),
-            StringView::Borrowed
-        );
+        assert_eq!(method(&native("aeron_errmsg")), StringView::Unchecked);
+        assert_eq!(method(&native("aeron_version_text")), StringView::Static);
+        assert_eq!(method(&native("aeron_publication_channel")), StringView::Borrowed);
         assert_eq!(
             field(
                 &crate::CWrapper {

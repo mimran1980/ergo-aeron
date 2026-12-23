@@ -13,7 +13,6 @@ use std::ops::Deref;
 use std::str::FromStr;
 use syn::{ImplItem, Item, Type, parse_str};
 
-pub const COMMON_CODE: &str = include_str!("common.rs");
 // The macOS component bindings the regenerator reads, checked in under tools/regen, read by the snapshot tests.
 #[cfg(test)]
 pub const CLIENT_BINDINGS: &str = include_str!("../../tools/regen/bindings/aarch64-apple-darwin/client.rs");
@@ -75,6 +74,18 @@ enum NativeReturn {
 }
 
 impl Method {
+    // Keep the exact call, error and logging sequence on the message and conductor paths.
+    fn is_hot_call(&self) -> bool {
+        let name = self.fn_name.as_str();
+        NEVER_FAILING_FNS.contains(&name)
+            || name.contains("_poll")
+            || name.contains("_offer")
+            || name.contains("_claim")
+            || name.ends_with("_peek")
+            || name.ends_with("_do_work")
+            || name == "aeron_main_idle_strategy"
+    }
+
     fn native_return(&self) -> NativeReturn {
         let returns = |text: &str| {
             self.docs
@@ -1264,7 +1275,6 @@ pub struct CHandler {
     pub return_type: Arg,
     pub docs: BTreeSet<String>,
     pub fn_mut_signature: TokenStream,
-    pub closure_type_name: TokenStream,
 }
 
 #[derive(Debug, Clone)]
@@ -1503,18 +1513,9 @@ impl<'a> ReturnType<'a> {
 
         if self.original.is_c_string() {
             if self.owned_strings {
-                if let ArgProcessing::StringWithLength(args) = &self.original.processing {
-                    let length = &args[1].as_ident();
-                    return quote! { if #result.is_null() { String::new() } else { std::str::from_utf8(std::slice::from_raw_parts(#result as *const u8, #length.try_into().unwrap())).unwrap_or("").to_owned() } };
-                }
                 return quote! { if #result.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(#result).to_str().unwrap_or("").to_owned() } } };
             }
-            if let ArgProcessing::StringWithLength(args) = &self.original.processing {
-                let length = &args[1].as_ident();
-                return quote! { if #result.is_null() { ""} else { std::str::from_utf8(std::slice::from_raw_parts(#result as *const u8, #length.try_into().unwrap())).unwrap_or("")}};
-            } else {
-                return quote! { if #result.is_null() { ""} else { unsafe { std::ffi::CStr::from_ptr(#result).to_str().unwrap_or("") } } };
-            }
+            return quote! { if #result.is_null() { ""} else { unsafe { std::ffi::CStr::from_ptr(#result).to_str().unwrap_or("") } } };
         } else if self.original.is_single_mut_pointer() && self.original.is_primitive() {
             return result;
         } else if let Some(wrapper) = self.pointee_wrapper() {
@@ -2008,25 +2009,12 @@ impl CWrapper {
             .any(|field| self.native_types.facts(&field.as_type()).zero_valid == Some(false))
     }
 
-    pub fn find_methods(&self, name: &str) -> Vec<Method> {
+    fn get_close_method(&self) -> Option<&Method> {
         self.methods
             .iter()
-            .filter(|m| m.struct_method_name == name)
-            .cloned()
-            .collect_vec()
-    }
-
-    pub fn find_unique_method(&self, name: &str) -> Option<Method> {
-        let results = self.find_methods(name);
-        if results.len() == 1 {
-            results.into_iter().next()
-        } else {
-            None
-        }
-    }
-
-    fn get_close_method(&self) -> Option<Method> {
-        self.find_unique_method("close")
+            .filter(|m| m.struct_method_name == "close")
+            .exactly_one()
+            .ok()
     }
 
     /// Generate logging expressions for method arguments
@@ -2098,6 +2086,35 @@ impl CWrapper {
         }
     }
 
+    /// Names and native types alone form a constant message. Let rustc spell the
+    /// types with the same `stringify!` as the dynamic form.
+    fn call_log(method: &Method, calls: &[TokenStream], ffi: &Ident) -> TokenStream {
+        let args = &method.arguments[..method.arguments.len().min(calls.len())];
+        if !method.is_hot_call()
+            && args
+                .iter()
+                .all(|arg| arg.processing == ArgProcessing::Default && (!arg.is_primitive() || arg.is_any_pointer()))
+        {
+            let mut prefix = format!("{ffi}(");
+            let mut parts = Vec::new();
+            for arg in args {
+                let label = format!("{prefix}{}: ", arg.name);
+                let ty = arg.as_type();
+                parts.push(quote! { #label, stringify!(#ty) });
+                prefix = ", ".to_owned();
+            }
+            if parts.is_empty() {
+                let message = format!("{ffi}()");
+                quote! { log::info!(#message); }
+            } else {
+                quote! { log::info!(concat!(#(#parts),*, ")")); }
+            }
+        } else {
+            let args = Self::generate_arg_logging(&method.arguments, calls);
+            quote! { log::info!("{}({})", stringify!(#ffi), #args); }
+        }
+    }
+
     /// Generate methods for the struct
     fn generate_methods(
         &self,
@@ -2124,7 +2141,7 @@ impl CWrapper {
                 let status = contract == NativeReturn::Status;
                 let mut return_type = return_type_helper.get_new_return_type(status, false);
                 let returns_text = return_type.to_string() == "& str";
-                let string_view = crate::string_views::method(&self.type_name, method);
+                let string_view = crate::string_views::method(method);
                 // Copy mutable text before a setter, poll or close can replace it.
                 let owned_text = returns_text && string_view == crate::string_views::StringView::Unchecked;
                 let named_copy = owned_text && crate::string_views::has_owned_method(&self.type_name, method);
@@ -2223,6 +2240,15 @@ impl CWrapper {
                         } else {
                             quote! { let __outcome = AeronOfferError::from_native_position(result); }
                         }
+                    }
+                    NativeReturn::Status if method.return_type.is_c_raw_int()
+                        && !method.is_hot_call()
+                        && self.type_name != "aeron_archive_t"
+                        && !SILENT_PARSE_FNS.contains(&method.fn_name.as_str())
+                        && !WORK_COUNT_FNS.contains(&method.fn_name.as_str()) =>
+                    {
+                        converter = quote! { __outcome };
+                        quote! { let __outcome = AeronCError::check_status(result); }
                     }
                     NativeReturn::Status => {
                         converter = quote! { __outcome };
@@ -2408,8 +2434,7 @@ impl CWrapper {
                     ref_getters.push(Self::ref_getter(&fn_name, child, &method_docs, nullable_child, panics));
                 }
 
-                // Logging expression for arguments
-                let args_log_expr = Self::generate_arg_logging(&method.arguments, &arg_names);
+                let call_log = Self::call_log(method, &arg_names, &ffi_call);
 
                 let possible_self = if uses_self {
                     quote! { &self, }
@@ -2419,32 +2444,11 @@ impl CWrapper {
 
 
 
-                let mut register_handlers = if uses_self && !retained_handler_registrations.is_empty() {
+                let register_handlers = if uses_self && !retained_handler_registrations.is_empty() {
                     quote! { #(#retained_handler_registrations)* }
                 } else {
                     quote! {}
                 };
-                // C copies the pair's handler and clientd and may fire them until the client
-                // closes (close handlers fire inside that close), so the client keeps the pair
-                // and, through it, its Handler. Remove cannot release it: dependencies only grow.
-                // TODO: on timeout Aeron add/remove return -1 while the command stays queued
-                // in the client conductor, so even a failed add may stay
-                // registered while we skip retaining it. Once fixed, a successful remove could also
-                // release the pair. Retention on add stays: C fires the pair until the client closes
-                if matches!(
-                    method.fn_name.as_str(),
-                    "aeron_add_available_counter_handler"
-                        | "aeron_add_unavailable_counter_handler"
-                        | "aeron_add_close_handler"
-                ) {
-                    register_handlers.extend(quote! {
-                        if result >= 0 {
-                            if let Some(__inner) = self.inner.as_owned() {
-                                __inner.add_handle_dependency(pair);
-                            }
-                        }
-                    });
-                }
 
                 let mut additional_methods = vec![];
                 if named_copy && uses_self && !unsafety.any()
@@ -2707,11 +2711,7 @@ impl CWrapper {
                                 #output_init
 
                                 #[cfg(feature = "log-c-bindings")]
-                                log::info!(
-                                    "{}({})",
-                                    stringify!(#ffi_call),
-                                    #args_log_expr
-                                );
+                                #call_log
 
                                 let result = #ffi_call(#(#arg_names),*);
                                 #capture
@@ -2748,11 +2748,7 @@ impl CWrapper {
                             #handler_prelude
                             unsafe {
                                 #[cfg(feature = "log-c-bindings")]
-                                log::info!(
-                                    "{}({})",
-                                    stringify!(#ffi_call),
-                                    #args_log_expr
-                                );
+                                #call_log
 
                                 let result = #ffi_call(#(#arg_names),*);
                                 #capture
@@ -3328,7 +3324,6 @@ impl CWrapper {
 
     fn zeroed_constructors(&self, wrappers: &BTreeMap<String, CWrapper>, internal: bool) -> TokenStream {
         let type_name = format_ident!("{}", self.type_name);
-        let native_type = &type_name;
         let class_name = format_ident!("{}", self.class_name);
         let visibility = (!internal).then(|| quote! { pub });
         let (zeroed_unsafety, zeroed_safety_docs) = if self.zeroed_requires_initialisation(wrappers) {
@@ -3362,21 +3357,12 @@ impl CWrapper {
                     /// Creates zeroed native storage on the heap.
                     #zeroed_safety_docs
                     #visibility #zeroed_unsafety fn new_zeroed_on_heap() -> Self {
-                        let resource = ManagedCResource::<#native_type>::new(
-                            move |ctx_field| {
-                                #[cfg(feature = "extra-logging")]
-                                log::info!("creating zeroed empty resource on heap {}", stringify!(#type_name));
-                                let inst: #type_name = unsafe { std::mem::zeroed() };
-                                let inner_ptr: *mut #type_name = Box::into_raw(Box::new(inst));
-                                unsafe { *ctx_field = inner_ptr };
-                                0
-                            },
-                            None,
-                            true,
-                        ).unwrap();
-
+                        #[cfg(feature = "extra-logging")]
+                        log::info!("creating zeroed empty resource on heap {}", stringify!(#type_name));
+                        // SAFETY: has_invalid_zero excludes types with invalid zero values.
+                        let value: #type_name = unsafe { std::mem::zeroed() };
                         Self {
-                            inner: CResource::new(ResourceRef::new(resource)).into(),
+                            inner: CResource::owned_value(value).into(),
                         }
                     }
 
@@ -3478,7 +3464,7 @@ impl CWrapper {
                         })
                         .filter(|t| !t.is_empty())
                         .collect();
-                    let lets: Vec<TokenStream> = Self::lets_for_copying_arguments(wrappers, &method.arguments, true, !owner_is_shared(&self.type_name));
+                    let lets = Self::lets_for_copying_arguments(wrappers, &method.arguments, !owner_is_shared(&self.type_name));
                     let parent_deps: Vec<TokenStream> = method.arguments.iter()
                         .filter(|arg| arg.is_single_mut_pointer() && wrappers.contains_key(arg.base_type()))
                         .map(|arg| { let copy = format_ident!("{}_copy", arg.name);
@@ -3679,7 +3665,7 @@ impl CWrapper {
             .collect_vec();
 
         let class_name = format_ident!("{}", self.class_name);
-        let no_constructor = constructors.iter().map(|x| x.to_string()).join("").trim().is_empty();
+        let no_constructor = constructors.iter().all(TokenStream::is_empty);
         if no_constructor && handle_has_stable_pointer(&self.type_name) {
             return constructors;
         }
@@ -3733,19 +3719,6 @@ impl CWrapper {
                     quote! { <#(#generic_types),*> }
                 };
 
-                let cloned_fields = self
-                    .fields
-                    .iter()
-                    .filter(|a| a.processing == ArgProcessing::Default)
-                    .cloned()
-                    .collect_vec();
-                let lets: Vec<TokenStream> = Self::lets_for_copying_arguments(
-                    wrappers,
-                    &cloned_fields,
-                    false,
-                    !owner_is_shared(&self.type_name),
-                );
-
                 // The C struct stores these callback/clientd fields directly, so keep the
                 // Handler values alive alongside the resource.
                 let field_handler_deps: Vec<TokenStream> = Self::handler_dependency_registrations(&self.fields);
@@ -3798,22 +3771,10 @@ impl CWrapper {
                     #[inline]
                     #constructor_safety_docs
                     pub #constructor_unsafety fn new #where_clause(#(#new_args),*) -> Result<Self, AeronCError> {
-                        #(#lets)*
                         #(#keep_before)*
-                        // no constructor in c bindings
-                        let r_constructor = ManagedCResource::<#native_type>::new(
-                            move |ctx_field| {
-                                let inst = #type_name { #(#init_args),* };
-                                let inner_ptr: *mut #type_name = Box::into_raw(Box::new(inst));
-                                unsafe { *ctx_field = inner_ptr };
-                                0
-                            },
-                            None,
-                            true,
-                        )?;
-
+                        let value = #type_name { #(#init_args),* };
                         let result = Self {
-                            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+                            inner: CResource::owned_value(value).into(),
                         };
                         #(#field_handler_deps)*
                         #(#keep_after)*
@@ -3832,71 +3793,48 @@ impl CWrapper {
 
     fn lets_for_copying_arguments(
         wrappers: &BTreeMap<String, CWrapper>,
-        arguments: &Vec<Arg>,
-        include_let_statements: bool,
+        arguments: &[Arg],
         local_callbacks: bool,
     ) -> Vec<TokenStream> {
         arguments
             .iter()
-            .enumerate()
-            .filter_map(|(_idx, arg)| {
-                if arg.is_double_mut_pointer() {
-                    None
-                } else {
-                    let arg_name = arg.as_ident();
-                    let rtype = arg.as_type();
-
-                    let fields = if arg.is_single_mut_pointer() && wrappers.contains_key(arg.base_type()) {
-                        let arg_copy = format_ident!("{}_copy", arg.name);
+            .filter_map(|arg| {
+                if arg.is_double_mut_pointer()
+                    || matches!(
+                        arg.processing,
+                        ArgProcessing::StringWithLength(_) | ArgProcessing::ByteArrayWithLength(_)
+                    )
+                {
+                    return None;
+                }
+                let name = arg.as_ident();
+                let value = ReturnType::new(arg, wrappers)
+                    .with_local_callbacks(local_callbacks)
+                    .handle_rs_to_c_return(quote! { #name }, false);
+                if value.is_empty() {
+                    return None;
+                }
+                let keep = wrappers
+                    .get(arg.base_type())
+                    .filter(|_| arg.is_single_mut_pointer())
+                    .map(|wrapper| {
+                        let copy = format_ident!("{}_copy", arg.name);
                         if handle_is_archive_context(arg.base_type()) {
-                            let class = format_ident!("{}", wrappers[arg.base_type()].class_name);
-                            quote! {
-                                let #arg_copy = &#class::from_resource(#arg_name.resource().clone());
-                            }
+                            let class = format_ident!("{}", wrapper.class_name);
+                            quote! { let #copy = &#class::from_resource(#name.resource().clone()); }
                         } else {
-                            // A borrow is enough to retain the owner, and single-owner handles have no Clone
-                            quote! { let #arg_copy = #arg_name; }
+                            quote! { let #copy = #name; }
                         }
-                    } else {
-                        quote! {}
-                    };
-
-                    let return_type = ReturnType::new(arg, wrappers).with_local_callbacks(local_callbacks);
-
-                    if let ArgProcessing::StringWithLength(_args) | ArgProcessing::ByteArrayWithLength(_args) =
-                        &return_type.original.processing
-                    {
-                        return None;
-                    }
-                    if let ArgProcessing::Handler(args) = &return_type.original.processing {
-                        let arg1 = args[0].as_ident();
-                        let arg2 = args[1].as_ident();
-                        let value = return_type.handle_rs_to_c_return(quote! { #arg_name }, false);
-
-                        if value.is_empty() {
-                            return None;
-                        }
-
-                        if include_let_statements {
-                            return Some(quote! { #fields let (#arg1, #arg2)= (#value); });
-                        } else {
-                            return Some(fields);
-                        }
-                    }
-
-                    let value = return_type.handle_rs_to_c_return(quote! { #arg_name }, false);
-                    if value.is_empty() {
-                        None
-                    } else {
-                        if include_let_statements {
-                            Some(quote! { #fields let #arg_name: #rtype = #value; })
-                        } else {
-                            return Some(fields);
-                        }
-                    }
+                    });
+                if let ArgProcessing::Handler(args) = &arg.processing {
+                    let callback = args[0].as_ident();
+                    let clientd = args[1].as_ident();
+                    Some(quote! { #keep let (#callback, #clientd) = (#value); })
+                } else {
+                    let ty = arg.as_type();
+                    Some(quote! { #keep let #name: #ty = #value; })
                 }
             })
-            .filter(|t| !t.is_empty())
             .collect()
     }
 
@@ -3968,11 +3906,6 @@ impl CWrapper {
             .methods
             .iter()
             .any(|m| m.arguments.iter().any(|arg| arg.is_double_mut_pointer()));
-        let has_empty_new_constructor = self.methods.iter().any(|m| {
-            m.fn_name.contains("_init_")
-                && m.arguments.iter().any(|arg| arg.is_double_mut_pointer())
-                && m.arguments.len() == 1
-        });
 
         let mut tests = vec![];
 
@@ -3987,25 +3920,7 @@ impl CWrapper {
                 #[test]
                 #[file_serial(global)]
                 fn test_new_on_stack() {
-                    crate::test_alloc::assert_no_allocation(|| {
-                        for _ in 0..100 {
-                            let _ = #constructor;
-                        }
-                    });
-                }
-            });
-        }
-
-        if has_empty_new_constructor {
-            tests.push(quote! {
-                #[test]
-                #[file_serial(global)]
-                fn test_new() {
-                    crate::test_alloc::assert_no_allocation(|| {
-                        for _ in 0..100 {
-                            let _ = #class_name::new();
-                        }
-                    });
+                    crate::test_alloc::check_constructor(|| #constructor);
                 }
             });
         }
@@ -4015,11 +3930,7 @@ impl CWrapper {
                 #[test]
                 #[file_serial(global)]
                 fn test_default() {
-                    crate::test_alloc::assert_no_allocation(|| {
-                        for _ in 0..100 {
-                            let _ = #class_name::default();
-                        }
-                    });
+                    crate::test_alloc::check_constructor(#class_name::default);
                 }
             });
         }
@@ -4420,68 +4331,6 @@ mod documentation_tests {
     }
 }
 
-fn generate_stateless_handler_code(handler: &CHandler) -> TokenStream {
-    let type_name_ident = format_ident!("{}", handler.type_name);
-    let closure_type_name = format_ident!("{}Callback", snake_to_pascal_case(&handler.type_name));
-    let logger_type_name = format_ident!("{}Logger", snake_to_pascal_case(&handler.type_name));
-    let handle_method_name = format_ident!("handle_{}", &handler.type_name[..handler.type_name.len() - 2]);
-    let closure_return_type = handler.return_type.as_type();
-
-    let wrappers = BTreeMap::new();
-    let (fn_mut_args, trait_args): (Vec<TokenStream>, Vec<TokenStream>) = handler
-        .args
-        .iter()
-        .enumerate()
-        .map(|(i, arg)| {
-            let return_type = ReturnType::new(arg, &wrappers);
-            let type_name = return_type.get_new_return_type(false, false);
-            let arg_name = format_ident!("arg_{}", i);
-
-            let fn_mut_arg = if arg.is_single_mut_pointer() && arg.is_primitive() {
-                let owned_type: Type = parse_str(arg.base_type()).unwrap();
-                quote! { #owned_type }
-            } else {
-                quote! { #type_name }
-            };
-
-            let trait_arg = if type_name.is_empty() {
-                quote! {}
-            } else if arg.is_single_mut_pointer() && arg.is_primitive() {
-                let owned_type: Type = parse_str(arg.base_type()).unwrap();
-                quote! { #arg_name: #owned_type }
-            } else {
-                quote! { #arg_name: #type_name }
-            };
-
-            (fn_mut_arg, trait_arg)
-        })
-        .filter(|(fn_mut, trait_)| !fn_mut.is_empty() && !trait_.is_empty())
-        .unzip();
-
-    let fn_mut_sig = quote! {
-       FnMut(#(#fn_mut_args),*) -> #closure_return_type
-    };
-
-    // No trampoline: without `clientd`, C has nowhere to pass the closure
-    let logger = returns_nothing(handler).then(|| {
-        quote! {
-            pub struct #logger_type_name;
-            impl #closure_type_name for #logger_type_name {
-                fn #handle_method_name(&mut self, #(#trait_args),*) {
-                    log::info!("{}()", stringify!(#handle_method_name));
-                }
-            }
-        }
-    });
-    quote! {
-        pub trait #closure_type_name {
-            fn #handle_method_name(&mut self, #(#trait_args),*) -> #closure_return_type;
-        }
-
-        #logger
-    }
-}
-
 /// Whether a ready-made logger can stand in for the callback. Only the application knows what a
 /// callback that returns a value must answer
 fn returns_nothing(handler: &CHandler) -> bool {
@@ -4497,38 +4346,11 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
         return quote! {};
     }
 
-    // Stateless callbacks have no c_void parameter, so no clientd can carry a closure.
-    // Generate only the trait, and a logger when nothing is returned
-    let has_c_void_param = handler.args.iter().any(|a| a.is_c_void());
-    let is_stateless = !has_c_void_param;
-
-    if is_stateless {
-        let closure_type_name = format_ident!("{}Callback", snake_to_pascal_case(&handler.type_name));
-        let fn_mut_args: Vec<TokenStream> = handler
-            .args
-            .iter()
-            .map(|arg| {
-                let return_type = ReturnType::new(arg, &bindings.wrappers);
-                let type_name =
-                    return_type.get_callback_arg_type(&bindings.handlers, nullable_callback_arg(handler, arg));
-                if arg.is_single_mut_pointer() && arg.is_primitive() {
-                    let owned_type: Type = parse_str(arg.base_type()).unwrap();
-                    quote! { #owned_type }
-                } else {
-                    quote! { #type_name }
-                }
-            })
-            .filter(|t| !t.is_empty())
-            .collect();
-        let closure_return_type = handler.return_type.as_type();
-        handler.fn_mut_signature = quote! {
-           FnMut(#(#fn_mut_args),*) -> #closure_return_type
-        };
-        handler.closure_type_name = quote! {
-           #closure_type_name
-        };
-        return generate_stateless_handler_code(handler);
-    }
+    // Only typedefs with a client data pointer pass is_handler_typedef.
+    let Some(closure) = handler.args.iter().find(|arg| arg.is_c_void()) else {
+        return quote! {};
+    };
+    let closure_name = closure.as_ident();
 
     let fn_name = format_ident!("{}_callback", handler.type_name);
     let closure_fn_name = format_ident!("{}_callback_for_once_closure", handler.type_name);
@@ -4539,26 +4361,12 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
         .map(|line| quote! { #[doc = #line] })
         .collect();
 
-    let closure = handler
-        .args
-        .iter()
-        .find(|a| a.is_c_void())
-        .map(|a| a.name.clone())
-        .unwrap_or_else(|| "state".to_string());
-    let closure_name = format_ident!("{}", closure);
     let closure_type_name = format_ident!("{}Callback", snake_to_pascal_case(&handler.type_name));
     let closure_return_type = handler.return_type.as_type();
 
     let logger_type_name = format_ident!("{}Logger", snake_to_pascal_case(&handler.type_name));
 
     let handle_method_name = format_ident!("handle_{}", &handler.type_name[..handler.type_name.len() - 2]);
-
-    let no_method_name = format_ident!(
-        "no_{}_handler",
-        &handler.type_name[..handler.type_name.len() - 2]
-            .replace("_on_", "_")
-            .replace("aeron_", "")
-    );
 
     let args: Vec<TokenStream> = handler
         .args
@@ -4593,7 +4401,7 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
             let arg_name = arg.as_ident();
             // Skip closure argument - it's only used to get the closure reference
             // All other args (including other c_void args) are passed to the handler
-            if name == &closure {
+            if name == &closure.name {
                 None
             } else if let (true, true, ArgProcessing::ByteArrayWithLength(parts)) =
                 (per_message, arg.is_byte_array(), &arg.processing)
@@ -4617,96 +4425,39 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
         .filter(|t| !t.is_empty())
         .collect();
 
-    let closure_args: Vec<TokenStream> = handler
+    let (wrapper_closure_args, fn_mut_args): (Vec<_>, Vec<_>) = handler
         .args
         .iter()
+        .filter(|arg| arg.name != closure.name)
         .filter_map(|arg| {
-            let name = &arg.name;
-            if name == &closure {
-                return None;
-            }
-
             let return_type = ReturnType::new(arg, &bindings.wrappers);
             let type_name = return_type.get_callback_arg_type(&bindings.handlers, nullable_callback_arg(handler, arg));
-            let field_name = format_ident!("{}", name);
-            if type_name.is_empty() {
-                None
-            } else {
-                Some(quote! {
-                    #field_name: #type_name
-                })
-            }
+            (!type_name.is_empty()).then(|| (arg.as_ident(), type_name))
         })
-        .filter(|t| !t.is_empty())
+        .unzip();
+    let closure_args: Vec<_> = wrapper_closure_args
+        .iter()
+        .zip(&fn_mut_args)
+        .map(|(name, ty)| quote! { #name: #ty })
         .collect();
-
-    let mut log_field_names = vec![];
-    let closure_args_in_logger: Vec<TokenStream> = handler
-        .args
+    let mut log_field_names: Vec<_> = wrapper_closure_args
         .iter()
-        .filter_map(|arg| {
-            let name = &arg.name;
-            if name == &closure {
-                return None;
-            }
-
-            let return_type = ReturnType::new(arg, &bindings.wrappers);
-            let type_name = return_type.get_callback_arg_type(&bindings.handlers, nullable_callback_arg(handler, arg));
-            let field_name = format_ident!("{}", name);
-            if type_name.is_empty() {
-                None
-            } else {
-                log_field_names.push(Some(
-                    quote! { format!("{} : {:?}", stringify!(#field_name), #field_name) },
-                ));
-
-                Some(quote! {
-                    #field_name: #type_name
-                })
-            }
-        })
-        .filter(|t| !t.is_empty())
+        .map(|name| quote! { format!("{} : {:?}", stringify!(#name), #name) })
         .collect();
 
     if log_field_names.is_empty() {
-        log_field_names.push(Some(quote! { "" }));
+        log_field_names.push(quote! { "" });
     }
-
-    let fn_mut_args: Vec<TokenStream> = handler
-        .args
-        .iter()
-        .filter_map(|arg| {
-            let name = &arg.name;
-            if name == &closure {
-                return None;
-            }
-
-            let return_type = ReturnType::new(arg, &bindings.wrappers);
-            let type_name = return_type.get_callback_arg_type(&bindings.handlers, nullable_callback_arg(handler, arg));
-            if arg.is_single_mut_pointer() && arg.is_primitive() {
-                let owned_type: Type = parse_str(arg.base_type()).unwrap();
-                return Some(quote! { #owned_type });
-            } else {
-                return Some(quote! {
-                    #type_name
-                });
-            }
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
 
     handler.fn_mut_signature = quote! {
        FnMut(#(#fn_mut_args),*) -> #closure_return_type
-    };
-    handler.closure_type_name = quote! {
-       #closure_type_name
     };
 
     let logger = returns_nothing(handler).then(|| {
         quote! {
             pub struct #logger_type_name;
             impl #closure_type_name for #logger_type_name {
-                fn #handle_method_name(&mut self, #(#closure_args_in_logger),*) {
+                fn #handle_method_name(&mut self, #(#closure_args),*) {
                     log::info!("{}({}\n)",
                         stringify!(#handle_method_name),
                         [#(#log_field_names),*].join(", "),
@@ -4715,26 +4466,6 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
             }
         }
     });
-
-    let wrapper_closure_args: Vec<TokenStream> = handler
-        .args
-        .iter()
-        .filter_map(|arg| {
-            let name = &arg.name;
-            if name == &closure {
-                return None;
-            }
-
-            let field_name = format_ident!("{}", name);
-            let return_type = ReturnType::new(arg, &bindings.wrappers).get_new_return_type(false, false);
-            if return_type.is_empty() {
-                None
-            } else {
-                Some(quote! { #field_name })
-            }
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
 
     // Trampolines per handler, picked by arg_classifier:
     // - plain name: logs a panic and carries on (callbacks retained by C, e.g. on the conductor thread)
@@ -4869,7 +4600,10 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
             OnPanic::Record,
         ));
     }
-    let mut kinds = vec![("_catch", OnPanic::Catch)];
+    let mut kinds = Vec::new();
+    if unwind || is_sync_handler_type(&handler.type_name) {
+        kinds.push(("_catch", OnPanic::Catch));
+    }
     if unwind {
         kinds.push(("_unwind", OnPanic::Unwind));
     }
@@ -5073,7 +4807,6 @@ mod is_callback_only_tests {
             return_type: arg("()"),
             docs: BTreeSet::new(),
             fn_mut_signature: quote! {},
-            closure_type_name: quote! {},
         }
     }
 
@@ -5199,16 +4932,7 @@ fn generate_debug_fields(
         let name = &method.struct_method_name;
         let getter = if method.arguments.len() == 1 && method.return_type.is_c_string_any() {
             name.clone()
-        } else if matches!(
-            method.fn_name.as_str(),
-            "aeron_publication_constants"
-                | "aeron_exclusive_publication_constants"
-                | "aeron_subscription_constants"
-                | "aeron_image_constants"
-                | "aeron_counter_constants"
-                | "aeron_cnc_constants"
-                | "aeron_counters_reader_get_buffers"
-        ) {
+        } else if name == "constants" {
             format!("get_{name}")
         } else {
             continue;
@@ -5358,29 +5082,7 @@ pub(crate) fn generate_wrapper(
     } else {
         quote! { CResource<#type_name> }
     };
-    let handle_impls = quote! {
-        impl<S: ResourceStorage<#type_name>> resource_sealed::Handle for #class_name<S> {}
-        impl<S: ResourceStorage<#type_name>> ResourceHandle for #class_name<S> {
-            type Native = #type_name;
-            type Storage = S;
-            type Borrowed = #class_name<Borrowed<#type_name>>;
-        }
-        impl<S: ResourceStorage<#type_name>> ResourceHandleExt for #class_name<S> {
-            #[inline]
-            fn resource(&self) -> &S { &self.inner }
-            #[inline]
-            fn from_resource(inner: S) -> Self { Self { inner,  } }
-            #[inline]
-            fn from_borrowed(inner: Borrowed<#type_name>) -> Self::Borrowed {
-                #class_name { inner,  }
-            }
-        }
-        impl OwnedResourceHandle for #class_name<#owner_storage> {
-            #[inline]
-            fn from_owned(inner: CResource<#type_name>) -> Self { Self { inner: inner.into(),  } }
-        }
-
-    };
+    let handle_impls = quote! { impl_resource_handle!(#class_name, #type_name, #owner_storage); };
     let visibility = if surface == DriverSurface::Public {
         quote! { pub }
     } else {
@@ -5515,20 +5217,8 @@ pub(crate) fn generate_wrapper(
             let poll_method_name = format_ident!("{}_poll", wrapper.without_name);
             let new_method_name = format_ident!("{}", new_method.fn_name);
 
-            let client_class = wrappers
-                .get(
-                    new_method
-                        .arguments
-                        .iter()
-                        .skip(1)
-                        .next()
-                        .unwrap()
-                        .c_type
-                        .split_whitespace()
-                        .last()
-                        .unwrap(),
-                )
-                .unwrap();
+            let client_arg = &new_method.arguments[1];
+            let client_class = &wrappers[client_arg.base_type()];
             let client_type = format_ident!("{}", client_class.class_name);
             // The C name without the prefix of its parent, or of what it makes: a context's
             // `aeron_archive_async_connect` is `async_connect`
@@ -5560,132 +5250,39 @@ pub(crate) fn generate_wrapper(
                 quote! {}
             };
 
-            let init_args: Vec<TokenStream> = poll_method
-                .arguments
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, arg)| {
-                    if idx == 0 {
-                        Some(quote! { ctx_field })
-                    } else {
-                        let arg_name = arg.as_ident();
-                        let arg_name =
-                            ReturnType::new(arg, wrappers).handle_rs_to_c_return(quote! { #arg_name }, false);
-                        Some(quote! { #arg_name })
+            // Both calls write the new handle through their first argument.
+            let arguments = |method: &Method| {
+                let mut call = vec![quote! { ctx_field }];
+                let mut params = Vec::new();
+                let mut inputs = Vec::new();
+                let mut generics = Vec::new();
+                for arg in method.arguments.iter().skip(1) {
+                    let name = arg.as_ident();
+                    let conversion = ReturnType::new(arg, wrappers);
+                    generics.extend(conversion.method_generics_for_where(true, owner_is_shared(&wrapper.type_name)));
+                    let value = conversion.handle_rs_to_c_return(quote! { #name }, false);
+                    if !value.is_empty() {
+                        call.push(value);
                     }
-                })
-                .filter(|t| !t.is_empty())
-                .collect();
-
-            let new_args: Vec<TokenStream> = poll_method
-                .arguments
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, arg)| {
-                    if idx == 0 {
-                        None
-                    } else {
-                        let arg_name = arg.as_ident();
-                        let arg_type = ReturnType::new(arg, wrappers).get_new_return_type(false, true);
-                        if arg_type.clone().into_token_stream().is_empty() {
-                            None
-                        } else {
-                            Some(quote! { #arg_name: #arg_type })
-                        }
+                    let ty = conversion.get_new_return_type(false, true);
+                    if !ty.is_empty() {
+                        params.push(quote! { #name: #ty });
+                        inputs.push((
+                            name,
+                            matches!(arg.processing, ArgProcessing::Handler(_)) && !arg.is_mut_pointer(),
+                        ));
                     }
-                })
-                .filter(|t| !t.is_empty())
-                .collect();
-
-            let async_init_args: Vec<TokenStream> = new_method
-                .arguments
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, arg)| {
-                    if idx == 0 {
-                        Some(quote! { ctx_field })
-                    } else {
-                        let arg_name = arg.as_ident();
-                        let arg_name =
-                            ReturnType::new(arg, wrappers).handle_rs_to_c_return(quote! { #arg_name }, false);
-                        Some(quote! { #arg_name })
-                    }
-                })
-                .filter(|t| !t.is_empty())
-                .collect();
-
-            // Generate logging for async new method arguments (as token stream)
+                }
+                let bounds = (!generics.is_empty()).then(|| quote! { <#(#generics),*> });
+                (call, params, bounds, inputs)
+            };
+            let (init_args, new_args, where_clause_main, _) = arguments(poll_method);
+            let (async_init_args, async_new_args, where_clause_async, inputs) = arguments(new_method);
             let async_log_expr_tokens = CWrapper::generate_arg_logging(&new_method.arguments, &async_init_args);
-
-            let generic_types: Vec<TokenStream> = new_method
-                .arguments
-                .iter()
-                .flat_map(|arg| {
-                    ReturnType::new(arg, wrappers)
-                        .method_generics_for_where(true, owner_is_shared(&wrapper.type_name))
-                        .into_iter()
-                })
-                .collect_vec();
-            let where_clause_async = if generic_types.is_empty() {
-                quote! {}
-            } else {
-                quote! { <#(#generic_types),*> }
-            };
-            let generic_types: Vec<TokenStream> = poll_method
-                .arguments
-                .iter()
-                .flat_map(|arg| {
-                    ReturnType::new(arg, wrappers)
-                        .method_generics_for_where(true, owner_is_shared(&wrapper.type_name))
-                        .into_iter()
-                })
-                .collect_vec();
-            let where_clause_main = if generic_types.is_empty() {
-                quote! {}
-            } else {
-                quote! { <#(#generic_types),*> }
-            };
-            let async_new_args: Vec<TokenStream> = new_method
-                .arguments
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, arg)| {
-                    if idx == 0 {
-                        None
-                    } else {
-                        let arg_name = arg.as_ident();
-                        let arg_type = ReturnType::new(arg, wrappers).get_new_return_type(false, true);
-                        if arg_type.clone().into_token_stream().is_empty() {
-                            None
-                        } else {
-                            Some(quote! { #arg_name: #arg_type })
-                        }
-                    }
-                })
-                .filter(|t| !t.is_empty())
-                .collect();
-
-            // `new` signatures are already tokens here, so match the rendered `name : Aeron`
-            let client_arg_name = |a: &TokenStream| {
-                let a = a.to_string();
-                (a.contains(" : Aeron") || a.contains(" : & Aeron"))
-                    .then(|| format_ident!("{}", a.split_whitespace().next().unwrap()))
-            };
-            let async_dependancies = async_new_args
-                .iter()
-                .filter_map(client_arg_name)
-                .map(|var_name| {
-                    let callback_snapshot = if handle_is_archive_context(&client_class.type_name) {
-                        quote! { result.inner.copy_dependencies_from(&#var_name.inner); }
-                    } else {
-                        quote! {}
-                    };
-                    quote! {
-                        result.inner.add_handle_dependency(#var_name);
-                        #callback_snapshot
-                    }
-                })
-                .collect_vec();
+            let client_var = client_arg.as_ident();
+            let callback_snapshot = handle_is_archive_context(&client_class.type_name).then(|| {
+                quote! { result.inner.copy_dependencies_from(&#client_var.inner); }
+            });
 
             let archive_context_check = if handle_is_archive_context(&client_class.type_name) {
                 quote! { let _client = ctx.retained_aeron()?; }
@@ -5698,97 +5295,31 @@ pub(crate) fn generate_wrapper(
                 quote! { self }
             };
 
-            // The `Aeron` client argument, if any, keeps retained handlers alive and is passed to
-            // `..._cancel(client, async)` on drop and `.cancel()`
-            let async_client_var: Option<Ident> = async_new_args.iter().find_map(client_arg_name);
-
             let mut async_handler_deps: Vec<TokenStream> =
                 CWrapper::handler_dependency_registrations(&new_method.arguments);
 
-            // The conductor thread can invoke retained callbacks (e.g. image lifecycle
-            // handlers) for as long as the *client* lives, even if this async poller is
-            // dropped without ever being polled. Anchor each handler to the client too, so
-            // dropping an unpolled poller cannot free a callback C still points at.
-            if let Some(client_var) = &async_client_var {
-                let client_anchored: Vec<TokenStream> = new_method
-                    .arguments
-                    .iter()
-                    .filter_map(|arg| {
-                        if let ArgProcessing::Handler(_) = &arg.processing {
-                            if !arg.is_mut_pointer() {
-                                let name = arg.as_ident();
-                                return Some(quote! {
-                                    if let Some(__handler) = #name {
-                                        if let Some(__client_inner) = #client_var.inner.as_owned() {
-                                            __client_inner.add_dependency(__handler.clone());
-                                        }
-                                    }
-                                });
+            let async_new_args_for_client = &async_new_args[1..];
+            let async_new_args_name_only = inputs.iter().skip(1).map(|(name, _)| name).collect_vec();
+            let mut plain_args = Vec::new();
+            let mut plain_calls = Vec::new();
+            for (param, (name, handler)) in async_new_args_for_client.iter().zip(&inputs[1..]) {
+                if *handler {
+                    // The conductor can call a handler even after the poller drops.
+                    // Keep it on the client too. The plain registration omits it.
+                    async_handler_deps.push(quote! {
+                        if let Some(__handler) = #name {
+                            if let Some(__client_inner) = #client_var.inner.as_owned() {
+                                __client_inner.add_dependency(__handler.clone());
                             }
                         }
-                        None
-                    })
-                    .collect();
-                async_handler_deps.extend(client_anchored);
+                    });
+                    plain_calls.push(quote! { Handlers::NONE });
+                } else {
+                    plain_args.push(param);
+                    plain_calls.push(quote! { #name });
+                }
             }
-
-            let async_new_args_for_client = async_new_args.iter().skip(1).cloned().collect_vec();
-
-            let async_new_args_name_only: Vec<TokenStream> = new_method
-                .arguments
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, arg)| {
-                    if idx < 2 {
-                        None
-                    } else {
-                        let arg_name = arg.as_ident();
-                        let arg_type = ReturnType::new(arg, wrappers).get_new_return_type(false, false);
-                        if arg_type.clone().into_token_stream().is_empty() {
-                            None
-                        } else {
-                            Some(quote! { #arg_name })
-                        }
-                    }
-                })
-                .filter(|t| !t.is_empty())
-                .collect();
-
-            // Which of those arguments are retained callbacks (image handlers), in the same order
-            let async_new_arg_is_handler: Vec<bool> = new_method
-                .arguments
-                .iter()
-                .enumerate()
-                .filter(|(idx, arg)| {
-                    *idx >= 2
-                        && !ReturnType::new(arg, wrappers)
-                            .get_new_return_type(false, false)
-                            .into_token_stream()
-                            .is_empty()
-                })
-                .map(|(_, arg)| matches!(&arg.processing, ArgProcessing::Handler(_)) && !arg.is_mut_pointer())
-                .collect();
-            debug_assert_eq!(async_new_arg_is_handler.len(), async_new_args_for_client.len());
-            // A registration with callbacks gets a plain form that leaves them unset. The form
-            // that takes them is `_with_handlers`.
-            let has_handlers = async_new_arg_is_handler.contains(&true);
-            let plain_args: Vec<&TokenStream> = async_new_args_for_client
-                .iter()
-                .zip(&async_new_arg_is_handler)
-                .filter(|(_, is_handler)| !**is_handler)
-                .map(|(arg, _)| arg)
-                .collect();
-            let plain_calls: Vec<TokenStream> = async_new_args_name_only
-                .iter()
-                .zip(&async_new_arg_is_handler)
-                .map(|(name, is_handler)| {
-                    if *is_handler {
-                        quote! { Handlers::NONE }
-                    } else {
-                        name.clone()
-                    }
-                })
-                .collect();
+            let has_handlers = plain_args.len() != async_new_args_for_client.len();
             let plain_async_docs = if handle_is_archive_context(&client_class.type_name) {
                 quote! {
                     /// Start an archive connection on the client set with `set_aeron`, and call `poll`
@@ -5916,7 +5447,7 @@ pub(crate) fn generate_wrapper(
                 .methods
                 .iter()
                 .find(|m| m.fn_name == cancel_method_name)
-                .zip(async_client_var);
+                .map(|method| (method, &client_var));
             // An unpolled `aeron_archive_async_connect_t` is freed by `aeron_archive_async_connect_delete`,
             // which Aeron 1.54.4 declares only in an internal header, so it is declared here (the
             // cleanup never passes null). The `_cancel` lookup above does not find it: it needs an
@@ -6025,7 +5556,8 @@ pub(crate) fn generate_wrapper(
                     let result = Self {
                         inner: CResource::new(ResourceRef::new(resource_async)).into(),
                     };
-                    #(#async_dependancies)*
+                    result.inner.add_handle_dependency(#client_var);
+                    #callback_snapshot
                     // Retained callbacks (e.g. image lifecycle handlers) are stored by
                     // the C client; the dependency clones below are propagated to the
                     // final resource when poll() succeeds, keeping them alive until it
@@ -6240,7 +5772,7 @@ pub(crate) fn generate_wrapper(
     } else {
         // common.rs also compiles inside this crate, where its doc examples name this crate. In
         // ergo-aeron they must name ergo-aeron, which a registry user has and this crate they do not.
-        TokenStream::from_str(&COMMON_CODE.replace("ergo_aeron_code_gen::", "ergo_aeron::")).unwrap()
+        TokenStream::from_str(&crate::COMMON_CODE.replace("ergo_aeron_code_gen::", "ergo_aeron::")).unwrap()
     };
     let warning_code = if !include_common_code {
         quote! {}
@@ -6292,59 +5824,58 @@ pub(crate) fn generate_wrapper(
         }
     };
 
-    let default_impl =
-        if wrapper.has_default_method() && !constructor.iter().map(|x| x.to_string()).join("").trim().is_empty() {
-            let (unsafety, copy_docs) = if wrapper.requires_live_targets(wrappers) {
-                (
-                    quote! { unsafe },
-                    quote! {
-                        ///
-                        /// # Safety
-                        /// Exclude writes during the copy and keep all pointer targets live without
-                        /// freeing them through the copy, since both structs share storage.
-                        /// Copy individual fields into owned Rust values for a snapshot.
-                    },
-                )
-            } else {
-                (
-                    quote! {},
-                    quote! {
-                        ///
-                        /// This copies values only. Copying a raw address does not extend its lifetime.
-                    },
-                )
-            };
-            let clone_struct = quote! {
-                /// Copies the underlying struct into a new heap allocation
-                ///
-                /// Only for plain data structs with no init or clean-up functions, so not for
-                /// Aeron, AeronContext, AeronPublication or AeronSubscription
-                #copy_docs
-                pub #unsafety fn clone_struct(&self) -> #class_name<CResource<#type_name>> {
-                    let value = *self.get_inner_ref();
-                    #class_name::from_resource(CResource::owned_value(value))
-                }
-            };
-
-            let default_value = if wrapper.zeroed_is_valid(wrappers) || wrapper.is_output_slot() {
+    let default_impl = if wrapper.has_default_method() && !constructor.iter().all(TokenStream::is_empty) {
+        let (unsafety, copy_docs) = if wrapper.requires_live_targets(wrappers) {
+            (
+                quote! { unsafe },
                 quote! {
-                    impl Default for #class_name<CResource<#type_name>> {
-                        fn default() -> Self {
-                            #class_name::new_zeroed_on_heap()
-                        }
-                    }
+                    ///
+                    /// # Safety
+                    /// Exclude writes during the copy and keep all pointer targets live without
+                    /// freeing them through the copy, since both structs share storage.
+                    /// Copy individual fields into owned Rust values for a snapshot.
+                },
+            )
+        } else {
+            (
+                quote! {},
+                quote! {
+                    ///
+                    /// This copies values only. Copying a raw address does not extend its lifetime.
+                },
+            )
+        };
+        let clone_struct = quote! {
+            /// Copies the underlying struct into a new heap allocation
+            ///
+            /// Only for plain data structs with no init or clean-up functions, so not for
+            /// Aeron, AeronContext, AeronPublication or AeronSubscription
+            #copy_docs
+            pub #unsafety fn clone_struct(&self) -> #class_name<CResource<#type_name>> {
+                let value = *self.get_inner_ref();
+                #class_name::from_resource(CResource::owned_value(value))
+            }
+        };
 
-                }
-            } else {
-                quote! {}
-            };
+        let default_value = if wrapper.zeroed_is_valid(wrappers) || wrapper.is_output_slot() {
             quote! {
-                #default_value
-                impl<S: ResourceStorage<#type_name>> #class_name<S> { #clone_struct }
+                impl Default for #class_name<CResource<#type_name>> {
+                    fn default() -> Self {
+                        #class_name::new_zeroed_on_heap()
+                    }
+                }
+
             }
         } else {
             quote! {}
         };
+        quote! {
+            #default_value
+            impl<S: ResourceStorage<#type_name>> #class_name<S> { #clone_struct }
+        }
+    } else {
+        quote! {}
+    };
 
     let derive_clone = if handle_is_archive_context(&wrapper.type_name)
         || handle_is_single_owner(&wrapper.type_name)
@@ -6507,6 +6038,7 @@ pub(crate) fn generate_wrapper(
 
     quote! {
         #warning_code
+        #common_code
 
         // SAFETY: generated C structs contain no Rust-owned values. The policy
         // checks what their owners retain; it grants no native method concurrency.
@@ -6607,7 +6139,6 @@ pub(crate) fn generate_wrapper(
         #default_impl
         #tests
         #convenience_methods
-        #common_code
     }
 }
 
@@ -6888,23 +6419,37 @@ mod tests {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
         let bindings = crate::parse_bindings(&path);
-        let wrapper = &bindings.wrappers["aeron_uri_t"];
+        let methods = api_methods(&bindings, "aeron_uri_t");
+        for name in ["new", "clone_struct"] {
+            assert_safe(&methods, name, false);
+            assert!(matches!(methods[name].vis, syn::Visibility::Public(_)));
+            assert!(methods[name].sig.generics.params.is_empty());
+        }
+    }
+
+    fn debug_impl(bindings: &CBinding, native: &str) -> Result<String, syn::Error> {
         let generated = generate_rust_code(
-            wrapper,
+            &bindings.wrappers[native],
             &bindings.wrappers,
             false,
             false,
             true,
             &bindings.handlers,
             &bindings.constants,
-        )
-        .to_string();
-        assert!(generated.contains("pub unsafe fn new ("));
-        assert!(generated.contains("pub unsafe fn clone_struct ("));
+        );
+        let file = syn::parse2::<syn::File>(generated)?;
+        file.items
+            .iter()
+            .find_map(|item| {
+                let Item::Impl(item) = item else { return None };
+                let (path, _) = item.trait_.as_ref()?;
+                (path.segments.last()?.ident == "Debug").then(|| item.to_token_stream().to_string())
+            })
+            .ok_or_else(|| syn::Error::new(proc_macro2::Span::call_site(), format!("missing Debug for {native}")))
     }
 
     #[test]
-    fn debug_avoids_expired_storage_and_reads_text_within_the_call() {
+    fn debug_avoids_expired_storage_and_reads_text_within_the_call() -> syn::Result<()> {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
         let bindings = crate::parse_bindings(&path);
@@ -6917,41 +6462,17 @@ mod tests {
                 "get_dir_owned",
             ),
         ] {
-            let generated = generate_rust_code(
-                &bindings.wrappers[name],
-                &bindings.wrappers,
-                false,
-                false,
-                true,
-                &bindings.handlers,
-                &bindings.constants,
-            );
-            let file = syn::parse2::<syn::File>(generated).unwrap();
-            let debug = file
-                .items
-                .iter()
-                .find_map(|item| match item {
-                    syn::Item::Impl(i)
-                        if i.trait_
-                            .as_ref()
-                            .is_some_and(|(path, _)| path.segments.last().unwrap().ident == "Debug") =>
-                    {
-                        Some(i)
-                    }
-                    _ => None,
-                })
-                .unwrap()
-                .to_token_stream()
-                .to_string();
+            let debug = debug_impl(&bindings, name)?;
             if let Some(present) = present {
                 assert!(debug.contains(present), "{name}: {debug}");
             }
             assert!(!debug.contains(absent), "{name}: {debug}");
         }
+        Ok(())
     }
 
     #[test]
-    fn debug_redacts_secret_text() {
+    fn debug_redacts_secret_text() -> syn::Result<()> {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../tools/regen/bindings/aarch64-apple-darwin/archive.rs");
         let bindings = crate::parse_bindings(&path);
@@ -6959,38 +6480,15 @@ mod tests {
             ("aeron_archive_encoded_credentials_t", "data"),
             ("aeron_archive_control_response_poller_t", "encoded_challenge_buffer"),
         ] {
-            let generated = generate_rust_code(
-                &bindings.wrappers[native],
-                &bindings.wrappers,
-                false,
-                false,
-                true,
-                &bindings.handlers,
-                &bindings.constants,
-            );
-            let file = syn::parse2::<syn::File>(generated).unwrap();
-            let debug = file
-                .items
-                .iter()
-                .find_map(|item| match item {
-                    syn::Item::Impl(item)
-                        if item
-                            .trait_
-                            .as_ref()
-                            .is_some_and(|(path, _)| path.segments.last().unwrap().ident == "Debug") =>
-                    {
-                        Some(item.to_token_stream().to_string())
-                    }
-                    _ => None,
-                })
-                .unwrap();
+            let debug = debug_impl(&bindings, native)?;
             assert!(!debug.contains(&format!("self . {secret} ()")), "{native}: {debug}");
             assert!(debug.contains("<redacted>"), "{native}: {debug}");
         }
+        Ok(())
     }
 
     #[test]
-    fn debug_preserves_safe_fields_and_immutable_queries() {
+    fn debug_preserves_safe_fields_and_immutable_queries() -> syn::Result<()> {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
         let bindings = crate::parse_bindings(&path);
@@ -6999,36 +6497,13 @@ mod tests {
             ("aeron_publication_t", vec!["get_constants", "channel"]),
             ("aeron_subscription_t", vec!["get_constants"]),
         ] {
-            let generated = generate_rust_code(
-                &bindings.wrappers[native],
-                &bindings.wrappers,
-                false,
-                false,
-                true,
-                &bindings.handlers,
-                &bindings.constants,
-            );
-            let file = syn::parse2::<syn::File>(generated).unwrap();
-            let debug = file
-                .items
-                .iter()
-                .find_map(|item| match item {
-                    syn::Item::Impl(item)
-                        if item
-                            .trait_
-                            .as_ref()
-                            .is_some_and(|(path, _)| path.segments.last().unwrap().ident == "Debug") =>
-                    {
-                        Some(item.to_token_stream().to_string())
-                    }
-                    _ => None,
-                })
-                .unwrap();
+            let debug = debug_impl(&bindings, native)?;
             for name in expected {
                 assert!(debug.contains(&format!("self . {name} ()")), "{native}: {debug}");
             }
             assert!(!debug.contains("_owned"), "{native}: {debug}");
         }
+        Ok(())
     }
 
     #[test]
@@ -7105,18 +6580,12 @@ mod tests {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
         let bindings = crate::parse_bindings(&path);
-        let generated = generate_rust_code(
-            &bindings.wrappers["aeron_uri_t"],
-            &bindings.wrappers,
-            false,
-            false,
-            true,
-            &bindings.handlers,
-            &bindings.constants,
-        )
-        .to_string();
-        assert!(generated.contains("pub unsafe fn parse_params <"));
-        assert!(generated.contains("pub unsafe fn parse_params_fn <"));
+        let methods = api_methods(&bindings, "aeron_uri_t");
+        for name in ["parse_params", "parse_params_fn"] {
+            assert_safe(&methods, name, false);
+            assert!(matches!(methods[name].vis, syn::Visibility::Public(_)));
+            assert!(!methods[name].sig.generics.params.is_empty());
+        }
     }
 
     #[test]

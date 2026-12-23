@@ -82,7 +82,6 @@ fn test_fixture(path: &PathBuf) -> Option<CBinding> {
                 return_type,
                 docs,
                 fn_mut_signature: Default::default(),
-                closure_type_name: Default::default(),
             })
             .collect(),
     })
@@ -118,15 +117,9 @@ fn read_bindings(out: &PathBuf) -> CBinding {
         }
     }
 
-    let handler_names = handlers
-        .iter()
-        .filter(|h| {
-            !["aeron_udp_channel", "aeron_udp_transport"]
-                .iter()
-                .any(|&filter| h.type_name.starts_with(filter))
-        })
-        .map(|handler| handler.type_name.clone())
-        .collect();
+    handlers
+        .retain(|h| !h.type_name.starts_with("aeron_udp_channel") && !h.type_name.starts_with("aeron_udp_transport"));
+    let handler_names = handlers.iter().map(|handler| handler.type_name.clone()).collect();
 
     for item in &items {
         if let Item::Struct(s) = item {
@@ -188,14 +181,7 @@ fn read_bindings(out: &PathBuf) -> CBinding {
             })
             .collect(),
         methods,
-        handlers: handlers
-            .into_iter()
-            .filter(|h| {
-                !["aeron_udp_channel", "aeron_udp_transport"]
-                    .iter()
-                    .any(|&filter| h.type_name.starts_with(filter))
-            })
-            .collect(),
+        handlers,
     };
 
     let mismatched_types = bindings
@@ -282,88 +268,43 @@ fn process_c_method(
                     get_doc_comments(&f.attrs)
                 };
 
-                // aeronc.h has a deprecated typo alias:
-                //   aeron_async_add_exclusive_exclusive_publication_get_registration_id
-                // (note the doubled "exclusive"). It attaches to the same wrapper as the
-                // canonical aeron_async_add_exclusive_publication_get_registration_id and
-                // would either collide with it or emit a garbled method name. Upstream
-                // marks it @deprecated, so drop it outright.
-                if fn_name.contains("exclusive_exclusive") {
-                    continue;
-                }
-
-                // Get function arguments and return type as Rust code
                 let args = extract_function_arguments(&f.sig.inputs);
-                let ret = extract_return_type(&f.sig.output);
-
-                let option = if let Some(arg) = args
+                let receiver = args
                     .iter()
-                    .skip_while(|a| a.is_mut_pointer() && a.is_primitive())
-                    .next()
-                {
-                    let ty = &arg.c_type;
-                    let ty = ty.split(' ').last().map(|t| t.to_string()).unwrap();
-                    if wrappers.contains_key(&ty) {
-                        Some(ty)
-                    } else {
-                        find_closest_wrapper_from_method_name(wrappers, &fn_name)
+                    .find(|a| !(a.is_mut_pointer() && a.is_primitive()))
+                    .map(Arg::base_type)
+                    .filter(|ty| wrappers.contains_key(*ty))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        get_possible_wrappers(&fn_name)
+                            .into_iter()
+                            .find(|ty| wrappers.contains_key(ty))
+                    });
+                let (destination, struct_method_name) = match receiver.and_then(|ty| wrappers.get_mut(&ty)) {
+                    Some(wrapper) => {
+                        let name = RENAMED_FNS.iter().find(|(c, _)| *c == fn_name).map_or_else(
+                            || fn_name.replace(&wrapper.type_name[..wrapper.type_name.len() - 1], ""),
+                            |(_, rust)| rust.to_string(),
+                        );
+                        (&mut wrapper.methods, name)
                     }
-                } else {
-                    find_closest_wrapper_from_method_name(wrappers, &fn_name)
+                    None => (&mut *methods, String::new()),
                 };
-
-                match option {
-                    Some(key) => {
-                        let wrapper = wrappers.get_mut(&key).unwrap();
-                        wrapper.methods.push(Method {
-                            fn_name: fn_name.clone(),
-                            struct_method_name: RENAMED_FNS.iter().find(|(c, _)| *c == fn_name).map_or_else(
-                                || fn_name.replace(&wrapper.type_name[..wrapper.type_name.len() - 1], ""),
-                                |(_, rust)| rust.to_string(),
-                            ),
-                            return_type: Arg {
-                                name: "".to_string(),
-                                c_type: ret.clone(),
-                                processing: ArgProcessing::Default,
-                            },
-                            arguments: process_types(args.clone(), Some(handler_names)),
-                            docs: docs.clone(),
-                            variadic: f.sig.variadic.is_some(),
-                        });
-                    }
-                    None => methods.push(Method {
-                        fn_name: fn_name.clone(),
-                        struct_method_name: "".to_string(),
-                        return_type: Arg {
-                            name: "".to_string(),
-                            c_type: ret.clone(),
-                            processing: ArgProcessing::Default,
-                        },
-                        arguments: process_types(args.clone(), Some(handler_names)),
-                        docs: docs.clone(),
-                        variadic: f.sig.variadic.is_some(),
-                    }),
-                }
+                destination.push(Method {
+                    fn_name,
+                    struct_method_name,
+                    return_type: Arg {
+                        name: String::new(),
+                        c_type: extract_return_type(&f.sig.output),
+                        processing: ArgProcessing::Default,
+                    },
+                    arguments: process_types(args, Some(handler_names)),
+                    docs,
+                    variadic: f.sig.variadic.is_some(),
+                });
             }
         }
     }
-}
-
-fn find_closest_wrapper_from_method_name(
-    wrappers: &mut BTreeMap<String, CWrapper>,
-    fn_name: &String,
-) -> Option<String> {
-    let type_names = get_possible_wrappers(&fn_name);
-
-    let mut value = None;
-    for ty in type_names {
-        if wrappers.contains_key(&ty) {
-            value = Some(ty);
-            break;
-        }
-    }
-
-    value
 }
 
 pub fn get_possible_wrappers(fn_name: &str) -> Vec<String> {
@@ -419,29 +360,17 @@ fn process_type(wrappers: &mut BTreeMap<String, CWrapper>, handlers: &mut Vec<CH
                                     processing: ArgProcessing::Default,
                                 })
                                 .collect();
-                            let string = bare_fn.output.to_token_stream().to_string();
-                            let mut return_type = string.trim();
-
-                            if return_type.starts_with("-> ") {
-                                return_type = &return_type[3..];
-                            }
-
-                            if return_type.is_empty() {
-                                return_type = "()";
-                            }
-
                             if is_handler_typedef(&args) {
                                 let value = CHandler {
                                     type_name: ty.ident.to_string(),
                                     args: process_types(args, None),
                                     return_type: Arg {
                                         name: "".to_string(),
-                                        c_type: return_type.to_string(),
+                                        c_type: extract_return_type(&bare_fn.output),
                                         processing: ArgProcessing::Default,
                                     },
                                     docs: docs.clone(),
                                     fn_mut_signature: Default::default(),
-                                    closure_type_name: Default::default(),
                                 };
                                 handlers.push(value);
                             }
@@ -669,20 +598,14 @@ pub fn snake_to_pascal_case(mut snake: &str) -> String {
 fn extract_function_arguments(inputs: &syn::punctuated::Punctuated<syn::FnArg, syn::token::Comma>) -> Vec<Arg> {
     inputs
         .iter()
-        .map(|arg| match arg {
-            syn::FnArg::Receiver(_) => "self".to_string(), // Handle self receiver
-            syn::FnArg::Typed(pat_type) => pat_type.to_token_stream().to_string(), // Convert the pattern and type to Rust code
-        })
-        .map(|arg| {
-            arg.splitn(2, ':')
-                .map(|s| s.trim().to_string())
-                .collect_tuple()
-                .unwrap()
-        })
-        .map(|(name, ty)| Arg {
-            name,
-            c_type: ty,
-            processing: ArgProcessing::Default,
+        .filter_map(|arg| {
+            // Foreign functions have no Rust receiver.
+            let syn::FnArg::Typed(input) = arg else { return None };
+            Some(Arg {
+                name: input.pat.to_token_stream().to_string(),
+                c_type: input.ty.to_token_stream().to_string(),
+                processing: ArgProcessing::Default,
+            })
         })
         .collect_vec()
 }

@@ -56,27 +56,17 @@ impl Msghdr<CResource<msghdr>> {
         msg_controllen: socklen_t,
         msg_flags: ::std::os::raw::c_int,
     ) -> Result<Self, AeronCError> {
-        let msg_iov_copy = msg_iov;
-        let r_constructor = ManagedCResource::<msghdr>::new(
-            move |ctx_field| {
-                let inst = msghdr {
-                    msg_name: msg_name.into(),
-                    msg_namelen: msg_namelen.into(),
-                    msg_iov: msg_iov.into(),
-                    msg_iovlen: msg_iovlen.into(),
-                    msg_control: msg_control.into(),
-                    msg_controllen: msg_controllen.into(),
-                    msg_flags: msg_flags.into(),
-                };
-                let inner_ptr: *mut msghdr = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = msghdr {
+            msg_name: msg_name.into(),
+            msg_namelen: msg_namelen.into(),
+            msg_iov: msg_iov.into(),
+            msg_iovlen: msg_iovlen.into(),
+            msg_control: msg_control.into(),
+            msg_controllen: msg_controllen.into(),
+            msg_flags: msg_flags.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -115,22 +105,13 @@ impl Sockaddr<CResource<sockaddr>> {
         sa_family: sa_family_t,
         sa_data: [::std::os::raw::c_char; 14usize],
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<sockaddr>::new(
-            move |ctx_field| {
-                let inst = sockaddr {
-                    sa_len: sa_len.into(),
-                    sa_family: sa_family.into(),
-                    sa_data: sa_data.into(),
-                };
-                let inner_ptr: *mut sockaddr = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = sockaddr {
+            sa_len: sa_len.into(),
+            sa_family: sa_family.into(),
+            sa_data: sa_data.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -155,21 +136,12 @@ impl<S: ResourceStorage<sockaddr_storage>> SockaddrStorage<S> {
 impl Timespec<CResource<timespec>> {
     #[inline]
     pub fn new(tv_sec: __darwin_time_t, tv_nsec: ::std::os::raw::c_long) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<timespec>::new(
-            move |ctx_field| {
-                let inst = timespec {
-                    tv_sec: tv_sec.into(),
-                    tv_nsec: tv_nsec.into(),
-                };
-                let inner_ptr: *mut timespec = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = timespec {
+            tv_sec: tv_sec.into(),
+            tv_nsec: tv_nsec.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
