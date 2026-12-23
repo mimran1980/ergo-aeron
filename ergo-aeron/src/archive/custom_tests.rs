@@ -256,7 +256,8 @@ fn a_native_idle_strategy_runs_directly_and_has_one_owner() -> Result<(), AeronC
     unsafe { aeron_archive_context_set_aeron_directory_name(context.get_inner(), dir.as_ptr()) };
     context.set_control_request_channel(c"aeron:ipc")?;
     context.set_control_response_channel(c"aeron:ipc")?;
-    context.conclude()?;
+    // SAFETY: the context is live.
+    AeronCError::check_status(unsafe { aeron_archive_context_conclude(context.get_inner()) })?;
 
     let subscription_context = AeronArchivePersistentSubscriptionContext::new()?;
     subscription_context.set_archive_context(&context)?;
@@ -306,7 +307,8 @@ fn persistent_subscription_copy_does_not_inherit_native_ownership() -> Result<()
     unsafe { aeron_archive_context_set_aeron_directory_name(source.get_inner(), dir.as_ptr()) };
     source.set_control_request_channel(c"aeron:ipc")?;
     source.set_control_response_channel(c"aeron:ipc")?;
-    source.conclude()?;
+    // SAFETY: the context is live.
+    AeronCError::check_status(unsafe { aeron_archive_context_conclude(source.get_inner()) })?;
     let source_owner = ResourceRef::downgrade(source.inner.as_owned().unwrap());
     // Native conclusion creates both a client and a backoff idle strategy for this context.
     assert!(source.get_owns_aeron_client());

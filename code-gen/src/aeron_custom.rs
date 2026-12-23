@@ -1972,6 +1972,7 @@ impl Aeron {
     }
 }
 
+#[cfg(feature = "internals")]
 impl Aeron {
     /// Returns a new temporary directory as a Rust `String`, which Rust frees; the caller removes
     /// the directory. It is empty when the directory could not be created or its path is not UTF-8.
@@ -2009,7 +2010,11 @@ impl Aeron {
         let text = unsafe {
             let text = aeron_realpath(path.as_ptr(), resolved_path.as_mut_ptr().cast(), resolved_path.len());
             if text.is_null() {
-                // C sets no error of its own. Read `errno` before anything else can change it
+                // C sets no error of its own. On Windows, windows_paths.rs does. Elsewhere, read `errno`
+                // before anything else can change it
+                #[cfg(windows)]
+                return Err(AeronCError::from_status(-1));
+                #[cfg(not(windows))]
                 return Err(AeronCError::with_message(-1, std::io::Error::last_os_error().to_string()));
             }
             std::ffi::CStr::from_ptr(text)
@@ -2420,7 +2425,7 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
             aeron_counters_reader_counter_label(self.get_inner(), counter_id, buffer.as_mut_ptr().cast(), capacity)
         };
         if written < 0 {
-            return Err(AeronCError::from_status(written));
+            return Err(counter_id_out_of_range(counter_id));
         }
         Ok(f(counter_label_utf8_prefix(&buffer[..written as usize])))
     }
@@ -2512,10 +2517,16 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
         // SAFETY: the reader is live and C checks the counter index before writing the pointer.
         let result = unsafe { bindings::aeron_counters_reader_metadata_key(self.get_inner(), counter_id, &mut key_ptr) };
         if result < 0 || key_ptr.is_null() {
-            return Err(AeronCError::from_status(result));
+            return Err(counter_id_out_of_range(counter_id));
         }
         Ok(key_ptr)
     }
+}
+
+/// C returns -1 for such an ID and sets no error
+#[cold]
+fn counter_id_out_of_range(counter_id: i32) -> AeronCError {
+    AeronCError::with_message(-1, format!("counter ID {counter_id} is out of range"))
 }
 
 fn counter_label_utf8_prefix(bytes: &[u8]) -> &str {

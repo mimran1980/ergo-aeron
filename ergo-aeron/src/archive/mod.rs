@@ -1518,12 +1518,11 @@ mod tests {
             assert_eq!(new_calls.load(Ordering::SeqCst), 0);
 
             // Invoke directly to check which callback each context stored.
-            archive
-                .get_archive_context()
-                .invoke_error_handler(1, 0, c"connected archive context");
+            use super::replaceable_error_handler_tests::run_error_handler;
+            run_error_handler(&*archive.get_archive_context());
             assert_eq!(old_calls.load(Ordering::SeqCst), 1);
             assert_eq!(new_calls.load(Ordering::SeqCst), 0);
-            context.invoke_error_handler(2, 0, c"original context");
+            run_error_handler(&context);
             assert_eq!(old_calls.load(Ordering::SeqCst), 1);
             assert_eq!(new_calls.load(Ordering::SeqCst), 1);
 
@@ -1534,9 +1533,7 @@ mod tests {
             // The retained context keeps the archive's native allocation and
             // callback snapshot alive after the original archive is closed.
             assert!(old_lifetime.upgrade().is_some());
-            retained
-                .as_ref()
-                .invoke_error_handler(3, 0, c"retained archive context");
+            run_error_handler(&*retained.as_ref());
             assert_eq!(old_lifetime.upgrade().unwrap().load(Ordering::SeqCst), 2);
             drop(retained);
             assert!(old_lifetime.upgrade().is_some());

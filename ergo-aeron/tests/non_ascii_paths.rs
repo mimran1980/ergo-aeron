@@ -90,11 +90,11 @@ fn a_driver_and_a_client_meet_in_a_non_ascii_directory() -> Result<(), Box<dyn s
     assert_eq!(AeronCncMetadata::read_from_file(&dir, |cnc| cnc.pid())?, Some(pid));
     let cnc = AeronCnc::open(&dir)?;
     assert!(cnc.filename().starts_with(&chosen), "{}", cnc.filename());
-    let resolved = Aeron::realpath(&dir, &mut [0; 4096])?;
-    assert!(resolved.ends_with(&name), "{resolved}");
-    // C names the directory in the error, because it exists already
     #[cfg(feature = "internals")]
     {
+        let resolved = Aeron::realpath(&dir, &mut [0; 4096])?;
+        assert!(resolved.ends_with(&name), "{resolved}");
+        // C names the directory in the error, because it exists already
         Aeron::mkdir_recursive(&dir, 0o777).unwrap_err();
         assert!(Aeron::errmsg_owned().contains(&chosen), "{}", Aeron::errmsg_owned());
         Aeron::with_errmsg(|message| assert!(message.contains(&chosen), "{message}"));

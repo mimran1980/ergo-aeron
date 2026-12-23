@@ -154,11 +154,16 @@ unsafe fn to_code_page<'a>(path: *const std::ffi::c_char) -> Option<std::borrow:
     if let Some(native) = path.to_str().ok().and_then(|text| encode(page, text)) {
         return Some(std::borrow::Cow::Owned(native));
     }
-    let reason = format!(
+    set_path_error(format!(
         "cannot use \"{}\" with code page {page} of this computer. Use a path with ASCII characters only. \
          If it is Aeron's default directory, set AERON_DIR to such a path",
         path.to_string_lossy(),
-    );
+    ));
+    None
+}
+
+/// Makes `reason` this thread's Aeron error, as a C function that fails does.
+fn set_path_error(reason: String) {
     let reason = std::ffi::CString::new(reason).unwrap_or_default();
     const EINVAL: i32 = 22;
     // SAFETY: every string is NUL-terminated, and C copies the text.
@@ -172,7 +177,6 @@ unsafe fn to_code_page<'a>(path: *const std::ffi::c_char) -> Option<std::borrow:
             reason.as_ptr(),
         )
     };
-    None
 }
 
 /// Each C function that takes a path, as `name [arguments before it] [arguments after it] -> result`,
@@ -282,11 +286,13 @@ unsafe fn aeron_driver_init(driver: *mut *mut aeron_driver_t, context: *mut aero
     }
 }
 
-/// The absolute form of `path`, as UTF-8 in `resolved`. Null if there is none or it is too long.
+/// The absolute form of `path`, as UTF-8 in `resolved`. Null, with Aeron's error set, if there is
+/// none or it is too long.
 ///
 /// # Safety
 ///
 /// As the C function's, and `resolved` has room for `length` bytes.
+#[allow(dead_code)] // it belongs to a feature that may be off
 unsafe fn aeron_realpath(
     path: *const std::ffi::c_char,
     resolved: *mut std::ffi::c_char,
@@ -298,13 +304,23 @@ unsafe fn aeron_realpath(
             return std::ptr::null();
         };
         let native = bindings::aeron_realpath(path.as_ptr(), resolved, length);
-        if native.is_null() || std::ffi::CStr::from_ptr(native).to_bytes().is_ascii() {
+        let refuse = || {
+            let path = from_code_page(path.to_bytes());
+            set_path_error(format!(
+                "\"{path}\" has no absolute form: the drive does not exist or the path is too long"
+            ));
+            std::ptr::null()
+        };
+        if native.is_null() {
+            return refuse();
+        }
+        if std::ffi::CStr::from_ptr(native).to_bytes().is_ascii() {
             return native;
         }
         let text = std::ffi::CString::new(from_code_page(std::ffi::CStr::from_ptr(native).to_bytes())).unwrap_or_default();
         let bytes = text.as_bytes_with_nul();
         if bytes.len() > length {
-            return std::ptr::null();
+            return refuse();
         }
         resolved.copy_from_nonoverlapping(bytes.as_ptr().cast(), bytes.len());
         resolved
@@ -366,6 +382,7 @@ convert_path_result! {
 /// # Safety
 ///
 /// As the C function's.
+#[allow(dead_code)] // it belongs to a feature that may be off
 unsafe fn aeron_temp_dir(template: *const std::ffi::c_char) -> *const std::ffi::c_char {
     // SAFETY: the caller's contract, and C returns null or text that it allocated with `aeron_alloc`.
     unsafe {

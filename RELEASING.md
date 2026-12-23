@@ -13,6 +13,13 @@ When you upgrade Aeron, raise the crate number too. crates.io treats `0.1.0+aero
 `0.1.0+aeron.1.55.0` as the same version, because it
 [ignores what follows the `+`](https://doc.rust-lang.org/cargo/reference/registry-index.html#version-uniqueness).
 
+Then run `just regen` and read the diff of `ergo-aeron/src/generated`. The generator guesses from names and signatures,
+so check these against Aeron's C source:
+
+- each new function that a `*` in `code-gen/src/c_facts.rs` covers
+- each function that has become `unsafe`, or is not `unsafe` any more
+- each new safe function: does it call or follow a pointer that a new object does not have yet?
+
 ## Prepare the release
 
 In a reviewed pull request:

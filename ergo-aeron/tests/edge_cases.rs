@@ -190,6 +190,35 @@ fn text_that_cannot_be_used_does_not_borrow_an_earlier_error() {
     }
 }
 
+/// C sets no error for these, so its last message is that of whatever failed before
+#[test]
+fn a_counter_id_out_of_range_does_not_borrow_an_earlier_error() {
+    let driver = driver();
+    let client = client_for(&driver);
+    let reader = client.counters_reader();
+    let outside = reader.max_counter_id() + 1;
+    let mut label = String::new();
+    assert!(AeronUriStringBuilder::default().init_on_string(c"junk").is_err());
+    for error in [
+        reader.counter_registration_id(outside).unwrap_err(),
+        reader.counter_owner_id(outside).unwrap_err(),
+        reader.counter_reference_id(outside).unwrap_err(),
+        reader.counter_state(outside).unwrap_err(),
+        reader.counter_type_id(outside).unwrap_err(),
+        reader.free_for_reuse_deadline_ms(outside).unwrap_err(),
+        reader.counter_label(outside, &mut [0; 8]).unwrap_err(),
+        reader.get_counter_label_into(outside, &mut label).unwrap_err(),
+        reader.get_counter_key(outside).unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), AeronErrorType::Validation, "{error}");
+        assert_eq!(
+            error.message(),
+            Some(&*format!("counter ID {outside} is out of range")),
+            "{error}"
+        );
+    }
+}
+
 /// IPC has no channel status, also when it works
 #[test]
 fn a_connected_ipc_publication_has_no_channel_status() {

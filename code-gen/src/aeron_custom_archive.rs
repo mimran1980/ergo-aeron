@@ -312,8 +312,32 @@ impl AeronArchiveContext {
         if result < 0 {
             return Err(AeronCError::from_status(result));
         }
+        self.load_missing_idle_strategy()?;
         owner.replace_callback_dependency("aeron_archive_context_set_idle_strategy", handler.clone());
         Ok(handler)
+    }
+
+    /// Gives the context Aeron's default strategy if it has none. C does the same when a connection
+    /// starts, but an [`AeronArchiveProxy`] of this context runs the strategy without a check.
+    fn load_missing_idle_strategy(&self) -> Result<(), AeronCError> {
+        // SAFETY: the context is live and used from this thread only. C fills in the state, and frees
+        // it when the context closes.
+        unsafe {
+            let context = &mut *self.get_inner();
+            if context.idle_strategy_func.is_none() {
+                context.idle_strategy_func = aeron_idle_strategy_load(
+                    c"backoff".as_ptr(),
+                    &mut context.idle_strategy_state,
+                    c"AERON_ARCHIVE_IDLE_STRATEGY".as_ptr(),
+                    std::ptr::null(),
+                );
+                if context.idle_strategy_func.is_none() {
+                    return Err(AeronCError::from_status(-1));
+                }
+                context.owns_idle_strategy = true;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -396,6 +420,7 @@ impl AeronArchiveProxy {
         exclusive_publication: &AeronExclusivePublication,
         retry_attempts: std::ffi::c_int,
     ) -> Result<Self, AeronCError> {
+        ctx.load_missing_idle_strategy()?;
         #[cfg(feature = "log-c-bindings")]
         log::info!("aeron_archive_proxy_create(retry_attempts = {retry_attempts})");
         let (context, publication) = (ctx.get_inner(), exclusive_publication.get_inner());
@@ -1147,6 +1172,8 @@ impl AeronArchive {
     ///
     /// It gives up after the message timeout, 10 seconds by default, even if `timeout` is longer. To
     /// wait longer, build the context yourself and call [`AeronArchiveContext::set_message_timeout`].
+    /// It can also take longer than `timeout`: the request starts with one round trip to the media
+    /// driver, which only the driver timeout ends, 10 seconds by default.
     ///
     /// To tune error handlers, credentials, recording-signal consumers or
     /// message timeouts, build the [`AeronArchiveContext`] yourself and use

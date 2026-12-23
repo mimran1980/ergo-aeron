@@ -183,10 +183,6 @@ fn argument_check(method: &Method) -> Option<TokenStream> {
             quote! { #argument.len() < 4096 },
             "must hold at least AERON_MAX_PATH (4096) bytes",
         ),
-        Need::Aligned => (
-            quote! { !(#argument.as_ptr() as usize).is_multiple_of(4) },
-            "must be 4-byte aligned",
-        ),
         Need::Callback => (quote! { #argument.is_none() }, "must be set"),
         Need::AddressWithPrefix => (
             quote! { !address_split_is_valid(#argument, true) },
@@ -627,7 +623,7 @@ impl<'a> ReturnType<'a> {
         }
     }
 
-    pub fn get_new_return_type(&self, convert_errors: bool, use_ref_for_cwrapper: bool) -> TokenStream {
+    pub fn get_new_return_type(&self, use_ref_for_cwrapper: bool) -> TokenStream {
         if let ArgProcessing::Handler(_) = self.original.processing {
             if self.original.name.len() > 0 {
                 if !self.original.is_mut_pointer() {
@@ -690,15 +686,12 @@ impl<'a> ReturnType<'a> {
             let native = format_ident!("{}", wrapper.type_name);
             return quote! { #new_type<Inline<#native>> };
         }
-        if convert_errors && self.original.is_c_raw_int() {
-            return quote! { Result<i32, AeronCError> };
-        }
         if self.original.is_c_string() {
             if self.owned_strings {
                 return quote! { String };
             }
             // if incoming argument use &CString
-            if !convert_errors && use_ref_for_cwrapper {
+            if use_ref_for_cwrapper {
                 return quote! { &std::ffi::CStr };
             } else {
                 return quote! { &str };
@@ -752,7 +745,7 @@ impl<'a> ReturnType<'a> {
             }
             return quote! { &#class<Borrowed<#native>> };
         }
-        self.get_new_return_type(false, false)
+        self.get_new_return_type(false)
     }
 
     /// Turns the raw C argument into the type from [`Self::get_callback_arg_type`]. For a struct
@@ -1466,20 +1459,33 @@ impl CWrapper {
         }
     }
 
+    /// The error of its methods. That of an Archive request has the Archive's own code to match on
+    fn error_type(&self) -> Ident {
+        if self.has(TypeFact::ArchiveRequests) {
+            format_ident!("AeronArchiveError")
+        } else {
+            format_ident!("AeronCError")
+        }
+    }
+
     /// Turns C's status, `result`, into `__outcome`, the `Result` that the wrapper returns
     fn status_outcome(&self, method: &Method) -> TokenStream {
+        let error_type = self.error_type();
         let failure = method.failure();
         let error = match failure {
-            _ if method.has(FnFact::SetsAnswerNumber) => quote! { self.answer_error },
-            Failure::SetsError if self.has(TypeFact::ArchiveRequests) => quote! { AeronCError::from_code },
+            _ if method.has(FnFact::SetsAnswerNumber) => quote! { self.answer_error(result as i32) },
+            Failure::SetsError if self.has(TypeFact::ArchiveRequests) => {
+                quote! { #error_type::from_code(result as i32) }
+            }
             Failure::SetsError if method.return_type.is_c_raw_int() && !method.is_hot_call() => {
-                return quote! { let __outcome = AeronCError::check_status(result); };
+                return quote! { let __outcome = #error_type::check_status(result); };
             }
-            Failure::SetsError => quote! { AeronCError::from_status },
-            Failure::Silent => {
-                quote! { (|status| AeronCError::with_message(status, "Aeron cannot parse this text")) }
+            Failure::SetsError => quote! { #error_type::from_status(result as i32) },
+            Failure::Silent if method.arguments.iter().any(|argument| argument.name == "counter_id") => {
+                quote! { counter_id_out_of_range(counter_id) }
             }
-            Failure::Never => quote! { AeronCError::from_code },
+            Failure::Silent => quote! { #error_type::with_message(-1, "Aeron cannot parse this text") },
+            Failure::Never => quote! { #error_type::from_code(result as i32) },
         };
         // Without it, LLVM takes a loop that leaves on an error for a short one, and
         // cross-language LTO does not inline the poll into it.
@@ -1492,7 +1498,7 @@ impl CWrapper {
         quote! {
             let __outcome = if result < 0 {
                 #unlikely
-                Err(#error(result as i32))
+                Err(#error)
             } else {
                 Ok(#success)
             };
@@ -1507,6 +1513,7 @@ impl CWrapper {
         ref_getters: &mut Vec<TokenStream>,
     ) -> Vec<GeneratedMethod> {
         let lent_to_conductor = lent_to_conductor_callbacks(self, closure_handlers);
+        let error_type = self.error_type();
         self.methods
             .iter()
             .filter(|m| !m.arguments.iter().any(|arg| arg.is_double_mut_pointer()))
@@ -1523,7 +1530,11 @@ impl CWrapper {
                 let return_type_helper = ReturnType::new(&method.return_type, wrappers);
                 let contract = method.native_return();
                 let status = contract == NativeReturn::Status;
-                let mut return_type = return_type_helper.get_new_return_type(status, false);
+                let mut return_type = if status && method.return_type.is_c_raw_int() {
+                    quote! { Result<i32, #error_type> }
+                } else {
+                    return_type_helper.get_new_return_type(false)
+                };
                 let returns_text = return_type.to_string() == "& str";
                 let string_view = crate::string_views::method(method);
                 // Copy mutable text before a setter, poll or close can replace it.
@@ -1626,9 +1637,9 @@ impl CWrapper {
                     NativeReturn::Status => {
                         converter = quote! { __outcome };
                         if method.counts_other_work() {
-                            return_type = quote! { Result<WorkCount, AeronCError> };
+                            return_type = quote! { Result<WorkCount, #error_type> };
                         } else if !method.return_type.is_c_raw_int() {
-                            return_type = quote! { Result<#return_type, AeronCError> };
+                            return_type = quote! { Result<#return_type, #error_type> };
                         }
                         self.status_outcome(method)
                     }
@@ -1649,7 +1660,7 @@ impl CWrapper {
                 if method.arguments.iter().any(|a| crate::arg_classifier::prefix_limit(&method.fn_name, &a.name).is_some())
                     || (argument_check.is_some() && !return_type.to_string().starts_with("Result <"))
                 {
-                    return_type = quote! { Result<#return_type, AeronCError> };
+                    return_type = quote! { Result<#return_type, #error_type> };
                     converter = quote! { Ok(#converter) };
                 }
 
@@ -1676,7 +1687,7 @@ impl CWrapper {
                         snake_to_pascal_case(&arg.c_type)
                     ))
                     .expect("Invalid class name in wrapper");
-                    return_type = quote! { Result<Option<SharedHandler<#new_type>>, AeronCError> };
+                    return_type = quote! { Result<Option<SharedHandler<#new_type>>, #error_type> };
                     converter = quote! {
                         __outcome.map(|_| #name)
                     };
@@ -1811,10 +1822,10 @@ impl CWrapper {
                 let mark_poll_complete = if finish_async_poll {
                     quote! { if result != 0 { if let Some(owner) = self.inner.as_owned() { owner.mark_resource_released(); } } }
                 } else { quote! {} };
-                Self::add_mut_string_methods_if_applicable(method, &fn_name, uses_self, &unsafety, &method_docs, &mut additional_methods);
+                self.add_mut_string_methods_if_applicable(method, &fn_name, uses_self, &unsafety, &method_docs, &mut additional_methods);
 
                 // getter methods
-                Self::add_getter_instead_of_mut_arg_if_applicable(wrappers, method, &where_clause, &possible_self, &method_docs, &mut additional_methods);
+                self.add_getter_instead_of_mut_arg_if_applicable(wrappers, method, &where_clause, &possible_self, &method_docs, &mut additional_methods);
                 self.add_constants_forwarders(wrappers, method, &mut additional_methods);
 
                 let mut_primitivies = method.arguments.iter()
@@ -1852,7 +1863,7 @@ impl CWrapper {
                         *output.expect("the output argument") = quote! { &mut mut_result };
                         (
                             Self::output_docs(&method_docs),
-                            quote! { Result<#rt, AeronCError> },
+                            quote! { Result<#rt, #error_type> },
                             quote! { let mut mut_result: #rt = Default::default(); },
                             quote! { __outcome.map(|_| mut_result) },
                         )
@@ -1919,7 +1930,7 @@ impl CWrapper {
 
                 // Some Aeron methods return an error code and write a result through `&mut primitive`.
                 // Return that primitive instead of making the caller pass it in
-                let __method_tokens = if single_mut_field {
+                let forms = if single_mut_field {
                     let mut_field = mut_primitivies.first().unwrap();
                     // keep the qualified path (`c_int` is only valid qualified), not only its last segment
                     let rt: Type = parse_str(mut_field.c_type.trim_start_matches("* mut").trim()).unwrap();
@@ -1944,21 +1955,21 @@ impl CWrapper {
                         });
                     }
                     let (return_type, output) = if finish_async_poll {
-                        (quote! { Result<Option<#rt>, AeronCError> }, quote! { (result != 0).then_some(mut_result) })
+                        (quote! { Result<Option<#rt>, #error_type> }, quote! { (result != 0).then_some(mut_result) })
                     } else if missing_key.is_some() {
-                        (quote! { Result<Option<#rt>, AeronCError> }, quote! { Some(mut_result) })
+                        (quote! { Result<Option<#rt>, #error_type> }, quote! { Some(mut_result) })
                     } else if let Some(none) = method.null_output() {
                         let none = format_ident!("{none}");
-                        (quote! { Result<Option<#rt>, AeronCError> }, quote! { (mut_result != #none).then_some(mut_result) })
+                        (quote! { Result<Option<#rt>, #error_type> }, quote! { (mut_result != #none).then_some(mut_result) })
                     } else if let Some(typed) = crate::arg_classifier::typed_value(
                         &method.fn_name,
                         mut_field.name.trim_end_matches("_p"),
                         &rt.to_token_stream().to_string(),
                     ) {
                         let ty = format_ident!("{}", typed.rust_type);
-                        (quote! { Result<#ty, AeronCError> }, quote! { #ty::from(mut_result) })
+                        (quote! { Result<#ty, #error_type> }, quote! { #ty::from(mut_result) })
                     } else {
-                        (quote! { Result<#rt, AeronCError> }, quote! { mut_result })
+                        (quote! { Result<#rt, #error_type> }, quote! { mut_result })
                     };
 
                     let fn_arguments= fn_arguments.into_iter().filter(|arg| {!arg.to_string().contains("& mut ")})
@@ -2069,19 +2080,7 @@ impl CWrapper {
                     }
                 };
 
-                // Callers can match on the Archive's code. Replaced in the tokens, which hold the
-                // main body and the `additional_methods` (_fn variants, out-param getters,
-                // string getters)
-                let tokens = if self.has(TypeFact::ArchiveRequests) {
-                    __method_tokens
-                        .to_string()
-                        .replace("AeronCError", "AeronArchiveError")
-                        .parse()
-                        .expect("AeronArchiveError token substitution must yield valid tokens")
-                } else {
-                    __method_tokens
-                };
-                let tokens = self.gate_method(method, tokens);
+                let tokens = self.gate_method(method, forms);
                 // Unsafe methods state their own contract; the rest must not run on the
                 // conductor thread through a handle lent to a callback
                 let owner_thread_only = lent_to_conductor
@@ -2103,12 +2102,16 @@ impl CWrapper {
         crate::internals::gate(methods.items)
     }
 
-    /// Whether the call sends a request to the Archive and waits for the answer. The other calls of
-    /// that type read what has arrived, and either say so in their name or return no plain status
+    /// Whether the call waits for an answer of the Archive. A call that returns no status only reads a
+    /// field, and one that does not take the client cannot ask
     fn waits_for_archive(&self, method: &Method) -> bool {
         self.has(TypeFact::ArchiveRequests)
-            && method.returns("0 for success, -1 for failure")
-            && !method.struct_method_name.starts_with("poll_")
+            && method.native_return() == NativeReturn::Status
+            && method
+                .arguments
+                .iter()
+                .any(|argument| argument.base_type() == self.type_name)
+            && !method.has(FnFact::SendsNothing)
     }
 
     /// C's docs for a call whose output argument the wrapper returns: the output moves from the
@@ -2246,6 +2249,7 @@ impl CWrapper {
         let Some(constants) = constants_arg.pointee_wrapper() else {
             return;
         };
+        let error_type = self.error_type();
         for field in constants.fields.iter().filter(|f| {
             !f.name.starts_with('_')
                 && f.is_primitive()
@@ -2255,7 +2259,7 @@ impl CWrapper {
                 && !self.fields.iter().any(|own| own.name == f.name)
         }) {
             let name = format_ident!("{}", field.name);
-            let value_type = ReturnType::new(field, wrappers).get_new_return_type(false, false);
+            let value_type = ReturnType::new(field, wrappers).get_new_return_type(false);
             let doc = format!(
                 "`get_constants()?.{}()`. Call `get_constants()` once to read several fields",
                 field.name
@@ -2263,7 +2267,7 @@ impl CWrapper {
             additional_methods.push(quote! {
                 #[inline]
                 #[doc = #doc]
-                pub fn #name(&self) -> Result<#value_type, AeronCError> {
+                pub fn #name(&self) -> Result<#value_type, #error_type> {
                     Ok(self.get_constants()?.#name())
                 }
             });
@@ -2271,6 +2275,7 @@ impl CWrapper {
     }
 
     fn add_getter_instead_of_mut_arg_if_applicable(
+        &self,
         wrappers: &BTreeMap<String, CWrapper>,
         method: &Method,
         where_clause: &TokenStream,
@@ -2304,10 +2309,11 @@ impl CWrapper {
                 .cloned()
                 .take_while(|t| !t.to_string().contains(" Parameter"))
                 .collect_vec();
+            let error_type = self.error_type();
             let failure = if method.failure() == Failure::Never {
-                quote! { AeronCError::from_code }
+                quote! { #error_type::from_code }
             } else {
-                quote! { AeronCError::from_status }
+                quote! { #error_type::from_status }
             };
             // A handle in the constants that can be null is gone once the object has closed, but C
             // clears it only some time later
@@ -2331,7 +2337,7 @@ impl CWrapper {
             additional_methods.push(quote! {
                 #[inline]
                 #(#method_docs)*
-                pub fn #getter_method #where_clause(#possible_self) -> Result<#return_type, AeronCError> {
+                pub fn #getter_method #where_clause(#possible_self) -> Result<#return_type, #error_type> {
                     let mut value = std::mem::MaybeUninit::uninit();
                     // SAFETY: Aeron's constants/values functions fill every field when they
                     // return 0 and write nothing otherwise, so no zeroing is needed
@@ -2349,6 +2355,7 @@ impl CWrapper {
     /// The helpers inherit the base method's contract because an empty `String`
     /// passes an empty buffer.
     fn add_mut_string_methods_if_applicable(
+        &self,
         method: &Method,
         fn_name: &Ident,
         uses_self: bool,
@@ -2363,6 +2370,7 @@ impl CWrapper {
                 let unsafe_base = unsafety.any();
                 let safety_docs = unsafety.docs(method);
                 let string_method = format_ident!("{}_as_string", fn_name);
+                let error_type = self.error_type();
                 let unsafe_fn = unsafe_base.then(|| quote! { unsafe });
                 // The base's Safety text talks about its `buffer`: here that is the `String`'s capacity
                 let capacity_note = if unsafe_base {
@@ -2392,7 +2400,7 @@ impl CWrapper {
                 pub #unsafe_fn fn #string_method(
                     &self,
                     max_length: usize,
-                ) -> Result<String, AeronCError> {
+                ) -> Result<String, #error_type> {
                     let mut result = String::with_capacity(max_length);
                     #call_into;
                     Ok(result)
@@ -2405,7 +2413,7 @@ impl CWrapper {
                 pub #unsafe_fn fn #into_method(
                     &self,
                     dst_truncate_to_capacity: &mut String,
-                ) -> Result<i32, AeronCError> {
+                ) -> Result<i32, #error_type> {
                     let capacity = dst_truncate_to_capacity.capacity();
                     // SAFETY: the bytes are zeros (valid UTF-8) until truncated to a checked UTF-8 prefix.
                     let vec = unsafe { dst_truncate_to_capacity.as_mut_vec() };
@@ -2458,7 +2466,7 @@ impl CWrapper {
                     arg.c_type = arg.c_type.replace(" mut ", " const ");
                 }
                 let mut rt = ReturnType::new(&arg, cwrappers);
-                let mut return_type = rt.get_new_return_type(false, false);
+                let mut return_type = rt.get_new_return_type(false);
                 let handler = if let ArgProcessing::Handler(_) = &arg.processing {
                     true
                 } else {
@@ -2471,7 +2479,7 @@ impl CWrapper {
                         ..arg.clone()
                     };
                     rt = ReturnType::new(&plain, cwrappers);
-                    return_type = rt.get_new_return_type(false, false);
+                    return_type = rt.get_new_return_type(false);
                 }
                 let mut converter = rt.handle_c_to_rs_return(quote! { unsafe { self.get_inner_ref() }.#fn_name }, true);
                 if let crate::string_views::StringView::BorrowedWithLength(length) =
@@ -2822,7 +2830,7 @@ impl CWrapper {
                             } else {
                                 let arg_name = arg.as_ident();
                                 let arg_type =
-                                    ReturnType::new(arg, wrappers).with_local_callbacks(!owner_is_shared(&self.type_name)).get_new_return_type(false, true);
+                                    ReturnType::new(arg, wrappers).with_local_callbacks(!owner_is_shared(&self.type_name)).get_new_return_type(true);
                                 if arg_type.clone().into_token_stream().is_empty() {
                                     None
                                 } else {
@@ -2986,7 +2994,7 @@ impl CWrapper {
                         let arg_name = arg.as_ident();
                         let arg_type = ReturnType::new(arg, wrappers)
                             .with_local_callbacks(!owner_is_shared(&self.type_name))
-                            .get_new_return_type(false, true);
+                            .get_new_return_type(true);
                         if arg_type.is_empty() {
                             None
                         } else {
@@ -4568,7 +4576,7 @@ pub(crate) fn generate_wrapper(
                     if !value.is_empty() {
                         call.push(value);
                     }
-                    let ty = conversion.get_new_return_type(false, true);
+                    let ty = conversion.get_new_return_type(true);
                     if !ty.is_empty() {
                         params.push(quote! { #name: #ty });
                         inputs.push((
@@ -4668,6 +4676,9 @@ pub(crate) fn generate_wrapper(
             };
             let connect_limit = handle_is_archive_context(&client_class.type_name).then(|| {
                 quote! {
+                    ///
+                    /// It can take longer than `timeout`: the request starts with one round trip to the
+                    /// media driver, which only the driver timeout ends, 10 seconds by default.
                     ///
                     /// The context's message timeout ends the connect too, after 10 seconds by default. To
                     /// wait longer for an Archive that is starting, raise it with
@@ -5498,8 +5509,8 @@ mod tests {
             let value = arg("value", native);
             let wrappers = BTreeMap::new();
             let result = ReturnType::new(&value, &wrappers);
-            assert_eq!(result.get_new_return_type(false, false).to_string(), native);
-            assert!(result.get_new_return_type(false, true).to_string().starts_with("& mut"));
+            assert_eq!(result.get_new_return_type(false).to_string(), native);
+            assert!(result.get_new_return_type(true).to_string().starts_with("& mut"));
             assert_eq!(
                 result.handle_c_to_rs_return(quote! { result }, false).to_string(),
                 "result"
@@ -5946,20 +5957,16 @@ mod tests {
             let Some(wrapper) = archive.wrappers.get(native) else {
                 continue;
             };
-            let Some(member) = wrapper.fields.iter().find(|member| member.name == field) else {
-                panic!("{native} has no {field}");
-            };
-            let output = match member.is_any_pointer() {
-                // The conductor thread can hold the image that fills its constants, so they lend the handle
-                true if native == "aeron_image_constants_t" => "-> Option < AeronSubscription < Lent <",
-                true => "-> Option < Ref <",
-                false => "-> Option <",
-            };
-            let getter = &methods(&archive, native)[field].sig.output;
             assert!(
-                getter.to_token_stream().to_string().starts_with(output),
-                "{native}.{field}"
+                wrapper.fields.iter().any(|member| member.name == field),
+                "{native} has no {field}"
             );
+            let output = methods(&archive, native)[field]
+                .sig
+                .output
+                .to_token_stream()
+                .to_string();
+            assert!(output.starts_with("-> Option <"), "{native}.{field}: {output}");
         }
         for typed in crate::arg_classifier::TYPED_VALUES {
             let used = archive

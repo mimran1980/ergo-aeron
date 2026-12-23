@@ -3,7 +3,7 @@
 //!
 //! Aeron's own headers decide, so a new version needs no work here.
 
-use crate::c_facts::{TypeFact, family};
+use crate::c_facts::{TypeFact, family, is_for_programs};
 use crate::{Arg, CBinding};
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -19,13 +19,36 @@ const PUBLIC: &[&str] = &[
     "aeronmd.h",
 ];
 
-/// The other headers whose wrappers every program gets, with the reason. A name that ends in `/` is
-/// that of an Aeron library and stands for all its headers
+/// The other headers whose wrappers every program gets, with the reason. A single function of any
+/// other header has `ForPrograms` in `c_facts.rs`
 const KEPT: &[(&str, &str)] = &[
     (
-        "aeron-archive/",
-        "Only the proxy sends a request without waiting for the answer, which the pollers then read",
+        "aeron_archive_client.h",
+        "The way from an archive to its proxy and pollers",
     ),
+    ("aeron_archive_client_version.h", "The Archive client's version"),
+    ("aeron_archive_configuration.h", "The version of the Archive's protocol"),
+    (
+        "aeron_archive_control_response_poller.h",
+        "Reads the answers to the proxy's requests",
+    ),
+    (
+        "aeron_archive_credentials_supplier.h",
+        "Tests a program's own credentials supplier",
+    ),
+    (
+        "aeron_archive_proxy.h",
+        "Sends a request without waiting for the answer",
+    ),
+    (
+        "aeron_archive_recording_descriptor_poller.h",
+        "Reads a list of recordings that the proxy asked for",
+    ),
+    (
+        "aeron_archive_recording_subscription_descriptor_poller.h",
+        "Reads a list of subscriptions that the proxy asked for",
+    ),
+    ("aeron_archive_replay_params.h", "Copies the settings of a replay"),
     ("aeron_cnc_file_descriptor.h", "Monitoring opens the driver's CnC file"),
     ("aeron_counters_manager.h", "Monitoring reads the counters in it"),
     ("aeron_distinct_error_log.h", "Monitoring reads the error log in it"),
@@ -33,7 +56,6 @@ const KEPT: &[(&str, &str)] = &[
         "aeron_driver.h",
         "Whether a driver runs, and which CPUs its threads get",
     ),
-    ("aeron_driver_context.h", "The driver's settings"),
     ("aeron_driver_version.h", "The driver's version"),
     (
         "aeron_local_sockaddr.h",
@@ -48,42 +70,33 @@ fn names() -> impl Iterator<Item = &'static str> {
     PUBLIC.iter().copied().chain(KEPT.iter().map(|(name, _)| *name))
 }
 
-fn stands_for(name: &str, path: &str) -> bool {
-    path.starts_with(name) || path.ends_with(&format!("/{name}"))
-}
-
 /// The C functions and types that every program gets
 #[derive(Debug, Default)]
 pub struct Api {
     functions: BTreeSet<String>,
     types: BTreeSet<String>,
+    /// The headers above that Aeron no longer has. The wrappers of what they declared would move
+    /// behind the feature
+    pub missing: Vec<&'static str>,
 }
 
 impl Api {
-    /// The headers above that Aeron no longer has. The wrappers of what they declared would move
-    /// behind the feature
-    pub fn missing_headers(headers: &[(String, String)]) -> Vec<&'static str> {
-        let is_missing = |name: &&str| !headers.iter().any(|(path, _)| stands_for(name, path));
-        names().filter(is_missing).collect()
-    }
-
     /// From Aeron's headers: the path of each in the Aeron tree, and its text
     pub fn new(headers: &[(String, String)]) -> Self {
         let mut api = Self::default();
-        for (_, text) in headers
-            .iter()
-            .filter(|(path, _)| names().any(|name| stands_for(name, path)))
-        {
-            for line in text.lines() {
-                api.functions.extend(declared_function(line));
-                api.types.extend(declared_type(line));
+        for name in names() {
+            if let Some((_, text)) = headers.iter().find(|(path, _)| path.ends_with(&format!("/{name}"))) {
+                api.functions.extend(text.lines().filter_map(declared_function));
+                api.types.extend(text.lines().filter_map(declared_type));
+            } else {
+                api.missing.push(name);
             }
         }
         api
     }
 
     pub(crate) fn has_function(&self, name: &str) -> bool {
-        self.functions.contains(name)
+        self.functions.contains(name) || is_for_programs(name)
     }
 
     /// The C types, callbacks included, whose wrappers no program sees without the feature. A type
@@ -166,7 +179,86 @@ pub(crate) fn gate(items: impl IntoIterator<Item = impl quote::ToTokens>) -> Tok
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_bindings::declared;
+    use crate::test_bindings::{all, declared};
+    use quote::ToTokens;
+    use std::path::Path;
+
+    /// Adds the headers under `dir` to `headers`
+    fn read_headers(dir: &Path, headers: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                read_headers(&path, headers);
+            } else if path.extension().is_some_and(|extension| extension == "h") {
+                let name = path.to_string_lossy().replace('\\', "/");
+                headers.push((name, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+
+    /// The public methods of the hand-written code that every program gets
+    fn ungated_code() -> Vec<String> {
+        let is_open = |attributes: &[syn::Attribute]| {
+            let gate = quote! { #[cfg(feature = "internals")] }.to_string();
+            attributes
+                .iter()
+                .all(|attribute| attribute.to_token_stream().to_string() != gate)
+        };
+        let code = [crate::CUSTOM_AERON_CODE, crate::CUSTOM_ARCHIVE_CODE].into_iter();
+        code.chain(crate::CUSTOM_DRIVER_CODE.iter().copied())
+            .map(|code| {
+                let mut file = syn::parse_file(code).unwrap();
+                file.items.retain_mut(|item| {
+                    let syn::Item::Impl(item) = item else { return false };
+                    item.items.retain(|item| {
+                        matches!(item, syn::ImplItem::Fn(method)
+                            if is_open(&method.attrs) && matches!(method.vis, syn::Visibility::Public(_)))
+                    });
+                    is_open(&item.attrs)
+                });
+                file.to_token_stream().to_string()
+            })
+            .collect()
+    }
+
+    /// The generator puts its own methods behind the feature. A hand-written method that takes the
+    /// place of one must do the same
+    #[test]
+    fn a_hand_written_method_for_an_internal_function_is_behind_the_feature() {
+        let mut headers = vec![];
+        for library in ["client", "archive", "driver"] {
+            let dir = format!(
+                "{}/../ergo-aeron-src/aeron/aeron-{library}/src/main/c",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            read_headers(Path::new(&dir), &mut headers);
+        }
+        let api = Api::new(&headers);
+        assert_eq!(api.missing, [""; 0]);
+        let code = ungated_code();
+        let replaced: BTreeSet<_> = code
+            .iter()
+            .flat_map(|code| crate::parse_replaced_functions(code))
+            .collect();
+        let mut methods = BTreeSet::new();
+        for (class, names) in code.iter().flat_map(|code| crate::parse_custom_methods(code)) {
+            methods.extend(names.into_iter().map(|name| (class.clone(), name)));
+        }
+        let mut ungated = BTreeSet::new();
+        for wrapper in all().iter().flat_map(|bindings| bindings.wrappers.values()) {
+            for method in wrapper
+                .methods
+                .iter()
+                .filter(|method| !api.has_function(&method.fn_name))
+            {
+                let name = (wrapper.class_name.clone(), method.struct_method_name.clone());
+                if replaced.contains(&method.fn_name) || methods.contains(&name) {
+                    ungated.insert(format!("{}::{} for {}", name.0, name.1, method.fn_name));
+                }
+            }
+        }
+        assert!(ungated.is_empty(), "{ungated:#?}");
+    }
 
     #[test]
     fn functions_and_types_are_read_from_their_declarations() {
@@ -228,9 +320,8 @@ mod tests {
                 "} aeron_file_t;\nint aeron_thing_map(aeron_thing_t *thing, aeron_file_t *file);".to_owned(),
             ),
         ];
-        let missing = Api::missing_headers(&headers);
-        assert!(!missing.contains(&"aeronc.h") && missing.contains(&"aeron_archive.h"));
         let api = Api::new(&headers);
+        assert!(!api.missing.contains(&"aeronc.h") && api.missing.contains(&"aeron_archive.h"));
         assert!(api.has_function("aeron_thing_read") && !api.has_function("aeron_thing_map"));
         let internal = api.internal_types(&bindings, |_| true);
         assert_eq!(internal, BTreeSet::from(["aeron_file_t".to_owned()]));

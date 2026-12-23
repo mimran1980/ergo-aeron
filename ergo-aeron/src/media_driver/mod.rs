@@ -781,12 +781,16 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "internals")]
     #[test]
     fn realpath_reports_a_missing_path_as_an_error() -> Result<(), Box<dyn std::error::Error>> {
         let mut resolved = vec![0u8; 4096];
         if cfg!(windows) {
             // Aeron calls `_fullpath` there, which does not check that the path exists
             assert!(Path::new(&Aeron::realpath(c"/", &mut resolved)?).is_absolute());
+            let error = Aeron::realpath(&"a".repeat(5000).into_c_string(), &mut resolved).unwrap_err();
+            let message = error.message().unwrap_or_default();
+            assert!(message.contains("no absolute form"), "{message}");
             return Ok(());
         }
         assert!(Aeron::realpath(c"/no/such/ergo-aeron/path", &mut resolved).is_err());
@@ -794,6 +798,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "internals")]
     #[test]
     fn temp_dir_returns_the_created_directory() -> Result<(), Box<dyn std::error::Error>> {
         let dir = Aeron::temp_dir(c"ergo-aeron-temp-dir-XXXXXX");
@@ -1173,7 +1178,9 @@ mod tests {
         const EINVAL: i32 = 22;
         let context = AeronDriverContext::new()?;
         context.set_client_liveness_timeout_ns(1)?;
-        let timeout = context.aeron_driver_validate_unblock_timeout().unwrap_err();
+        // SAFETY: the context is live.
+        let status = unsafe { aeron_driver_validate_unblock_timeout(context.get_inner()) };
+        let timeout = AeronCError::check_status(status).unwrap_err();
         assert_eq!(timeout.kind(), AeronErrorType::Native(EINVAL), "{timeout}");
         assert!(timeout.message().is_some_and(|text| !text.is_empty()));
 

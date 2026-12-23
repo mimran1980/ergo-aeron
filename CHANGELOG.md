@@ -39,10 +39,14 @@
 
 - The methods and types for C functions that Aeron does not declare in its public headers need the new `internals`
   feature: sockets, files, URI parsing, text and number parsing, threads and idle strategies, and setting an error.
-  Examples are `Aeron::lookup_interfaces`, `Aeron::parse_size64`, `Aeron::nano_sleep` and `AeronUri`. 0.1.0 had them by
-  default. To keep them, add `features = ["internals"]`. `AeronUriStringBuilder` reads a channel without it, with
-  `"aeron:ipc".parse()`. The Archive proxy and pollers, the CnC file, the loss report, the error log, the counters and
-  the driver's settings stay as they are.
+  Examples are `Aeron::lookup_interfaces`, `Aeron::parse_size64`, `Aeron::nano_sleep`, `AeronUri` and
+  `AeronArchiveContext::conclude`. 0.1.0 had them by default. To keep them, add `features = ["internals"]`.
+  `AeronUriStringBuilder` reads a channel without it, with `"aeron:ipc".parse()`. The Archive proxy and pollers, the CnC
+  file, the loss report, the error log, the counters and the driver's settings stay as they are.
+- `AeronArchiveContext::idle` and `invoke_error_handler`, now of the `internals` feature, are `unsafe`: C calls a
+  callback that a new context does not have.
+- `Aeron::error_log_read`, `error_log_read_fn` and `error_log_exists` are `unsafe`, because C trusts the lengths in the
+  buffer. `AeronCnc::error_log_read_fn` reads a running driver's log and stays safe.
 - `Aeron::is_driver_active` looks once and never waits, so you can call it in a loop before you create a client, which
   blocks while no driver runs. It no longer needs the `media-driver` feature, and it works where the driver's directory is
   read-only.
@@ -62,6 +66,11 @@
 
 ### Fixed
 
+- On Windows, `Aeron::realpath` says why a path has no absolute form. It gave the text of an unrelated error.
+- `AeronCountersReader` names a counter ID that is out of range in its error. The error had the message of whatever
+  failed before.
+- A request through your own `AeronArchiveProxy` no longer crashes when the publication refuses it and the context has no
+  idle strategy. The context gets Aeron's default one.
 - `AeronImage::reject` returns an error when the stream has ended. It crashed the program. `subscription()` on the constants
   of such an image panicked.
 - `publication.get_archive_position()` and `get_archive_position_with` check the stream too. They returned another stream's

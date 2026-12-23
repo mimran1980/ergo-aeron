@@ -118,7 +118,8 @@ one. That recording has stopped, so its position never moves, and `get_stop_posi
 - The Archive refuses a listing while an earlier one, such as one that timed out, still runs. The error then has the
   wrong `code`. Match on its message.
 - `get_recording_position(id)?` is `Some` only while the recording runs, and `get_stop_position(id)?` only after it
-  has stopped. `get_max_recorded_position(id)?` works in both cases.
+  has stopped. `get_max_recorded_position(id)?` works in both cases. All three block. To follow a recording from a loop,
+  use [`RecordingProgress::check`](#waiting-for-a-recording).
 
 **Do not restart a consumer at the end of the recording.** It would skip the messages that it has not read. Start at
 [the consumer's own position](#after-a-crash-of-the-archive-or-its-driver).

@@ -32,6 +32,9 @@ LIBRARY = ("code-gen/src", "ergo-aeron/src", "ergo-aeron-sys/src", "ergo-aeron-d
 
 # A string that is exactly one C name, or its getter or setter. A prefix such as "aeron_async_" is a rule, not a name.
 C_NAME = re.compile(r'"((?:aeron|[gs]et)_\w*[a-z0-9]|ifaddrs|iovec|in6?_addr|msghdr|pollfd|sockaddr\w*|timespec)"')
+# A method compared with a name that is not one of these, which any C type can have
+METHOD_NAME = re.compile(r'struct_method_name\b.*?(?:[!=]=|,)\s*("\w+"(?:\s*\|\s*"\w+")*)')
+CONVENTIONS = {"close", "constants", "poll", "put", "reset"}
 # c_facts.rs is the place for names. thread_safety.rs lists the reviewed handles, and docs/thread-safety.md links to it.
 # The rest is not generating code: ergo-aeron gets it as it is.
 MAY_NAME = ("c_facts.rs", "thread_safety.rs", "common.rs", "aeron_custom.rs", "aeron_custom_archive.rs")
@@ -99,14 +102,22 @@ def guards(root):
     return problems
 
 
+def c_name(line):
+    """The C function, type or method that this line of the generator names."""
+    if found := C_NAME.search(line):
+        return found[1]
+    compared = [name for names in METHOD_NAME.findall(line) for name in re.findall(r"\w+", names)]
+    return next((name for name in compared if name not in CONVENTIONS), None)
+
+
 def names(root):
     problems = []
-    for path in sorted((root / "code-gen/src").glob("*.rs")):
-        if path.name in MAY_NAME:
+    for path in sorted((root / "code-gen/src").rglob("*.rs")):
+        if path.name in MAY_NAME or path.name.endswith("_tests.rs"):
             continue
         for number, line in outside_tests(path.read_text()):
-            if found := C_NAME.search(line):
-                problems.append(f"{path.relative_to(root)}:{number}: do not treat {found[1]} by its name here. Find a "
+            if found := c_name(line):
+                problems.append(f"{path.relative_to(root)}:{number}: do not treat {found} by its name here. Find a "
                                 "rule in its signature or docs, write the method by hand in aeron_custom.rs, or add a "
                                 "fact with its reason to code-gen/src/c_facts.rs and ask for that\n"
                                 f"    {line.strip()}")

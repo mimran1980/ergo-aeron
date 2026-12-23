@@ -312,12 +312,14 @@ fn c_definitions(source: &str) -> Vec<String> {
 
 /// Each generated wrapper file's path under [`GENERATED`] and its formatted text.
 fn wrapper_files(repo: &Path) -> Result<Vec<(PathBuf, String)>, Box<dyn std::error::Error>> {
-    let headers = headers(repo)?;
-    let missing = ergo_aeron_code_gen::Api::missing_headers(&headers);
-    if !missing.is_empty() {
-        return Err(format!("Aeron has no header {missing:?} any more: update code-gen/src/internals.rs").into());
+    let api = ergo_aeron_code_gen::Api::new(&headers(repo)?);
+    if !api.missing.is_empty() {
+        return Err(format!(
+            "Aeron has no header {:?} any more: update code-gen/src/internals.rs",
+            api.missing
+        )
+        .into());
     }
-    let api = ergo_aeron_code_gen::Api::new(&headers);
     let mut inputs = Vec::new();
     for target in &targets(repo)? {
         let mut files = Vec::with_capacity(WRAPPER_INPUTS.len());

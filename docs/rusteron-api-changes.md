@@ -35,9 +35,9 @@ your code uses. Read the [migration guide](migrating_from_rusteron.md) first. It
 | `err_set(c_int, &CStr, &CStr, c_int, &CStr)` | unsafe | `err_set(c_int, &CStr, &CStr, c_int, &CStr)` | safe | Pass literal text. Percent signs are literal. |
 | `errcode() -> Result<i32, AeronCError>` | safe | `errcode() -> c_int` | safe |  |
 | `errmsg() -> &str` | unsafe | `errmsg_owned() -> String` | safe | Copies the message. Use with_errmsg for a closure. |
-| `error_log_exists(&[u8]) -> bool` | safe | `error_log_exists(&[u8]) -> Result<bool, AeronCError>` | safe |  |
-| `error_log_read(&[u8], &Handler<F, P>, i64) -> usize` | safe | `error_log_read(&[u8], &Handler<F, P>, i64) -> Result<usize, AeronCError>` | safe |  |
-| `error_log_read_fn(&[u8], F, i64) -> usize` | safe | `error_log_read_fn(&[u8], F, i64) -> Result<usize, AeronCError>` | safe |  |
+| `error_log_exists(&[u8]) -> bool` | safe | `error_log_exists(&[u8]) -> bool` | unsafe | Pass the driver's complete error log, or read it with AeronCnc. |
+| `error_log_read(&[u8], &Handler<F, P>, i64) -> usize` | safe | `error_log_read(&[u8], &Handler<F, P>, i64) -> usize` | unsafe | As for error_log_exists. |
+| `error_log_read_fn(&[u8], F, i64) -> usize` | safe | `error_log_read_fn(&[u8], F, i64) -> usize` | unsafe | As for error_log_exists. |
 | `is_driver_active(&CStr, i64, log callback) -> bool` | safe | `is_driver_active(&CStr, Duration) -> bool` | safe | Pass a Duration. No log function. Looks once, and works where the directory is read-only. |
 | — | — | `last_error(&self) -> Option<AeronCError>` | safe |  |
 | `new_blocking(&AeronContext, Duration) -> Result<Self, AeronCError>` | safe | `new(&AeronContext) -> Result<Self, AeronCError>` | safe | Set the driver timeout on the context first. One initialisation attempt. Retry failures yourself if you need the old loop and TimedOut result. |

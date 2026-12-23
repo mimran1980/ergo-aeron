@@ -214,7 +214,7 @@ ergo-aeron = { version = "0.1", features = ["archive", "media-driver"] }
 | --- | --- |
 | `context.set_use_conductor_agent_invoker(true)` | You set it before `Aeron::new` and never change it. Every client call and drop happens [on one thread](thread-safety.md#client-agent-invoker). If your crate forbids `unsafe`, put this one call in a small crate of its own |
 | `AeronExclusivePublication::offer_block` | The buffer is aligned to 4 bytes and holds complete frames. Each one, the last too, is padded to a multiple of 32 bytes. For a plain message use `offer` |
-| `AeronCountersReader::foreach_metadata`, `AeronLossReporter::read` | The memory is the driver's complete file |
+| `AeronCountersReader::foreach_metadata`, `AeronLossReporter::read`, `Aeron::error_log_read` | The memory is the driver's complete file or log. `AeronCnc` reads the error log without `unsafe` |
 | `local_sockaddrs`, and `Pollfd::aeron_poll` of the `internals` feature | The count is not larger than your array. For addresses, `local_addresses()` is safe |
 | `AeronArchiveContext::set_credentials_supplier` | The C functions stay valid. The safe form is `set_credentials_supplier_handler` |
 | `close_now()`, `from_ptr` and the methods of `AeronBufferClaim` | No other handle uses the object, and it is still alive. The safe forms are `close()` and `try_claim` |

@@ -154,6 +154,58 @@ fn a_checked_call_drops_the_reasons_that_the_check_covers() {
     assert!(checked > 0, "no call was checked");
 }
 
+/// A new context lacks some callbacks. Where Aeron's C source calls one without a check for null, the
+/// wrapper must be `unsafe`
+#[test]
+fn a_call_of_an_unchecked_callback_requires_unsafe() {
+    let source: String = [
+        "aeron-client/src/main/c/aeron_context.c",
+        "aeron-archive/src/main/c/client/aeron_archive_context.c",
+        "aeron-archive/src/main/c/client/aeron_archive_persistent_subscription.c",
+        "aeron-driver/src/main/c/aeron_driver.c",
+        "aeron-driver/src/main/c/aeron_driver_context.c",
+    ]
+    .map(|file| {
+        std::fs::read_to_string(format!("{}/../ergo-aeron-src/aeron/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    })
+    .concat();
+    let bindings = all();
+    let mut found = BTreeSet::new();
+    let mut safe = vec![];
+    for bindings in &bindings {
+        for (native, wrapper) in bindings.wrappers.iter().filter(|(name, _)| family::is_context(name)) {
+            for method in wrapper
+                .methods
+                .iter()
+                .filter(|method| method.struct_method_name != "close")
+            {
+                let Some((_, body)) = source.split_once(&format!(" {}(", method.fn_name)) else {
+                    continue;
+                };
+                let body = body.split("\n}\n").next().unwrap();
+                let context = &method.arguments[0].name;
+                let calls = regex::Regex::new(&format!(r"\b{context}->(\w+)\(")).unwrap();
+                let is_checked = |field: &str| {
+                    ["==", "!="]
+                        .iter()
+                        .any(|operator| body.contains(&format!("NULL {operator} {context}->{field}")))
+                };
+                if calls.captures_iter(body).any(|call| !is_checked(&call[1])) {
+                    found.insert(&*method.fn_name);
+                    if reasons(bindings, native, method).is_empty() {
+                        safe.push(&*method.fn_name);
+                    }
+                }
+            }
+        }
+    }
+    assert!(safe.is_empty(), "{safe:#?}");
+    assert!(
+        found.contains("aeron_archive_context_idle"),
+        "the search finds nothing: {found:?}"
+    );
+}
+
 /// Every wrapper of a call that trusts its input has the text of its row, wherever the parser put it
 #[test]
 fn a_call_that_trusts_its_input_requires_unsafe() {
@@ -270,6 +322,8 @@ const METHODS: &[(&str, &str, Safety, &str)] = &[
     ("pollfd", "aeron_poll", Unsafe, "it reads as many entries as the caller says"),
     ("aeron_counters_reader_t", "foreach_metadata foreach_metadata_fn", Unsafe, "it trusts the lengths in the buffer"),
     ("aeron_loss_reporter_t", "read read_fn", Unsafe, "it trusts the lengths in the buffer"),
+    ("aeron_t", "error_log_read error_log_read_fn error_log_exists", Unsafe, "it trusts the lengths in the buffer"),
+    ("aeron_cnc_t", "error_log_read error_log_read_fn", Safe, "it reads the driver's own complete log"),
     ("aeron_mapped_file_t", "aeron_is_driver_active_with_cnc", Unsafe, "it reads the mapping"),
     ("aeron_publication_t", "constants", Unsafe, "the caller's record can outlive the publication's text"),
     ("aeron_counters_reader_t", "get_buffers_into", Safe, "no safe call follows the addresses in the record"),
@@ -366,6 +420,9 @@ const CONTRACTS: &[(&str, &str, &[&str])] = &[
     ("aeron_counters_reader_t", "foreach_metadata_fn", &["complete mapping"]),
     ("aeron_loss_reporter_t", "read", &["complete mapping"]),
     ("aeron_loss_reporter_t", "read_fn", &["complete mapping"]),
+    ("aeron_t", "error_log_read", &["complete error log"]),
+    ("aeron_t", "error_log_read_fn", &["complete error log"]),
+    ("aeron_t", "error_log_exists", &["complete error log"]),
     ("pollfd", "aeron_poll", &["with `nfds` as its length"]),
     ("aeron_publication_t", "local_sockaddrs", &["trusting `iov_len`"]),
     (
@@ -474,12 +531,24 @@ fn each_unsafe_method_has_one_safety_section() {
     assert!(checked > 100, "only {checked} unsafe methods were found");
 }
 
-/// The wrapper fills in what follows from a Rust type, and leaves the rest to the caller:
-/// `(C type, method, part of its signature)`
+/// `(C type, method, part of its signature)`. The wrapper fills in what follows from a Rust type,
+/// leaves to the caller what only the caller knows, and says how long a result lives
 #[test]
-fn signatures_take_what_only_the_caller_knows() {
+fn signatures_have_these_parts() {
     let bindings = all();
     for (native, name, part) in [
+        // The conductor thread can hold the image that fills its constants, so they lend the handle
+        (
+            "aeron_image_constants_t",
+            "subscription",
+            "-> Option < AeronSubscription < Lent <",
+        ),
+        // The record keeps these open
+        (
+            "aeron_archive_replication_params_t",
+            "encoded_credentials",
+            "-> Option < Ref <",
+        ),
         // C takes an array, and only the caller knows how long it is
         ("pollfd", "aeron_poll", "nfds :"),
         ("aeron_publication_t", "local_sockaddrs", "address_vec_len :"),

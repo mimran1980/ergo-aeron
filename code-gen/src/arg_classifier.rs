@@ -431,7 +431,7 @@ fn classify_arg(
             let native = format_ident!("{}", matching_wrapper.type_name);
             quote! { &#class<impl ResourceStorage<#native>> }
         } else {
-            ReturnType::new(arg, wrappers).get_new_return_type(false, true)
+            ReturnType::new(arg, wrappers).get_new_return_type(true)
         };
         return ClassifiedArg {
             kind: ArgRole::WrapperPointer,
@@ -521,7 +521,7 @@ fn classify_arg(
     // plain arguments (strings, byte arrays, primitives, out-params) use the existing
     // ReturnType conversions already concentrate this knowledge
     let rt = ReturnType::new(arg, wrappers);
-    let arg_type = rt.get_new_return_type(false, true);
+    let arg_type = rt.get_new_return_type(true);
     let call = rt.handle_rs_to_c_return(quote! { #name }, false);
     let prefix_limit = prefix_limit(fn_name, &arg.name);
     ClassifiedArg {

@@ -10077,7 +10077,11 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
                 counter_id.into(),
                 mut_result.as_mut_ptr(),
             );
-            let __outcome = AeronCError::check_status(result);
+            let __outcome = if result < 0 {
+                Err(counter_id_out_of_range(counter_id))
+            } else {
+                Ok(result)
+            };
             __outcome?;
             let mut_result = mut_result.assume_init();
             #[cfg(feature = "log-c-bindings")]
@@ -10107,7 +10111,11 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
             );
             let result =
                 aeron_counters_reader_counter_owner_id(self.get_inner(), counter_id.into(), mut_result.as_mut_ptr());
-            let __outcome = AeronCError::check_status(result);
+            let __outcome = if result < 0 {
+                Err(counter_id_out_of_range(counter_id))
+            } else {
+                Ok(result)
+            };
             __outcome?;
             let mut_result = mut_result.assume_init();
             #[cfg(feature = "log-c-bindings")]
@@ -10141,7 +10149,11 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
                 counter_id.into(),
                 mut_result.as_mut_ptr(),
             );
-            let __outcome = AeronCError::check_status(result);
+            let __outcome = if result < 0 {
+                Err(counter_id_out_of_range(counter_id))
+            } else {
+                Ok(result)
+            };
             __outcome?;
             let mut_result = mut_result.assume_init();
             #[cfg(feature = "log-c-bindings")]
@@ -10171,7 +10183,11 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
             );
             let result =
                 aeron_counters_reader_counter_state(self.get_inner(), counter_id.into(), mut_result.as_mut_ptr());
-            let __outcome = AeronCError::check_status(result);
+            let __outcome = if result < 0 {
+                Err(counter_id_out_of_range(counter_id))
+            } else {
+                Ok(result)
+            };
             __outcome?;
             let mut_result = mut_result.assume_init();
             #[cfg(feature = "log-c-bindings")]
@@ -10200,7 +10216,11 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
             );
             let result =
                 aeron_counters_reader_counter_type_id(self.get_inner(), counter_id.into(), mut_result.as_mut_ptr());
-            let __outcome = AeronCError::check_status(result);
+            let __outcome = if result < 0 {
+                Err(counter_id_out_of_range(counter_id))
+            } else {
+                Ok(result)
+            };
             __outcome?;
             let mut_result = mut_result.assume_init();
             #[cfg(feature = "log-c-bindings")]
@@ -10233,7 +10253,11 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
                 buffer.as_mut_ptr() as *mut _,
                 buffer.len() as _,
             );
-            let __outcome = AeronCError::check_status(result);
+            let __outcome = if result < 0 {
+                Err(counter_id_out_of_range(counter_id))
+            } else {
+                Ok(result)
+            };
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> {:?}", result);
             __outcome
@@ -10264,7 +10288,11 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
                 counter_id.into(),
                 mut_result.as_mut_ptr(),
             );
-            let __outcome = AeronCError::check_status(result);
+            let __outcome = if result < 0 {
+                Err(counter_id_out_of_range(counter_id))
+            } else {
+                Ok(result)
+            };
             __outcome?;
             let mut_result = mut_result.assume_init();
             #[cfg(feature = "log-c-bindings")]
@@ -23818,9 +23846,7 @@ impl AeronUri {
             ));
             let result = aeron_uri_parse_decimal(value_str.as_ptr(), value.into());
             let __outcome = if result < 0 {
-                Err((|status| {
-                    AeronCError::with_message(status, "Aeron cannot parse this text")
-                })(result as i32))
+                Err(AeronCError::with_message(-1, "Aeron cannot parse this text"))
             } else {
                 Ok(result)
             };
@@ -29755,6 +29781,9 @@ impl AeronArchiveContext {
     #[doc = r" retries and polling share one timeout. Invoker clients run"]
     #[doc = r" their conductor on this thread between attempts."]
     #[doc = r""]
+    #[doc = r" It can take longer than `timeout`: the request starts with one round trip to the"]
+    #[doc = r" media driver, which only the driver timeout ends, 10 seconds by default."]
+    #[doc = r""]
     #[doc = r" The context's message timeout ends the connect too, after 10 seconds by default. To"]
     #[doc = r" wait longer for an Archive that is starting, raise it with"]
     #[doc = r" [`Self::set_message_timeout`]."]
@@ -30789,6 +30818,7 @@ impl<S: ResourceStorage<aeron_archive_context_t>> AeronArchiveContext<S> {
             self.get_inner()
         )))
     }
+    #[cfg(feature = "internals")]
     #[inline]
     pub fn conclude(&self) -> Result<i32, AeronCError> {
         unsafe {
@@ -30805,8 +30835,12 @@ impl<S: ResourceStorage<aeron_archive_context_t>> AeronArchiveContext<S> {
             __outcome
         }
     }
+    #[cfg(feature = "internals")]
     #[inline]
-    pub fn idle(&self) -> () {
+    #[doc = ""]
+    #[doc = "# Safety"]
+    #[doc = "Call this only when the context has an idle strategy. A new context has none until `conclude` or `set_idle_strategy`, and C calls it without a check."]
+    pub unsafe fn idle(&self) -> () {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
             log::info!(concat!(
@@ -30820,6 +30854,7 @@ impl<S: ResourceStorage<aeron_archive_context_t>> AeronArchiveContext<S> {
             result.into()
         }
     }
+    #[cfg(feature = "internals")]
     #[inline]
     pub fn invoke_aeron_client(&self) -> Result<i32, AeronCError> {
         unsafe {
@@ -30836,8 +30871,17 @@ impl<S: ResourceStorage<aeron_archive_context_t>> AeronArchiveContext<S> {
             __outcome
         }
     }
+    #[cfg(feature = "internals")]
     #[inline]
-    pub fn invoke_error_handler(&self, correlation_id: i64, error_code: i32, error_message: &std::ffi::CStr) -> () {
+    #[doc = ""]
+    #[doc = "# Safety"]
+    #[doc = "Call this only when the context has an error handler, because C calls it without a check."]
+    pub unsafe fn invoke_error_handler(
+        &self,
+        correlation_id: i64,
+        error_code: i32,
+        error_message: &std::ffi::CStr,
+    ) -> () {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
             log::info!(
@@ -37171,8 +37215,6 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
 - `recording_id` the active recording id"]
     #[doc = ""]
     #[doc = "`None` when the recording is not running. `get_stop_position` then has its end."]
-    #[doc = ""]
-    #[doc = "To follow a recording on the client's own driver without blocking, use [`RecordingProgress::check`]."]
     pub fn get_recording_position(&self, recording_id: i64) -> Result<Option<i64>, AeronArchiveError> {
         unsafe {
             let mut mut_result: i64 = Default::default();
@@ -37280,8 +37322,6 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "\n \n \n# Return\nthe stop or active position of the specified recording"]
     #[doc = " \n # Parameters
 - `recording_id` the active recording id"]
-    #[doc = ""]
-    #[doc = "To follow a recording on the client's own driver without blocking, use [`RecordingProgress::check`]."]
     pub fn get_max_recorded_position(&self, recording_id: i64) -> Result<i64, AeronArchiveError> {
         unsafe {
             let mut mut_result: i64 = Default::default();
@@ -38975,6 +39015,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
         }
     }
     #[inline]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
+    #[doc = ""]
     pub fn poll_for_response(
         &self,
         operation_name: &std::ffi::CStr,
@@ -42165,6 +42208,7 @@ impl AeronDriverContext<CResource<aeron_driver_context_t>> {
             __outcome.map(|_| value)
         }
     }
+    #[cfg(feature = "internals")]
     #[inline]
     #[doc = ""]
     #[doc = "This handle keeps the callback alive until C cleanup finishes. Borrowed handles cannot, so they do not have this method."]
@@ -42278,6 +42322,7 @@ impl AeronDriverContext<CResource<aeron_driver_context_t>> {
 }
 #[cfg(feature = "media-driver")]
 impl AeronDriverContext {
+    #[cfg(feature = "internals")]
     #[inline]
     pub fn validate_mtu_length(mtu_length: u64) -> Result<i32, AeronCError> {
         unsafe {
@@ -46275,8 +46320,12 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             result.into()
         }
     }
+    #[cfg(feature = "internals")]
     #[inline]
-    pub fn aeron_driver_fill_cnc_metadata(&self) -> () {
+    #[doc = ""]
+    #[doc = "# Safety"]
+    #[doc = "Call this only when the context has mapped its CnC file, because C writes to that address without a check."]
+    pub unsafe fn aeron_driver_fill_cnc_metadata(&self) -> () {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
             log::info!(concat!(
@@ -46290,6 +46339,7 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             result.into()
         }
     }
+    #[cfg(feature = "internals")]
     #[inline]
     pub fn aeron_driver_validate_unblock_timeout(&self) -> Result<i32, AeronCError> {
         unsafe {
@@ -46306,6 +46356,7 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             __outcome
         }
     }
+    #[cfg(feature = "internals")]
     #[inline]
     pub fn aeron_driver_validate_untethered_timeouts(&self) -> Result<i32, AeronCError> {
         unsafe {
@@ -46322,6 +46373,7 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             __outcome
         }
     }
+    #[cfg(feature = "internals")]
     #[inline]
     pub fn aeron_cnc_length(&self) -> usize {
         unsafe {
@@ -46337,8 +46389,12 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             result.into()
         }
     }
+    #[cfg(feature = "internals")]
     #[inline]
-    pub fn run_storage_checks(&self, log_length: u64) -> Result<i32, AeronCError> {
+    #[doc = ""]
+    #[doc = "# Safety"]
+    #[doc = "Call this only with the context of a driver that is initialised. C writes a warning to its error log without a check."]
+    pub unsafe fn run_storage_checks(&self, log_length: u64) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
             log::info!(
@@ -46357,6 +46413,7 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             __outcome
         }
     }
+    #[cfg(feature = "internals")]
     #[inline]
     pub fn bindings_clientd_create_entries(&self) -> Result<i32, AeronCError> {
         unsafe {
@@ -46373,6 +46430,7 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             __outcome
         }
     }
+    #[cfg(feature = "internals")]
     #[inline]
     pub fn bindings_clientd_find_first_free_index(&self) -> Option<::std::os::raw::c_int> {
         unsafe {
@@ -46388,6 +46446,7 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             (result != AERON_NULL_COUNTER_ID).then_some(result)
         }
     }
+    #[cfg(feature = "internals")]
     #[inline]
     pub fn bindings_clientd_find(&self, name: &std::ffi::CStr) -> Option<::std::os::raw::c_int> {
         unsafe {
@@ -46405,6 +46464,7 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             (result != AERON_NULL_COUNTER_ID).then_some(result)
         }
     }
+    #[cfg(feature = "internals")]
     #[inline]
     #[doc = ""]
     #[doc = "# Safety"]
@@ -52234,10 +52294,10 @@ mod aeron_system_counters_t_storage {
 #[cfg(feature = "media-driver")]
 impl Aeron {
     #[inline]
-    pub fn error_log_exists(buffer: &[u8]) -> Result<bool, AeronCError> {
-        if !(buffer.as_ptr() as usize).is_multiple_of(4) {
-            return Err(AeronCError::with_message(-1, "buffer must be 4-byte aligned"));
-        }
+    #[doc = ""]
+    #[doc = "# Safety"]
+    #[doc = "Pass the complete error log of the driver, 8-byte aligned. C trusts the length in each entry, so any other bytes can make it read past the end of the buffer. `AeronCnc` reads the log of a running driver without `unsafe`."]
+    pub unsafe fn error_log_exists(buffer: &[u8]) -> bool {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
             log::info!(
@@ -52254,21 +52314,21 @@ impl Aeron {
             let result = aeron_error_log_exists(buffer.as_ptr() as *mut _, buffer.len() as _);
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> {:?}", result);
-            Ok(result.into())
+            result.into()
         }
     }
     #[inline]
-    pub fn error_log_read<
+    #[doc = ""]
+    #[doc = "# Safety"]
+    #[doc = "Pass the complete error log of the driver, 8-byte aligned. C trusts the length in each entry, so any other bytes can make it read past the end of the buffer. `AeronCnc` reads the log of a running driver without `unsafe`."]
+    pub unsafe fn error_log_read<
         AeronErrorLogReaderFuncHandlerImpl: AeronErrorLogReaderFuncCallback,
         AeronErrorLogReaderFuncHandlerImplPolicy: CallbackPolicy,
     >(
         buffer: &[u8],
         reader: &Handler<AeronErrorLogReaderFuncHandlerImpl, AeronErrorLogReaderFuncHandlerImplPolicy>,
         since_timestamp: i64,
-    ) -> Result<usize, AeronCError> {
-        if !(buffer.as_ptr() as usize).is_multiple_of(4) {
-            return Err(AeronCError::with_message(-1, "buffer must be 4-byte aligned"));
-        }
+    ) -> usize {
         let reader = Some(reader);
         unsafe {
             #[cfg(feature = "log-c-bindings")]
@@ -52305,7 +52365,7 @@ impl Aeron {
             }
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> {:?}", result);
-            Ok(result.into())
+            result.into()
         }
     }
     #[inline]
@@ -52318,14 +52378,14 @@ impl Aeron {
     #[doc = r""]
     #[doc = r" A panic in the closure is caught so the C call can finish, then passed to"]
     #[doc = r" the caller once it returns"]
-    pub fn error_log_read_fn<AeronErrorLogReaderFuncHandlerImpl: FnMut(i32, i64, i64, &str) -> ()>(
+    #[doc = ""]
+    #[doc = "# Safety"]
+    #[doc = "Pass the complete error log of the driver, 8-byte aligned. C trusts the length in each entry, so any other bytes can make it read past the end of the buffer. `AeronCnc` reads the log of a running driver without `unsafe`."]
+    pub unsafe fn error_log_read_fn<AeronErrorLogReaderFuncHandlerImpl: FnMut(i32, i64, i64, &str) -> ()>(
         buffer: &[u8],
         mut reader: AeronErrorLogReaderFuncHandlerImpl,
         since_timestamp: i64,
-    ) -> Result<usize, AeronCError> {
-        if !(buffer.as_ptr() as usize).is_multiple_of(4) {
-            return Err(AeronCError::with_message(-1, "buffer must be 4-byte aligned"));
-        }
+    ) -> usize {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
             log::info!(
@@ -52349,7 +52409,7 @@ impl Aeron {
             resume_caught_panic();
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> {:?}", result);
-            Ok(result.into())
+            result.into()
         }
     }
     #[inline]
@@ -52673,6 +52733,7 @@ impl Aeron {
             __outcome
         }
     }
+    #[cfg(feature = "internals")]
     #[inline]
     pub fn config_parse_inferable_boolean(
         inferable_boolean: &std::ffi::CStr,
@@ -53099,9 +53160,7 @@ impl Aeron {
             ));
             let result = aeron_parse_size64(str_.as_ptr(), &mut mut_result);
             let __outcome = if result < 0 {
-                Err((|status| {
-                    AeronCError::with_message(status, "Aeron cannot parse this text")
-                })(result as i32))
+                Err(AeronCError::with_message(-1, "Aeron cannot parse this text"))
             } else {
                 Ok(result)
             };
@@ -53147,9 +53206,7 @@ impl Aeron {
             ));
             let result = aeron_parse_duration_ns(str_.as_ptr(), &mut mut_result);
             let __outcome = if result < 0 {
-                Err((|status| {
-                    AeronCError::with_message(status, "Aeron cannot parse this text")
-                })(result as i32))
+                Err(AeronCError::with_message(-1, "Aeron cannot parse this text"))
             } else {
                 Ok(result)
             };
@@ -56501,6 +56558,7 @@ unsafe extern "C" fn aeron_port_manager_free_managed_port_func_t_callback<
     )
 }
 #[cfg(feature = "media-driver")]
+#[cfg(feature = "internals")]
 #[doc = r""]
 #[doc = r""]
 #[doc = r" _(note wrapper arguments are borrowed for the call only; copy out any fields, including strings, you use afterwards)_"]
@@ -56508,8 +56566,10 @@ pub trait AeronSendChannelLossSupplierFuncCallback {
     fn handle_aeron_send_channel_loss_supplier_func(&mut self, endpoint: *mut aeron_send_channel_endpoint_stct) -> ();
 }
 #[cfg(feature = "media-driver")]
+#[cfg(feature = "internals")]
 pub struct AeronSendChannelLossSupplierFuncLogger;
 #[cfg(feature = "media-driver")]
+#[cfg(feature = "internals")]
 impl AeronSendChannelLossSupplierFuncCallback for AeronSendChannelLossSupplierFuncLogger {
     fn handle_aeron_send_channel_loss_supplier_func(&mut self, endpoint: *mut aeron_send_channel_endpoint_stct) {
         log::info!(
@@ -56520,6 +56580,7 @@ impl AeronSendChannelLossSupplierFuncCallback for AeronSendChannelLossSupplierFu
     }
 }
 #[cfg(feature = "media-driver")]
+#[cfg(feature = "internals")]
 #[doc = r" Any closure with the matching signature can be a callback."]
 #[doc = r" Retained-callback methods allocate it in a [`SharedHandler`]."]
 #[doc = r" The registering resource keeps that handler alive."]
@@ -56530,6 +56591,7 @@ impl<F: FnMut(*mut aeron_send_channel_endpoint_stct) -> ()> AeronSendChannelLoss
     }
 }
 #[cfg(feature = "media-driver")]
+#[cfg(feature = "internals")]
 #[doc = r" Pass a [`Handler`] clone to share a callback across registrations."]
 impl<T: AeronSendChannelLossSupplierFuncCallback, P: CallbackPolicy> AeronSendChannelLossSupplierFuncCallback
     for Handler<T, P>
@@ -56541,12 +56603,14 @@ impl<T: AeronSendChannelLossSupplierFuncCallback, P: CallbackPolicy> AeronSendCh
     }
 }
 #[cfg(feature = "media-driver")]
+#[cfg(feature = "internals")]
 impl AeronSendChannelLossSupplierFuncCallback for NoHandler {
     fn handle_aeron_send_channel_loss_supplier_func(&mut self, endpoint: *mut aeron_send_channel_endpoint_stct) -> () {
         unreachable!("NoHandler is a None sentinel; its callback must never be invoked")
     }
 }
 #[cfg(feature = "media-driver")]
+#[cfg(feature = "internals")]
 #[allow(dead_code)]
 #[doc = r""]
 #[doc = r" `Handler` callback: every call takes `Handler::lock_raw`, a `RefCell` borrow"]

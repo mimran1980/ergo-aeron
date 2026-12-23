@@ -14,8 +14,10 @@
 //!    the same name. If its name differs, give it `#[doc(alias = "aeron_...")]` with the C name.
 //! 3. A fact here, when only the C source says it. State what Aeron does, not what the generator should
 //!    print, and say in a comment why it is true if that is not plain. A `*` in a row's name stands
-//!    for the part that differs within a family. Do not use one for a fact that you must check for
-//!    each function, such as [`FnFact::ConductorSafe`].
+//!    for the part that differs within a family. Only a fact that makes a wrapper `unsafe` or adds to
+//!    its docs may have one, because a later Aeron can add a function to the family.
+//!
+//! A few rows are not facts but decisions of ours, such as a better name. They come last in each list.
 
 use crate::string_views::StringView;
 use crate::{CHandler, CWrapper, Method};
@@ -31,8 +33,8 @@ pub(crate) enum FnFact {
     /// code there that copies C's message and frees it, the compiler stopped inlining the loop
     /// around a poll.
     NeverFails,
-    /// It returns -1 for text that it cannot parse and sets no error, so C's message would be that
-    /// of an earlier failure
+    /// It returns -1 for text that it cannot parse, or for a counter ID out of range, and sets no
+    /// error, so C's message would be that of an earlier failure
     FailsSilently,
     /// For a refused request its error code is the number in the Archive's answer, 0 to 16, which C
     /// does not map to its codes from 200. The response poller still holds that answer
@@ -56,6 +58,9 @@ pub(crate) enum FnFact {
     /// returns, so the next poll delivers again from the last saved position. Any other function
     /// gets a callback that catches the panic. A missing entry is safe but adds a catch
     Unwinds,
+    /// It only reads what the Archive has sent already. Every other call of the
+    /// [`TypeFact::ArchiveRequests`] type that returns a status waits for an answer
+    SendsNothing,
     /// It neither reads nor keeps its pointer argument
     IgnoresPointer,
     /// It replaces the addresses in the mapping record that it gets before it uses them. It may read
@@ -83,15 +88,19 @@ pub(crate) enum FnFact {
     /// show. A safe form tracks the ownership
     EndsLife(&'static str),
 
-    // What is wrong with its name and docs
+    // What is wrong with its docs
     /// Its docs leave this out. A safe call has a contract the wrapper cannot check, and breaking it
     /// needs a caller working against the documented use. Or the call is slower than it looks:
     /// `Cost:`
     Undocumented(&'static str),
     /// Its docs in the header do not match the source. These do. A row goes when Aeron corrects them
     WrongDocs(&'static str),
+
+    // Not facts about Aeron but decisions of ours, which its source cannot prove
     /// Its name without the C prefix would mislead. This one does not
     MisleadingName(&'static str),
+    /// Every program gets it, though its header is mostly of use to Aeron itself (see `internals.rs`)
+    ForPrograms,
 }
 
 /// What a C function needs of an argument. Every check is a length, alignment or `None` test, or a
@@ -102,8 +111,6 @@ pub(crate) enum Need {
     NotEmpty,
     /// Room for `AERON_MAX_PATH` bytes, which C writes without a check
     RoomForPath,
-    /// C reads the bytes as 4-byte aligned entries
-    Aligned,
     /// C calls the callback without a check
     Callback,
     /// An address with an optional `/prefix`. Delimiters out of order make C copy past the
@@ -157,17 +164,16 @@ pub(crate) enum TypeFact {
     OwnsChildren,
 
     // Its functions
-    /// Each sends a request to the Archive and waits for the answer. An error in it has the
-    /// Archive's own code. The other calls of the Archive client fail with Aeron's codes
+    /// Each sends a request to the Archive and waits for the answer, except for
+    /// [`FnFact::SendsNothing`]. An error in it has the Archive's own code. The other calls of the
+    /// Archive client fail with Aeron's codes
     ArchiveRequests,
 
-    // The media driver
+    // Not facts about Aeron but decisions of ours, which its source cannot prove
     /// Only the driver has it, and its calls keep the usual rules: the public API in `aeronmd.h`,
     /// and values that Rust extensions and counter readers use. Without this, a type that only the
     /// driver has is one of its internals (see `mark_driver_internals`)
     DriverPublic,
-
-    // The wrapper
     /// An application has no use for it, so it gets no wrapper
     Unwrapped,
 }
@@ -183,8 +189,7 @@ These calls can rewrite both control channels. Avoid them on this context and it
 - Do not connect with `connect()`.
 - Do not start a connection with `async_connect()`.";
 
-const FOLLOW_RECORDING: &str =
-    "To follow a recording on the client's own driver without blocking, use [`RecordingProgress::check`].";
+const ERROR_LOG: &str = "Pass the complete error log of the driver, 8-byte aligned. C trusts the length in each entry, so any other bytes can make it read past the end of the buffer. `AeronCnc` reads the log of a running driver without `unsafe`.";
 
 const FREE: &str =
     "Pass null or the base of a live Aeron allocation as `ptr`. Free it exactly once after all users finish.";
@@ -214,9 +219,23 @@ Avoid any call that polls the same response buffer, even through another handle.
 /// Sorted by name
 const FUNCTIONS: &[(&str, &[FnFact])] = &[
     ("aeron_*_local_sockaddrs", &[Trusts(LOCAL_SOCKADDRS)]),
-    ("aeron_archive_client_version_*", &[Text(StringView::Static)]),
+    ("aeron_archive_check_for_error_response", &[SendsNothing]),
+    ("aeron_archive_client_version_git_sha", &[Text(StringView::Static)]),
+    ("aeron_archive_client_version_text", &[Text(StringView::Static)]),
     // An archive context has no client until `set_aeron`
     ("aeron_archive_context_get_aeron", &[NullResult]),
+    (
+        "aeron_archive_context_idle",
+        &[Trusts(
+            "Call this only when the context has an idle strategy. A new context has none until `conclude` or `set_idle_strategy`, and C calls it without a check.",
+        )],
+    ),
+    (
+        "aeron_archive_context_invoke_error_handler",
+        &[Trusts(
+            "Call this only when the context has an error handler, because C calls it without a check.",
+        )],
+    ),
     (
         "aeron_archive_context_set_credentials_supplier",
         &[Trusts(
@@ -251,15 +270,10 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
         &[NullOutput("AERON_NULL_VALUE")],
     ),
     (
-        "aeron_archive_get_max_recorded_position",
-        &[Undocumented(FOLLOW_RECORDING)],
-    ),
-    (
         "aeron_archive_get_recording_position",
         &[
             NullOutput("AERON_NULL_POSITION"),
             Undocumented("`None` when the recording is not running. `get_stop_position` then has its end."),
-            Undocumented(FOLLOW_RECORDING),
         ],
     ),
     (
@@ -286,10 +300,14 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
     ),
     (
         "aeron_archive_poll_for_error_response",
-        &[Undocumented(
-            "Cost: every call takes a mutex in Aeron C. The `_as_string` and `_into` forms also clear the whole buffer on every call, and `_as_string` allocates it. Use `poll_for_error` in a loop.",
-        )],
+        &[
+            SendsNothing,
+            Undocumented(
+                "Cost: every call takes a mutex in Aeron C. The `_as_string` and `_into` forms also clear the whole buffer on every call, and `_as_string` allocates it. Use `poll_for_error` in a loop.",
+            ),
+        ],
     ),
+    ("aeron_archive_poll_for_recording_signals", &[SendsNothing]),
     ("aeron_archive_replay_merge_do_work", &[SetsAnswerNumber]),
     // A replay merge has no image until it finds the replay's (aeron_archive_replay_merge.c)
     (
@@ -315,7 +333,8 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
         )],
     ),
     ("aeron_cnc_filename", &[Text(StringView::Borrowed)]),
-    ("aeron_cnc_map_*", &[SetsAddresses]),
+    ("aeron_cnc_map_existing_file_and_load_metadata", &[SetsAddresses]),
+    ("aeron_cnc_map_readonly_file_and_load_metadata", &[SetsAddresses]),
     (
         "aeron_cnc_resolve_filename",
         &[Needs("filename_buffer", Need::NotEmpty)],
@@ -335,13 +354,27 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
             "Set this before `Aeron::new`, and never change it on this context afterwards, because the running client reads it again. In invoker mode, every client call and every drop or close of a client resource must happen on the thread that calls `main_do_work`.",
         )],
     ),
-    // Each getter in aeron_counters_manager.c
-    ("aeron_counters_reader_*", &[WritesOutput]),
+    ("aeron_counters_reader_counter_label", &[FailsSilently]),
+    ("aeron_counters_reader_counter_owner_id", &[FailsSilently, WritesOutput]),
+    (
+        "aeron_counters_reader_counter_reference_id",
+        &[FailsSilently, WritesOutput],
+    ),
+    (
+        "aeron_counters_reader_counter_registration_id",
+        &[FailsSilently, WritesOutput],
+    ),
+    ("aeron_counters_reader_counter_state", &[FailsSilently, WritesOutput]),
+    ("aeron_counters_reader_counter_type_id", &[FailsSilently, WritesOutput]),
     (
         "aeron_counters_reader_foreach_metadata",
         &[Trusts(
             "Pass the complete mapping of the driver's counters metadata, 8-byte aligned. C trusts the label length in each 512-byte record, so any other bytes can make it read past the end of the buffer.",
         )],
+    ),
+    (
+        "aeron_counters_reader_free_for_reuse_deadline_ms",
+        &[FailsSilently, WritesOutput],
     ),
     (
         "aeron_driver_context_apply_cpuset_affinity",
@@ -354,6 +387,14 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
         "aeron_driver_context_get_resolver_bootstrap_resolution_interval_ns",
         &[MisleadingName("get_resolver_bootstrap_neighbor_resolution_interval_ns")],
     ),
+    // Logs the driver's settings at start-up
+    ("aeron_driver_context_print_configuration", &[ForPrograms]),
+    (
+        "aeron_driver_context_run_storage_checks",
+        &[Trusts(
+            "Call this only with the context of a driver that is initialised. C writes a warning to its error log without a check.",
+        )],
+    ),
     // aeron_retransmit_handler.c allocates `max_resend` entries for a stream with several receivers
     // and writes the first one without a check. The URI and environment paths allow only 1 to 256
     (
@@ -362,6 +403,8 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
             "Use 1 to 256. Zero does not turn retransmits off: Aeron does not check it, and the driver corrupts its memory on the first NAK for a multicast or multi-destination publication.",
         )],
     ),
+    // The `test-loss` feature drops packets with it
+    ("aeron_driver_context_set_receive_channel_loss_supplier", &[ForPrograms]),
     (
         "aeron_driver_context_set_udp_channel_transport_bindings",
         &[
@@ -372,17 +415,30 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
         ],
     ),
     (
+        "aeron_driver_fill_cnc_metadata",
+        &[Trusts(
+            "Call this only when the context has mapped its CnC file, because C writes to that address without a check.",
+        )],
+    ),
+    (
         "aeron_driver_init",
         &[Undocumented(
             "Set every option on the context first. A later change has no reliable effect: the driver copies most settings here, and its threads read the rest while they run.",
         )],
     ),
-    ("aeron_driver_termination_validator_default_*", &[IgnoresPointer]),
-    ("aeron_driver_threading_mode_to_string", &[Text(StringView::Static)]),
+    ("aeron_driver_termination_validator_default_allow", &[IgnoresPointer]),
+    ("aeron_driver_termination_validator_default_deny", &[IgnoresPointer]),
+    // Names a setting in a log
+    (
+        "aeron_driver_threading_mode_to_string",
+        &[Text(StringView::Static), ForPrograms],
+    ),
     ("aeron_driver_uri_get_offset_info", &[Text(StringView::Static)]),
-    ("aeron_driver_version_*", &[Text(StringView::Static)]),
+    ("aeron_driver_version_git_sha", &[Text(StringView::Static)]),
+    ("aeron_driver_version_text", &[Text(StringView::Static)]),
     ("aeron_error_code_str", &[Text(StringView::Static)]),
-    ("aeron_error_log_*", &[Needs("buffer", Need::Aligned)]),
+    ("aeron_error_log_exists", &[Trusts(ERROR_LOG)]),
+    ("aeron_error_log_read", &[Trusts(ERROR_LOG)]),
     (
         "aeron_exclusive_publication_append_padding",
         &[Undocumented(
@@ -491,7 +547,8 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
         )],
     ),
     ("aeron_local_sockaddr_find_addrs", &[Trusts(LOCAL_SOCKADDRS)]),
-    ("aeron_lookup_interfaces*", &[Needs("func", Need::Callback)]),
+    ("aeron_lookup_interfaces", &[Needs("func", Need::Callback)]),
+    ("aeron_lookup_interfaces_from_ifaddrs", &[Needs("func", Need::Callback)]),
     (
         "aeron_loss_reporter_read",
         &[Trusts(
@@ -508,7 +565,9 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
             "Call this only in agent-invoker mode, from the thread that calls `main_do_work`. In the default mode the background conductor uses the same idle strategy, so your call can make it wait for the wrong time.",
         )],
     ),
-    ("aeron_map_*_file", &[SetsAddresses]),
+    ("aeron_map_existing_file", &[SetsAddresses]),
+    ("aeron_map_new_file", &[SetsAddresses]),
+    ("aeron_map_readonly_file", &[SetsAddresses]),
     // The operating system checks the mapping and reports a bad range as an error
     ("aeron_msync", &[IgnoresPointer]),
     (
@@ -630,7 +689,9 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
     ),
     // `with_get` would not say what it reads
     ("aeron_uri_string_builder_get", &[MisleadingName("param")]),
-    ("aeron_version_*", &[Text(StringView::Static)]),
+    ("aeron_version_full", &[Text(StringView::Static)]),
+    ("aeron_version_gitsha", &[Text(StringView::Static)]),
+    ("aeron_version_text", &[Text(StringView::Static)]),
 ];
 
 /// Sorted by name
@@ -675,11 +736,15 @@ const TYPES: &[(&str, &[TypeFact])] = &[
         &[TextChanges(&["replay_channel"], REPLAY_CHANNEL, REPLAY_CHANNEL)],
     ),
     ("aeron_archive_persistent_subscription_listener_t", &[EmptyIsValid]),
-    ("aeron_archive_recording_*descriptor_consumer_func_t", &[CalledInside]),
+    ("aeron_archive_recording_descriptor_consumer_func_t", &[CalledInside]),
     // A DELETE signal has no subscription and no position
     (
         "aeron_archive_recording_signal_t",
         &[CanBeNull("subscription_id"), CanBeNull("position")],
+    ),
+    (
+        "aeron_archive_recording_subscription_descriptor_consumer_func_t",
+        &[CalledInside],
     ),
     // Null until something sets it. Only `init` changes the texts
     (
@@ -710,7 +775,8 @@ const TYPES: &[(&str, &[TypeFact])] = &[
     ),
     ("aeron_controlled_fragment_handler_t", &[CalledInside, PanicsThrough]),
     ("aeron_counter_t", &[FreedByC]),
-    ("aeron_counters_reader_foreach_*_func_t", &[CalledInside]),
+    ("aeron_counters_reader_foreach_counter_func_t", &[CalledInside]),
+    ("aeron_counters_reader_foreach_metadata_func_t", &[CalledInside]),
     (
         "aeron_driver_context_t",
         &[
@@ -890,6 +956,11 @@ macro_rules! content {
 /// See [`FnFact::WrongDocs`]
 pub(crate) fn docs(function: &str) -> Option<&'static str> {
     content!(facts_of(FUNCTIONS, function), WrongDocs(right) => right)
+}
+
+/// See [`FnFact::ForPrograms`]
+pub(crate) fn is_for_programs(function: &str) -> bool {
+    facts_of(FUNCTIONS, function).any(|fact| *fact == ForPrograms)
 }
 
 /// See [`FnFact::MisleadingName`]
@@ -1079,13 +1150,17 @@ mod tests {
         }
     }
 
-    /// Each function and type must be checked against the C source by itself, so no `*` may add one
+    /// The safety of a wrapper rests on its facts, so each function and type is checked against the C
+    /// source by itself. With a `*`, one that a later Aeron adds would get a fact that nobody checked.
+    /// That does no harm for a fact that only makes a wrapper `unsafe` or adds to its docs
     #[test]
-    fn audited_facts_name_each_item() {
-        let functions = function_facts().filter(|(_, fact)| matches!(fact, NeverFails | Unwinds | ConductorSafe));
-        let types = type_facts().filter(|(_, fact)| matches!(fact, PanicsThrough | OutputSlot | EmptyIsValid));
-        for name in functions.map(|(name, _)| name).chain(types.map(|(name, _)| name)) {
-            assert!(!name.contains('*'), "{name}");
-        }
+    fn only_a_fact_that_warns_may_cover_several_items() {
+        let warns = |fact: &FnFact| matches!(fact, Trusts(_) | RawPointer(_) | Undocumented(_));
+        let functions = function_facts().filter(|(_, fact)| !warns(fact)).map(|(name, _)| name);
+        let rows: Vec<_> = functions
+            .chain(type_facts().map(|(name, _)| name))
+            .filter(|name| name.contains('*'))
+            .collect();
+        assert_eq!(rows, [""; 0]);
     }
 }

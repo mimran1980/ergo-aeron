@@ -103,8 +103,14 @@ echo "test result: ok. 1 passed; 0 failed;"
         prefix = 'fn a() {\n    // "aeron_errmsg"\n    name.starts_with("aeron_async_")\n}\n'
         self.rules("names", {source: tests + prefix, "code-gen/src/c_facts.rs": '("aeron_errmsg", &[]),\n'}, None)
         for line in ['if method.fn_name == "aeron_errmsg" {', 'method.fn_name == "aeron_image_constants"',
-                     'self.type_name != "aeron_archive_t"', 'matches!(name, "get_dir" | "set_dir")']:
+                     'self.type_name != "aeron_archive_t"', 'matches!(name, "get_dir" | "set_dir")',
+                     'if method.struct_method_name == "errmsg" { return; }',
+                     'matches!(&*method.struct_method_name, "poll" | "errmsg")']:
             self.rules("names", {source: tests + f"fn a() {{\n    {line}\n}}\n"}, "generator.rs:6: do not treat ")
+        # What every type of a kind has, and a module of the generator
+        self.rules("names", {source: 'fn a() {\n    method.struct_method_name == "poll"\n}\n'}, None)
+        self.rules("names", {source: "", "code-gen/src/generator/safety_tests.rs": 'const A: &str = "aeron_errmsg";\n',
+                             "code-gen/src/generator/docs.rs": 'const A: &str = "aeron_errmsg";\n'}, "generator/docs.rs:1:")
 
     def test_ci_rule(self):
         workflow = ".github/workflows/ci.yml"

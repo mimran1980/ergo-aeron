@@ -49,11 +49,16 @@ fn retained_archive_context_survives_close_and_final_clone_drop() -> Result<(), 
     assert!(weak.upgrade().is_some());
     let nested_client = retained.as_ref().get_aeron().unwrap();
     assert_eq!(nested_client.get_inner(), client.get_inner());
-    retained.as_ref().invoke_error_handler(1, 0, c"retained context");
+    // Calls the handler that a context has, as C does for an error from the Archive
+    let run_handler = |context: *mut bindings::aeron_archive_context_t| {
+        // SAFETY: the context is live and has a handler, and C only reads the text.
+        unsafe { bindings::aeron_archive_context_invoke_error_handler(context, 1, 0, c"test".as_ptr()) };
+    };
+    run_handler(retained.as_ref().get_inner());
     assert_eq!(weak.upgrade().unwrap().load(Ordering::Relaxed), 1);
     drop(retained);
     assert!(weak.upgrade().is_some());
-    clone.as_ref().invoke_error_handler(2, 0, c"last retained context");
+    run_handler(clone.as_ref().get_inner());
     assert_eq!(weak.upgrade().unwrap().load(Ordering::Relaxed), 2);
     drop(clone);
     assert!(weak.upgrade().is_none());
@@ -91,6 +96,37 @@ fn an_archive_context_never_closes_the_client_it_uses() {
     assert!(!context.get_owns_aeron_client());
     drop(context);
     assert!(!client.is_closed());
+}
+
+/// C runs the context's idle strategy between two attempts to send, and does not check that there is
+/// one. A new context has none, and neither has one whose strategy was taken away
+#[test]
+fn a_proxy_waits_with_the_default_strategy_when_the_context_has_none() -> Result<(), Box<dyn std::error::Error>> {
+    let driver = ergo_aeron::testing::EmbeddedDriver::launch()?;
+    let client = Aeron::connect_dir(driver.dir())?;
+    let timeout = Duration::from_secs(5);
+    let channel = c"aeron:ipc?term-length=64k";
+    let _nobody_polls_it = client.add_subscription(channel, 87124, timeout)?;
+    let publication = client.add_exclusive_publication(channel, 87124, timeout)?;
+    let context = AeronArchiveContext::new()?;
+    let proxy = AeronArchiveProxy::new(&context, &publication, 3)?;
+    let start = std::time::Instant::now();
+    while !publication.is_connected() && start.elapsed() < timeout {
+        std::thread::yield_now();
+    }
+    // Fills the term, until the publication refuses every attempt
+    while proxy.get_start_position(1, 1) {}
+    assert!(
+        Aeron::errmsg_owned().contains("too many retries"),
+        "{}",
+        Aeron::errmsg_owned()
+    );
+
+    context.set_idle_strategy(Some(|_: i32| {}))?;
+    assert!(!proxy.get_start_position(1, 1));
+    context.set_idle_strategy(None::<fn(i32)>)?;
+    assert!(!proxy.get_start_position(1, 1));
+    Ok(())
 }
 
 #[test]
