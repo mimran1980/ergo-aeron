@@ -1,0 +1,16 @@
+# The crate a crates.io user writes. scripts/check-consumer.sh copies it out of the repository and
+# patches `ergo-aeron` and its dependencies to the packaged crates, so nothing comes from this checkout.
+[package]
+name = "ergo-aeron-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+ergo-aeron = "*"
+
+[features]
+archive = ["ergo-aeron/archive"]
+media-driver = ["ergo-aeron/media-driver"]

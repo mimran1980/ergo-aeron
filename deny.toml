@@ -1,0 +1,39 @@
+# `cargo deny check`, run by the Dependencies job in CI. The lockfile is not committed (this is a
+# library), so the check resolves the newest versions, as a downstream build does.
+
+[graph]
+all-features = true
+
+[advisories]
+# A yanked release fails the check, like an advisory.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Every licence the dependency tree uses; a new one fails until it is reviewed and listed here.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+exceptions = []
+
+[licenses.private]
+# The unpublished workspace crates (tools/regen, links-test) declare no licence.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The workspace's own path dependencies carry a version too; only a registry dependency written `*` fails.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,0 +1,75 @@
+"""Offline checks for filters, ASan coverage and book examples."""
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPTS = Path(__file__).resolve().parent
+
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def script(self, name, *args, ok=True, **env):
+        result = subprocess.run(["/bin/bash", SCRIPTS / name, *args], cwd=SCRIPTS.parent,
+                                capture_output=True, text=True,
+                                env={**os.environ, "PATH": f"{self.root}:{os.environ['PATH']}", **env})
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+
+    def test_filter(self):
+        suite = 'echo "test result: ok. $COUNT passed; 0 failed;"; exit "$STATUS"'
+        for count, status in [("1", "0"), ("0", "0"), ("1", "1")]:
+            self.script("require-tests.sh", "/bin/bash", "-c", suite,
+                        COUNT=count, STATUS=status, ok=count == "1" and status == "0")
+
+    def test_asan(self):
+        cargo = """if [[ $1 == metadata ]]; then echo "$INVENTORY"; exit; fi
+echo "$ASAN_OPTIONS $*" >> "$LOG"
+echo "test result: ok. 1 passed; 0 failed;"
+"""
+        for name, body in [("rustc", 'echo "host: x86_64-unknown-linux-gnu"'), ("cargo", cargo)]:
+            path = self.root / name
+            path.write_text("#!/bin/bash\nset -eu\n" + body)
+            path.chmod(0o755)
+
+        log = self.root / "calls"
+        names = sorted(p.stem for p in (SCRIPTS.parent / "ergo-aeron/tests").glob("*.rs"))
+        for items in [names, [], names + names, [n for n in names if n != "edge_cases"]]:
+            targets = [{"name": n, "kind": ["test"]} for n in items]
+            data = json.dumps({"packages": [{"name": "ergo-aeron", "targets": targets}]})
+            self.script("test-asan.sh", LOG=log, INVENTORY=data, ok=items == names)
+        calls = log.read_text().splitlines()
+        for name in names:
+            matches = [line for line in calls if f"--test {name} " in line]
+            self.assertEqual(len(matches), 1, name)
+            leaks = name in {"edge_cases", "client_thread_safety", "client_value_apis", "sys_bindings"}
+            self.assertIn(f"detect_leaks={int(leaks)}", matches[0])
+
+    def test_book(self):
+        for block, status in [("", 1), (" ", 1), ("fn main() {}", 0)]:
+            code = f'<pre><code class="language-rust,ignore">{block}</code></pre>' if block else ""
+            (self.root / "index.html").write_text(f'<main><a href="index.html">home</a>{code}</main>')
+            cmd = [sys.executable, "-I", SCRIPTS / "check-book-links.py", self.root]
+            self.assertEqual(subprocess.run(cmd).returncode, status)
+
+    def test_source_anchor(self):
+        sources = runpy.run_path(str(SCRIPTS / "check-book-links.py"))["source_examples"]
+        example = SCRIPTS.parent / "ergo-aeron/examples/ipc_hello.rs"
+        (self.root / "SUMMARY.md").write_text("- [Example](example.md)")
+        page = self.root / "example.md"
+        page.write_text("{{#include " + str(example) + ":ipc_hello}}")
+        self.assertEqual(sources(self.root), [example])
+        page.write_text(page.read_text().replace(":ipc_hello", ":missing"))
+        with self.assertRaisesRegex(SystemExit, "missing"):
+            sources(self.root)
+
+
+if __name__ == "__main__":
+    unittest.main()

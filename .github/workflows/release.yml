@@ -1,235 +1,277 @@
-
 name: Release
-permissions:
-  contents: write
 
+# Publishes the version already in Cargo.toml from the tip of main, once CI has passed on that
+# exact commit. The version and CHANGELOG.md are prepared in a reviewed commit beforehand; see
+# RELEASING.md. A run that stops part-way is finished by running it again.
 on:
   workflow_dispatch:
-    inputs:
-      release_type:
-        description: "Release type (major, minor, patch)"
-        required: true
-        default: patch
-        type: choice
-        options:
-          - major
-          - minor
-          - patch
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   RUST_BACKTRACE: 1
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
-    timeout-minutes: 180
-    runs-on: ubuntu-latest
-
+  verify:
+    name: Verify the commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ github.sha }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          fetch-depth: 0
-
-      - name: Capture pre-release commit SHA
-        id: pre_release_sha
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      # Gate before anything is published: cargo-release below pushes to crates.io,
-      # which cannot be undone, so CI for this commit must already be green
-      - name: Determine latest CI run ID
-        id: find_ci
-        uses: actions/github-script@v6
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            // Tie this to the exact commit that was merged (before the
-            // cargo-release version-bump commit), and wait for *that*
-            // commit's CI run to finish, instead of grabbing whatever
-            // "latest success" run happens to exist. Picking any old
-            // successful run is wrong: its artifacts may have expired
-            // (short retention) and it may not even reflect this code.
-            const sha = '${{ steps.pre_release_sha.outputs.sha }}';
-            const maxAttempts = 80; // ~80 * 90s = 120 minutes of waiting
-            const delayMs = 90000;
-
-            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-              const runs = await github.rest.actions.listWorkflowRuns({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                workflow_id: 'ci.yml',
-                head_sha: sha,
-                per_page: 5
-              });
-
-              if (runs.data.workflow_runs.length) {
-                const run = runs.data.workflow_runs[0];
-                console.log(`Attempt ${attempt}/${maxAttempts}: CI run ${run.id} for ${sha} status=${run.status} conclusion=${run.conclusion}`);
-
-                if (run.status === 'completed') {
-                  if (run.conclusion === 'success') {
-                    core.setOutput('ci_run_id', run.id);
-                    console.log(`✔ CI run ${run.id} succeeded for commit ${sha}`);
-                    return;
-                  }
-                  core.setFailed(`CI run ${run.id} for commit ${sha} finished with conclusion "${run.conclusion}", not "success". Aborting release.`);
-                  return;
-                }
-              } else {
-                console.log(`Attempt ${attempt}/${maxAttempts}: no CI run found yet for commit ${sha}`);
-              }
-
-              await new Promise(r => setTimeout(r, delayMs));
-            }
-
-            core.setFailed(`Timed out after ~120 minutes waiting for the CI run of commit ${sha} to complete.`);
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.95.0
-
-      - name: Install dependencies on Ubuntu
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
-
-      - name: Cache cargo-release binary
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/bin/cargo-release
-          key: cargo-release-${{ runner.os }}
-
-      - name: Cache Gradle dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-
-
-      - name: Test with artifacts
+      - name: Require main
         run: |
-          cargo test --features static --workspace -- --nocapture
-          git reset --hard HEAD
-          git clean -fdx -e artifacts
-
-      - name: Install cargo-release
-        run: cargo install cargo-release || true
-
-      - name: Run cargo-release for specified version
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          CARGO_HTTP_MULTIPLEXING: false
-        run: |
-          git config --global user.email "mohammed.imran@gsr.io"
-          git config --global user.name "Mo Imran"
-          release_type="${{ github.event.inputs.release_type }}"
-          cargo release "$release_type" --workspace --execute --no-confirm --verbose --no-verify
-
-      - name: Push new version and tag to GitHub
-        uses: ad-m/github-push-action@v0.8.0
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          branch: main
-          tags: false
-
-      - name: Download all artifacts via CLI loop
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CI_RUN: ${{ steps.find_ci.outputs.ci_run_id }}
-        run: |
-          # define your list here:
-          artifacts=(artifacts-macos-latest-static artifacts-ubuntu-22.04-static artifacts-ubuntu-22.04-arm-static)
-
-          for art in "${artifacts[@]}"; do
-            echo "⏬ Downloading $art into artifacts/$art"
-            # GitHub's API occasionally returns 5xx; this step runs after crates are
-            # published, so a transient error must not fail the release
-            for attempt in 1 2 3 4 5; do
-              gh run download "$CI_RUN" \
-                --name "$art" \
-                --dir "artifacts/$art" && break
-              if [ "$attempt" -eq 5 ]; then
-                echo "Failed to download $art after $attempt attempts" >&2
-                exit 1
-              fi
-              sleep $((attempt * 15))
-            done
-          done
-          find artifacts
-
-
-      - name: Extract version
-        id: extract_version
-        run: |
-          version=$(grep '"rusteron-code-gen", version = ' Cargo.toml | sed -E 's/.*version = "=([^"]+)".*/\1/g')
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "found $version"
-
-      - name: Set the release version in binding metadata
-        env:
-          RELEASE_VERSION: ${{ steps.extract_version.outputs.version }}
-        run: |
-          # cargo-release changes the crate version after CI builds these files.
-          # The C API stays the same. Update the metadata to match the published crate.
-          # Only line 2 is the crate version; line 3 (Aeron version) must be kept
-          count=0
-          while IFS= read -r -d '' metadata; do
-            sed -i "2s/.*/$RELEASE_VERSION/" "$metadata"
-            # A bundle without its Aeron version is rejected by every build, so fail before uploading
-            if [ -z "$(sed -n 3p "$metadata")" ]; then
-              echo "$metadata must have target, crate version and Aeron version lines" >&2
-              exit 1
-            fi
-            count=$((count + 1))
-          done < <(find artifacts -type f -name bindings-target.txt -print0)
-          if [ "$count" -eq 0 ]; then
-            echo "No bindings-target.txt found under artifacts" >&2
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Releases run from main only, not $GITHUB_REF"
             exit 1
           fi
 
-      - name: Package artifacts
-        shell: bash
-        run: |
-          # enable recursive globbing and skip missing
-          shopt -s globstar nullglob
-          for artifact_dir in artifacts/*; do
-            [ -d "$artifact_dir" ] || continue
-            archive="$artifact_dir.tar.gz"
-            echo "📦 Creating archive $archive"
-            tar -czf "$archive" -C artifacts "$(basename "$artifact_dir")"
-          done
-
-      - uses: actions/create-release@v1
-        id: create_release
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          tag_name: v${{ steps.extract_version.outputs.version }}
-          release_name: v${{ steps.extract_version.outputs.version }}
-          draft: false
-          prerelease: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # release-check.sh reads the Aeron version from the submodule.
+          submodules: recursive
+          persist-credentials: false
 
-      - name: Upload Release Assets
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Read the pinned toolchain
+        id: pin
         run: |
-          shopt -s nullglob
-          for f in artifacts/*.tar.gz; do
-            echo "⏫ Uploading $f"
-            gh release upload "v${{ steps.extract_version.outputs.version }}" "$f"
-          done
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          [ -n "$channel" ] || { echo "::error::no channel in rust-toolchain.toml"; exit 1; }
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.pin.outputs.channel }}
 
-      - name: Check docker example builds
+      - name: Check the version, changelog and tag
+        id: version
         run: |
-          cd rusteron-docker-samples
-          cargo update
-          docker build -t aeron-media-driver aeron-media-driver
-          docker build -t rusteron-dummy-example rusteron-dummy-example
+          version=$(scripts/release-check.sh)
+          echo "releasing $version from $GITHUB_SHA"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Every job of the latest manually dispatched CI run on main for this commit must have
+      # succeeded: only a dispatched run includes macOS. A skipped job does not count.
+      - name: Require a green CI run for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch&branch=main&per_page=1" \
+            --jq '.workflow_runs[0] // empty | "\(.id) \(.status) \(.conclusion) \(.head_sha)"')
+          if [ -z "$run" ]; then
+            echo "::error::no dispatched CI run on main for $GITHUB_SHA (Actions, CI, Run workflow, on main)"
+            exit 1
+          fi
+          read -r run_id status conclusion sha <<< "$run"
+          echo "CI run $run_id: $status, $conclusion"
+          if [ "$sha" != "$GITHUB_SHA" ] || [ "$status" != completed ] || [ "$conclusion" != success ]; then
+            echo "::error::CI run $run_id for $GITHUB_SHA is not a completed success"
+            exit 1
+          fi
+          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
+            --jq '.jobs[] | "\(.conclusion) \(.name)"')
+          echo "$jobs"
+          if [ -z "$jobs" ] || grep -v '^success ' <<< "$jobs"; then
+            echo "::error::CI run $run_id has no jobs or a job did not succeed"
+            exit 1
+          fi
+
+  libraries:
+    name: Build and attest ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-apple-darwin
+            runner: macos-26
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - name: Build the static libraries, stage headers and build the driver programs
+        run: scripts/build-prebuilt.sh "${{ matrix.target }}"
+      - name: Attest each static library
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: ergo-aeron-sys-${{ matrix.target }}/lib/*.a
+      - name: Archive the driver programs
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: scripts/package-driver.sh "${{ matrix.target }}" "$VERSION"
+      - name: Attest the driver archive
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: target/driver/ergo-aeron-driver-*-${{ matrix.target }}.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ergo-aeron-sys-${{ matrix.target }}
+          path: |
+            ergo-aeron-sys-${{ matrix.target }}/lib
+            ergo-aeron-sys-${{ matrix.target }}/include
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ergo-aeron-driver-${{ matrix.target }}
+          path: target/driver/ergo-aeron-driver-*-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  package:
+    name: Package the crates
+    needs: [verify, libraries]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Read the pinned toolchain
+        id: pin
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          [ -n "$channel" ] || { echo "::error::no channel in rust-toolchain.toml"; exit 1; }
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.pin.outputs.channel }}
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
+
+      - name: Download all four library and header trees
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          pattern: ergo-aeron-sys-*
+      - name: Package and verify every crate
+        run: scripts/package-check.sh
+
+      # The variable is empty so the consumer links the packaged prebuilt libraries, as a crates.io user's build does.
+      - name: Build and run a consumer against the packaged crates
+        env:
+          ERGO_AERON_SYS_FROM_SOURCE: ""
+        run: scripts/check-consumer.sh
+
+  docker-examples:
+    name: Build the Docker examples
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Build the examples
+        run: scripts/docker-examples.sh
+
+  publish:
+    name: Publish to crates.io
+    needs: [verify, package, docker-examples]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment: CARGO_REGISTRY_TOKEN
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Read the pinned toolchain
+        id: pin
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          [ -n "$channel" ] || { echo "::error::no channel in rust-toolchain.toml"; exit 1; }
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.pin.outputs.channel }}
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
+
+      - name: Restore the libraries and headers from this run
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          pattern: ergo-aeron-sys-*
+      - name: Publish the crates not yet on crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_HTTP_MULTIPLEXING: false
+          VERSION: ${{ needs.verify.outputs.version }}
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: scripts/release-publish.sh "$VERSION" "$SHA"
+
+  release:
+    name: Tag and create the GitHub release
+    needs: [verify, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download the driver archives
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          pattern: ergo-aeron-driver-*
+          path: driver-archives
+          merge-multiple: true
+
+      - name: Create the release on the verified commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: scripts/release-github.sh

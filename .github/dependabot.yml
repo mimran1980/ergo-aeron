@@ -1,0 +1,31 @@
+# One weekly pull request per ecosystem. No Cargo.lock is committed, so Cargo only raises a
+# requirement in a manifest when the newest release no longer satisfies it (a new major
+# version), leaving the lower bounds that CI's minimal-versions check verifies alone.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /tools/regen
+    schedule:
+      interval: weekly
+    groups:
+      docker:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directories:
+      - /
+      - /docker-samples/ticker-example
+    schedule:
+      interval: weekly
+    versioning-strategy: increase-if-necessary
+    groups:
+      cargo:
+        patterns: ["*"]

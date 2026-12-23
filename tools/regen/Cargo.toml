@@ -1,0 +1,13 @@
+[package]
+name = "ergo-aeron-regen"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Regenerates ergo-aeron-sys's checked-in bindings and header manifest, the Component modules that re-export them, and ergo-aeron's wrappers"
+
+[dependencies]
+bindgen = { workspace = true }
+ergo-aeron-code-gen = { workspace = true }
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
+syn = { workspace = true }

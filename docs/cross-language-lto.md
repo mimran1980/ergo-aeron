@@ -1,74 +1,84 @@
 # CPU targets and cross-language link-time optimisation
 
+> Read this page in the [book](https://mimran1980.github.io/ergo-aeron/docs/cross-language-lto.html).
+
+You need this page when you build the program that you deploy. The default build is right for development.
+
 ## CPU target
 
-A release build from source compiles the Aeron C code for the build machine's CPU
-with `-march=native`. Set `RUSTERON_C_MARCH` to a shared target, such as `x86-64-v3`,
-when binaries run on other machines. The `precompile` libraries target the
-architecture's baseline, `x86-64` or `armv8-a`. On the
-x86-64 VMs in [Tuning on x86-64 Linux](https://github.com/gsrxyz/rusteron/blob/main/docs/tuning_x86_64_linux.md), `-march=native` for the
-client's C code gave no consistent gain over `x86-64` or `x86-64-v3` on IPC.
+Prebuilt libraries run on [any supported CPU](../BUILD.md#supported-targets). To compile Aeron for the CPU that you
+deploy on, set `ERGO_AERON_SYS_C_MARCH` to a value such as `x86-64-v3`. This
+[builds from source](../BUILD.md#building-from-source). Every host that runs the program must support that CPU. Use
+`native` only if they are all like the build machine.
 
 <a id="cross-language-lto-linux"></a>
 
-## Cross-language LTO on Linux
+## Production CI on Linux
 
-A static build lets LLVM inline Aeron's C into its Rust callers. Small
-functions such as `aeron_buffer_claim_commit` and `aeron_publication_constants`
-inline at every call site. `offer`, `try_claim` and `poll` inline only when
-LLVM judges the call site hot and cheap enough, which depends on the caller.
-On an x86-64 Xeon VM they all stayed calls in one bench, while on an arm64 VM
-`poll` inlined. See [Cross-language LTO on x86-64](migrating_0.2_to_0.3.md#cross-language-lto-on-x86-64)
-and [BENCHMARKS.md](https://github.com/gsrxyz/rusteron/blob/main/BENCHMARKS.md#hot-paths-in-place-header-reads-and-cross-language-lto-2026-10-11)
-for the measurements. Enable cross-language LTO in the final binary. Rusteron's
-build settings do not apply to crates that depend on it.
+Cross-language link-time optimisation (LTO) lets the compiler put Aeron's C functions inside your Rust code, which
+removes the calls between them. [What each build gives you](../BUILD.md#what-each-build-gives-you) shows the effect
+for each call. ergo-aeron supports it only on Linux. You need CMake 3.30 or later, a C++ compiler and `make`, with
+Clang for C and lld for linking.
 
-1. Install clang, lld and llvm-ar with the same LLVM major version as rustc.
-   `rustc -vV` prints the LLVM version. For LLVM 22, [apt.llvm.org](https://apt.llvm.org) provides these commands:
-   `wget https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 22 && sudo apt install lld-22`.
-   Upgrade them together with Rust. rustc cannot read bitcode from another LLVM major,
-   and the build reports a version mismatch.
-2. Link Aeron statically and use fat LTO in the final binary's `Cargo.toml`:
+### 1. Install the tools
 
-   ```toml
-   [dependencies]
-   rusteron-client = { version = "0.3", features = ["static"] }
+Clang, the LLVM tools and lld must have the same LLVM major version as rustc. `rustc -vV` prints it. Check it again
+when you upgrade Rust. On Debian or Ubuntu with the [LLVM packages](https://apt.llvm.org/), for LLVM 22:
 
-   [profile.release]
-   lto = "fat"
-   codegen-units = 1
-   ```
+```bash
+sudo apt install clang-22 llvm-22 lld-22
+```
 
-3. Add the following to the final binary's `.cargo/config.toml`.
-   On Arm, use `aarch64-unknown-linux-gnu`:
+The build stops if Clang has another version. It does not check lld.
 
-   ```toml
-   [target.x86_64-unknown-linux-gnu]
-   linker = "clang-22"
-   rustflags = ["-Clinker-plugin-lto", "-Clink-arg=-fuse-ld=lld-22", "-Ctarget-cpu=native"]
+### 2. Turn on LTO in your program
 
-   [env]
-   CC = "clang-22"
-   ```
+Put this in the `Cargo.toml` at the root of your workspace:
 
-   `-Clinker-plugin-lto` makes Rusteron's build script compile Aeron C to LLVM bitcode
-   with `$CC` or `RUSTERON_CLANG`, for the CPU named by `-Ctarget-cpu`.
-   C and Rust must target the same CPU, or LLVM refuses to inline across them.
-   `CC` also applies to other C dependencies built by the `cc` crate.
-   C uses `-flto` to match `lto = "fat"`. With Rust `lto = "thin"`, set
-   `RUSTERON_C_LTO=thin`. Mixing fat Rust LTO with thin C LTO prevents cross-language inlining.
+```toml
+[profile.release]
+lto = "fat"
+codegen-units = 1
+```
 
-4. Check the build. It prints
-   `cross-language LTO: Aeron C compiled to bitcode by clang-22 (LLVM 22) with -flto` for each
-   Rusteron crate. Cargo shows build-script warnings only for path dependencies.
-   To confirm inlining, inspect the final binary's disassembly at the call sites you care about.
-   Larger functions such as `offer`, `offerv` and `try_claim` may stay as calls if
-   LLVM judges inlining too costly.
+### 3. Build
 
-   To see linker inlining decisions, add
-   `-Clink-arg=-Wl,--opt-remarks-filename,remarks.yaml` and
-   `-Clink-arg=-Wl,--opt-remarks-passes,inline`.
+Choose the CPU once, with `-Ctarget-cpu`. Leave `ERGO_AERON_SYS_C_MARCH` unset, so that the C code follows Rust. The
+build fails if the two differ.
 
-The `precompile` libraries contain native code rather than LLVM bitcode.
-They cannot use cross-language LTO, and the build reports a warning.
-Rusteron does not support cross-language LTO on macOS.
+```bash
+set -eu
+llvm=$(rustc -vV | awk -F'[ .]' '/^LLVM version:/ {print $3}')
+cpu=x86-64-v3
+export CC="clang-$llvm"
+export RUSTFLAGS="-Clinker-plugin-lto -Clinker=$CC -Clink-arg=-fuse-ld=lld-$llvm -Ctarget-cpu=$cpu"
+cargo build --release --locked
+```
+
+`-Clinker-plugin-lto` makes ergo-aeron build Aeron from source. Other C code in your build may also use `CC`. For
+thin LTO, set `lto = "thin"` in the profile and `ERGO_AERON_SYS_C_LTO=thin` in the environment.
+
+### 4. Check that it worked
+
+Look at your busiest loop in the final program, before you strip it:
+
+```bash
+objdump -dC target/release/my-app
+```
+
+Inside the loop, look for calls to functions such as `aeron_exclusive_publication_offer`. LLVM has a size limit for
+this, so `aeron_subscription_poll` stays a call even in a program with one polling loop.
+
+### 5. Raise the size limit
+
+To put `poll` inside your loop as well, raise LLVM's limit when you link. Add this to `RUSTFLAGS`:
+
+```text
+-Clink-arg=-Wl,-mllvm,-inline-threshold=3000,-mllvm,-locally-hot-callsite-threshold=3000
+```
+
+It makes the program larger. The code of our test program grew from 429 KB to 835 KB. Build again, look at the same
+loop, and measure latency under the same load.
+
+To see why LLVM kept a call, ask for its [remarks](https://llvm.org/docs/Remarks.html) with
+`-Clink-arg=-Wl,--opt-remarks-filename,remarks.yaml` and `-Clink-arg=-Wl,--opt-remarks-passes,inline`.

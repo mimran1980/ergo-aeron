@@ -1,0 +1,75 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dummy-example
+spec:
+  # A client that gives up exits with an error, and Kubernetes starts it again.
+  restartPolicy: OnFailure
+  terminationGracePeriodSeconds: 30
+  # With the container settings below, this meets the restricted Pod Security Standard.
+  # One non-root user for all three, so they can share files. fsGroup is for a persistent /archive.
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile: {type: RuntimeDefault}
+  # A native sidecar starts first and receives SIGTERM after the clients exit.
+  initContainers:
+    - name: aeron-media-driver
+      restartPolicy: Always
+      image: aeron-media-driver:latest
+      imagePullPolicy: IfNotPresent
+      securityContext: &restricted {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+      # Reserve whole CPUs. Include the driver's shared files as well as the 512 MiB Java heap.
+      resources:
+        requests: {cpu: "2", memory: 2Gi}
+        limits: {cpu: "2", memory: 2Gi}
+      volumeMounts:
+        - {name: shm, mountPath: /dev/shm}
+        - {name: archive, mountPath: /archive}
+      env:
+        - {name: AERON_DIR, value: /dev/shm/aeron}
+        - {name: AERON_PRE_TOUCH_MAPPED_MEMORY, value: "true"}
+        - {name: AERON_THREADING_MODE, value: SHARED}
+        - {name: AERON_ARCHIVE_THREADING_MODE, value: SHARED}
+        - {name: AERON_ARCHIVE_DIR, value: /archive}
+        - {name: AERON_ARCHIVE_CONTROL_CHANNEL, value: "aeron:udp?endpoint=localhost:8010"}
+        - {name: AERON_ARCHIVE_REPLICATION_CHANNEL, value: "aeron:udp?endpoint=localhost:0"}
+      # The clients start once the driver has its control file and the Archive its mark file.
+      startupProbe:
+        exec:
+          command: ["sh", "-c", "test -s /dev/shm/aeron/cnc.dat && test -s /archive/archive-mark.dat"]
+        periodSeconds: 2
+        failureThreshold: 30
+  containers:
+    - name: ticker-writer
+      image: ticker-example:latest
+      imagePullPolicy: IfNotPresent
+      securityContext: *restricted
+      args: ["ticker_writer"]
+      resources: &clientResources
+        requests: {cpu: "1", memory: 512Mi}
+        limits: {cpu: "1", memory: 512Mi}
+      volumeMounts: &clientMounts
+        - {name: shm, mountPath: /dev/shm}
+      # Both clients send control requests to the Archive. Port 0 gives each its own reply port.
+      env: &clientEnv
+        - {name: AERON_DIR, value: /dev/shm/aeron}
+        - {name: AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY, value: "true"}
+        - {name: AERON_ARCHIVE_CONTROL_CHANNEL, value: "aeron:udp?endpoint=localhost:8010"}
+        - {name: AERON_ARCHIVE_CONTROL_RESPONSE_CHANNEL, value: "aeron:udp?endpoint=localhost:0"}
+    - name: ticker-reader
+      image: ticker-example:latest
+      imagePullPolicy: IfNotPresent
+      securityContext: *restricted
+      args: ["ticker_reader"]
+      resources: *clientResources
+      volumeMounts: *clientMounts
+      env: *clientEnv
+  volumes:
+    # All three containers must map the same driver files. Only the Archive needs disk space.
+    - name: shm
+      emptyDir: {medium: Memory, sizeLimit: 1Gi}
+    - name: archive
+      emptyDir: {}

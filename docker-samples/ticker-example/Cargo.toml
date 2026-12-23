@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "ticker-example"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+websocket-lite = "0.5"
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+futures-util = "0.3"
+# Aeron C is built from the vendored source, so the Dockerfile can inline it into Rust with cross-language LTO
+ergo-aeron = { path = "../../ergo-aeron", features = ["archive"] }
+signal-hook = "0.4"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

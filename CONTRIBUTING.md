@@ -1,69 +1,54 @@
-# Contributing to rusteron
+# Contributing to ergo-aeron
 
-Submit bug fixes, documentation changes and new features through pull requests.
+Send bug fixes, documentation and features as pull requests. Report bugs and ask questions in
+[GitHub Issues](https://github.com/mimran1980/ergo-aeron/issues), with the steps to reproduce,
+the error messages and your configuration. Contributions to `ergo-aeron`, `ergo-aeron-sys` and
+`ergo-aeron-driver` are licensed under MIT or Apache-2.0, as those crates are.
 
-## Before you start
+## Pull requests
 
-- Run `cargo fmt --all`, `cargo clippy --all -- --deny warnings` and `cargo test` before submitting (CI enforces all three).
-- All contributions are dual-licensed under MIT and Apache-2.0.
+Fork the repository, clone your fork with `--recurse-submodules` and set it up as in
+[Working on this repository](BUILD.md#working-on-this-repository). Make the change on a branch,
+format it with `cargo fmt --all`, then run what CI runs:
 
-## Reporting issues
+```bash
+cargo fmt --all -- --check
+cargo clippy --all -- --deny warnings
+cargo test --workspace --all-targets
+cargo test --workspace --doc
+```
 
-Use [GitHub Issues](https://github.com/gsrxyz/rusteron/issues) to report bugs, request features, or ask questions. Include reproduction steps, error messages and the relevant configuration.
+`just test-fast` runs only the tests that start no Java Archive, and `just test` runs them all.
+Keep each pull request to one change, and add tests for a fix or a feature.
 
-## Pull request workflow
-
-1. Fork the repo and clone it with its Aeron submodules:
-   ```bash
-   git clone --recurse-submodules https://github.com/your-username/rusteron.git
-   cd rusteron
-   ```
-
-2. Create a new branch:
-
-   ```bash
-   git checkout -b your-branch-name
-   ```
-
-3. Make changes, run tests, and format:
-
-   ```bash
-   cargo fmt --all
-   cargo clippy --all -- --deny warnings
-   cargo test
-   ```
-
-4. Commit and push:
-
-   ```bash
-   git commit -m "Describe your change"
-   git push origin your-branch-name
-   ```
-
-5. Open a pull request on GitHub.
+Do not add runtime checks for a caller who misuses the API, because every correct caller pays for them: state the rule in the doc comment, or make the method `unsafe` with a `# Safety` section if an experienced developer could realistically hit it.
 
 ## Documentation
 
-To fix typos, clarify text or fill in missing details, open a PR. Documentation-only changes do not need new tests.
-CI compiles the client, Archive and migration guide examples against the
-generated libraries.
+Write docs and comments in plain English for a developer who is new to Aeron:
+
+- Say what to call and when, then why in a few words.
+- One API per sentence. A short list is easier to read than a long paragraph.
+- Use short sentences and everyday words.
+
+A documentation-only change needs no new test. The doc test run above compiles the README and
+API doc examples.
+
+The code samples in `docs/` come from `ergo-aeron/examples/`, `ergo-aeron/tests/book_snippets.rs`
+and `ergo-aeron-driver/src/bin/media_driver.rs`, so they are compiled and tested. The book pulls
+them in by name; GitHub shows only the include line. Run
+`cargo test -p ergo-aeron -p ergo-aeron-driver --tests --examples` to test them and
+`just book-build` to check the book and its links.
 
 ## Ownership and lifetime checks
 
-CI checks examples that must compile and examples that must fail to compile.
-These doctests cover borrowed lifetimes, clone restrictions, thread traits and
-native access that requires `unsafe`. Run them with:
+Doctests check code that must compile and code that must not: borrowed lifetimes, clone
+restrictions, thread traits and native access that requires `unsafe`. When a change should
+reject code that could cause undefined behaviour, add a doctest next to the API or in the
+component's `ownership_contracts.rs` (`ergo-aeron/src/{client,archive,media_driver}/`). Mark
+rejected code `compile_fail` and code that only needs to compile `no_run`. The doc test run
+above includes them.
 
-```bash
-cargo test -p rusteron-client -p rusteron-archive --features static --doc
-```
+## Releasing
 
-Add a doctest next to the affected API or in `src/ownership_contracts.rs` when a
-change should reject code that could cause undefined behaviour. Use `compile_fail`
-for rejected code and `no_run` for examples that only need to compile.
-
-## Code style and commit tips
-
-* Keep each pull request focused on one change.
-* Use clear commit messages (e.g. `"Fix: prevent panic on empty buffer"`).
-* Test coverage is expected for fixes or new features.
+Maintainers: see [RELEASING.md](https://github.com/mimran1980/ergo-aeron/blob/main/RELEASING.md).

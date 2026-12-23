@@ -1,42 +1,40 @@
 #!/usr/bin/env bash
 # Instrument Rust, its standard library, and the Aeron C libraries together.
 set -euo pipefail
+export ERGO_AERON_SYS_FROM_SOURCE=1
 
 export CC="${CC:-clang}"
 export CXX="${CXX:-clang++}"
 export RUSTC_BOOTSTRAP=1
 export RUSTFLAGS="${RUSTFLAGS:-} -Zsanitizer=thread"
-export RUSTERON_SANITIZE=thread
-export RUSTERON_BUILD_FROM_SOURCE=1
+export ERGO_AERON_SYS_SANITIZE=thread
 suppression_file="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/tsan.supp"
-export TSAN_OPTIONS="${TSAN_OPTIONS:+${TSAN_OPTIONS}:}halt_on_error=1:exitcode=66:suppressions=${suppression_file}"
+# abort_on_error=0: Apple platforms default to abort(), which would hide the exit code checked below
+export TSAN_OPTIONS="${TSAN_OPTIONS:+${TSAN_OPTIONS}:}halt_on_error=1:exitcode=66:abort_on_error=0:suppressions=${suppression_file}"
 export CARGO_INCREMENTAL=0
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-1}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target/tsan}"
-export AERON_DIR="${AERON_DIR:-${TMPDIR:-/tmp}/rusteron-tsan}"
+export AERON_DIR="${AERON_DIR:-${TMPDIR:-/tmp}/ergo-aeron-tsan}"
 target="$(rustc -vV | sed -n 's/^host: //p')"
 
-cargo test -Zbuild-std --target "$target" -p rusteron-media-driver --features static \
-    --lib extensions -- --test-threads=1 --skip panicking_extension_aborts
-cargo test -Zbuild-std --target "$target" -p rusteron-media-driver --features static \
-    --test driver_extensions --test thread_safety -- --test-threads=1
-cargo test -Zbuild-std --target "$target" -p rusteron-media-driver-links-test \
-    --features rusteron-media-driver/static --tests -- --test-threads=1
-# The skipped test deliberately leaves a conductor alive after a self-join fails.
-# Its ordinary run checks the leak fallback; TSan correctly reports a thread leak.
-cargo test -Zbuild-std --target "$target" -p rusteron-client --features static \
-    --test thread_safety --test edge_cases -- --test-threads=1 \
-    --skip releasing_the_last_client_from_its_own_error_callback_returns
-cargo test -Zbuild-std --target "$target" -p rusteron-archive --features static \
-    --test thread_safety --test lifecycle --test callback_ownership \
-    --test recording_position --test soundness_regression -- --test-threads=1
+tsan=(cargo test -Zbuild-std --target "$target")
+
+# Compile contracts for Send, Sync and Clone. The driver lifecycle runs separately.
+"${tsan[@]}" -p ergo-aeron --test media_driver_thread_safety --no-run
+bash scripts/require-tests.sh "${tsan[@]}" -p ergo-aeron --lib extensions -- --skip panicking_extension_aborts --test-threads=1
+bash scripts/require-tests.sh "${tsan[@]}" -p ergo-aeron --lib an_embedded_driver_stopped_right_after_launch_joins_cleanly -- --test-threads=1
+"${tsan[@]}" -p ergo-aeron-sys-links-test --tests -- --test-threads=1
+for name in driver_extensions client_thread_safety edge_cases archive_thread_safety lifecycle \
+            callback_ownership recording_position soundness_regression; do
+    "${tsan[@]}" -p ergo-aeron --test "$name" -- --test-threads=1
+done
 
 # A passing suite means little if its native code was not instrumented, or if a
 # suppression hid callback races. Require a report for each deliberate defect.
 negative_log="$(mktemp)"
 trap 'rm -f "$negative_log"' EXIT
 for control in native_race_is_detected rust_callback_race_is_detected; do
-    if cargo test -Zbuild-std --target "$target" -p rusteron-media-driver --features static \
+    if cargo test -Zbuild-std --target "$target" -p ergo-aeron \
         --test tsan_detection -- --ignored --exact "$control" > "$negative_log" 2>&1; then
         cat "$negative_log"
         echo "TSan did not reject $control" >&2

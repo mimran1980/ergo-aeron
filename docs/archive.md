@@ -1,0 +1,142 @@
+# Archive
+
+> The code samples come from tested source files. GitHub shows them as include lines, so read this page in the [book](https://mimran1980.github.io/ergo-aeron/docs/archive.html).
+
+The Aeron Archive is a server that records streams to disk and replays them. A **recording** is one session
+of a stream, saved to disk. It has a **recording ID**. A message keeps its **position** in the recording, so you
+can start a replay at a position that `offer` or `header.position()` gave you. That is the end of the message, so the
+replay starts with the next one.
+
+Requests to the Archive wait for its answer. Make them on a thread that may wait, not on your trading thread.
+A replay is a subscription like any other, so you can poll it on the trading thread. See
+[what each call costs](archive-guide.md#what-each-call-costs).
+
+Add the `archive` feature in `Cargo.toml`. Keep `media-driver` if you also run a driver inside your program:
+
+```toml
+[dependencies]
+ergo-aeron = { version = "0.1", features = ["archive", "media-driver"] }
+```
+
+## Run an Archive for development
+
+The server is a Java program that brings its own media driver, so stop your `aeronmd` first. You need Java 17 or later and
+[`aeron-all-1.54.4.jar`](https://repo1.maven.org/maven2/io/aeron/aeron-all/1.54.4/) from Maven Central.
+
+```sh
+java --add-opens java.base/jdk.internal.misc=ALL-UNNAMED -cp aeron-all-1.54.4.jar \
+  "-Daeron.dir=${AERON_DIR:-/dev/shm/aeron-$(id -un)}" \
+  '-Daeron.archive.control.channel=aeron:udp?endpoint=localhost:8010' \
+  '-Daeron.archive.replication.channel=aeron:udp?endpoint=localhost:0' \
+  io.aeron.archive.ArchivingMediaDriver
+```
+
+- `aeron.dir` is the driver's directory. Java does not read `AERON_DIR`, so this line passes it on. On macOS, set
+  `AERON_DIR` first.
+- The **control channel** is where the Archive listens for requests. The **replication channel** receives recordings
+  from another Archive. The server needs both, even if you never copy one.
+- It saves recordings in `aeron-archive` under the current directory. `-Daeron.archive.dir` changes that. Keep
+  recordings out of the driver directory, because a driver can delete that when it restarts.
+- **Do not publish on stream 10 of `aeron:ipc` beside an Archive.** The Archive reads its own commands there, and
+  each of your messages gives it an error. Its other default streams are 20 and 30.
+
+In tests, start the same server from Rust. Set `ERGO_AERON_ARCHIVE_JAR` to the path of the jar. The helper makes
+a new directory inside each of the first two paths, and removes them when `process` drops.
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/record_and_replay.rs:start_archive}}
+```
+
+This server's client and image timeouts are 60 seconds, so it notices a lost client late. To see the events of its driver
+and Archive, run the test with `JAVA_TOOL_OPTIONS="-Daeron.event.log=admin -Daeron.event.archive.log=all"`.
+
+## Connect
+
+Your client needs a media driver on its own host. Here it shares the driver that the `java` command started:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/archive_connect.rs:connect_archive}}
+```
+
+- The request channel is the Archive's address. The response channel is an address of your host that the Archive can
+  reach. With port 0, the system chooses a free port.
+- After a [reconnect](client-guide.md#driver-failure-and-reconnecting), call `context.set_aeron(&client)?` with
+  the new client before you connect to the Archive again.
+- If the server checks credentials, declare the context with `let mut` and call `context.set_credentials(bytes)`.
+
+## Record and replay a stream
+
+These steps are the [record_and_replay example](../ergo-aeron/examples/record_and_replay.rs). In a checkout, run it with
+`ERGO_AERON_SYS_FROM_SOURCE=1 cargo run -p ergo-aeron --release --example record_and_replay`.
+
+### 1. Record
+
+Ask the Archive to record a stream, then publish on it. The `offer` helper
+[retries as shown before](client.md#publish-message).
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/record_and_replay.rs:record}}
+```
+
+- Start the recording first. The Archive records from the moment that it joins the stream.
+- With `AutoStop::Enabled`, the Archive stops when the first publication that it records has closed, **even if others
+  still send on the stream**. For several publishers use `Disabled`, and pass the ID that `start_recording` returned
+  to `stop_recording_subscription`.
+- `SourceLocation::Local` is for a publication on the Archive's own driver. For a stream from another host, use
+  `Remote`. The Archive joins that one over the network, and another receiver can be faster. So wait until the
+  [recording exists](archive-guide.md#waiting-for-a-recording) before you send.
+- **For a local UDP stream, also run a receiver.** The Archive reads the publisher's log directly then, which by default
+  does not count as a subscriber. Without a receiver, `offer` returns `NotConnected`. To publish without one, add
+  `ssc=true` to the publication's channel.
+
+### 2. Wait for the Archive
+
+`offer` returns before the Archive has the message. Wait until the recording has reached the position that your last
+`offer` returned:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/record_and_replay.rs:recording_progress}}
+```
+
+Save the recording ID that this returns. You need it for the replay. The message is now in the Archive's file. A power
+failure can still lose it, unless you [make each write wait for the disk](client-guide.md#resume-without-losing-messages).
+
+### 3. Replay
+
+Replay to another stream ID. On the original one, the recorder and the live subscribers would get the old
+messages again.
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/record_and_replay.rs:replay}}
+```
+
+- `start_replay` returns a `ReplaySessionId`. Its `image_session_id()` goes into the channel, so that you receive this
+  replay only. `stop_replay` takes the whole ID.
+- A poll can return 0 before the replay is complete. Stop at the number of messages that you expect, or when
+  `header.position()` reaches what the last `offer` returned. Set a deadline. A recording can end in padding, which
+  gives you no message: to read up to its stop position, compare that with the image's `position()`.
+- To start part-way, pass a saved position to `.position(..)`. [Replay limits](archive-guide.md#replay-limits) set the
+  end.
+
+## Follow a recording into live messages
+
+A consumer that joins late, or that restarts, reads the recording first and then the live stream. Use a
+[persistent subscription](archive-guide.md#persistent-subscriptions). It does the switch for you, without a
+missing or repeated message. **Set its `start_position`**: the default is live messages only. If it loses the live
+stream later, messages can come twice or, rarely, get lost, so put a sequence number in each one. An [Archive
+crash](archive-guide.md#after-a-crash-of-the-archive-or-its-driver) needs more care.
+
+## When a request takes too long
+
+By default, a request fails after 10 seconds without an answer. Change that with `context.set_message_timeout(duration)`
+or `AERON_ARCHIVE_MESSAGE_TIMEOUT=10s`. The Archive may still have done what you asked, so
+[check before you ask again](archive-guide.md#when-the-archive-goes-away).
+
+## More examples
+
+| Example | Shows |
+| --- | --- |
+| [reconnect](../ergo-aeron/examples/reconnect.rs) | A crash of the driver and the Archive, with no message lost |
+| [recording_replication](../ergo-aeron/examples/recording_replication.rs) | A copy of a recording on a second Archive |
+| [recording_throughput](../ergo-aeron/examples/recording_throughput.rs) | How fast your disk records |
+| [archive_error_handling](../ergo-aeron/examples/archive_error_handling.rs) | Errors, signals and a restarted Archive |

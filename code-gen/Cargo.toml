@@ -1,0 +1,30 @@
+[package]
+name = "ergo-aeron-code-gen"
+version = "0.1.0+aeron.1.54.4"
+edition = "2024"
+publish = false
+
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mimran1980/ergo-aeron"
+homepage = "https://github.com/mimran1980/ergo-aeron"
+readme = "README.md"
+description = "Generates fast, idiomatic Rust wrappers and bindings for the Aeron C API."
+
+[dependencies]
+itertools     = { workspace = true }
+log           = { workspace = true }
+prettyplease  = { workspace = true }
+proc-macro2   = { workspace = true }
+quote         = { workspace = true }
+regex         = { workspace = true }
+syn           = { workspace = true }
+
+[dev-dependencies]
+trybuild      = "1.0"
+
+[features]
+default        = []
+backtrace      = []     # logs the backtrace on each AeronCError
+extra-logging  = []
+log-c-bindings = []     # The standalone trybuild wrappers use the same feature as ergo-aeron.
+strict-lifecycle = []   # Panic when an owned resource drops without close. Detects leaked C resources in tests.

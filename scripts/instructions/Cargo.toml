@@ -1,0 +1,11 @@
+[package]
+name = "instructions"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+# Cargo's own release profile, as an application has it
+[dependencies]
+ergo-aeron = { path = "../../ergo-aeron", features = ["media-driver"] }

@@ -1,0 +1,29 @@
+# Allowlist: only what the compat build reads
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+# included by ergo-aeron's docs, through symlinks
+!README.md
+!docs
+!ergo-aeron
+!ergo-aeron-sys
+!ergo-aeron-sys-*
+ergo-aeron-sys-*/lib
+ergo-aeron-sys-*/include
+!ergo-aeron-src/Cargo.toml
+!ergo-aeron-src/src
+!ergo-aeron-src/aeron
+!code-gen
+!tools
+!docker-samples/compat
+
+# Left out even inside the allowed directories: Git data, build output, secrets
+**/.git
+**/target
+# checked-in per-target wrappers, not build output
+!ergo-aeron/src/generated/target
+**/.env*
+**/*.pem
+**/*.key
+**/id_*

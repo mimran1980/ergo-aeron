@@ -1,0 +1,24 @@
+# `cargo nextest run` (profile `ci`, `just test-nextest`) for the lib, integration and example tests, with per-test
+# timings. CI runs `cargo test`. Doc tests and benches stay on `cargo test`: nextest runs neither.
+
+# nextest runs every test in its own process. The `#[serial]` tests are ordered by a lock inside one process,
+# so across processes it orders nothing, and they share a media driver directory, UDP ports and the Java Archive.
+# These tests therefore run one at a time, as they do under cargo test. The `#[file_serial]` ones lock across processes.
+[test-groups]
+aeron = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(ergo-aeron) | package(ergo-aeron-driver) | package(ergo-aeron-sys)'
+test-group = 'aeron'
+
+[profile.default]
+# A test that hangs (a lost driver, a stuck Archive) is killed after 10 minutes with its output, not at the job's timeout.
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[profile.ci]
+# Report every failure of the run, not only the first
+fail-fast = false
+
+[profile.ci.junit]
+# scripts/nextest-timings.sh lists the slowest tests from this file
+path = "junit.xml"

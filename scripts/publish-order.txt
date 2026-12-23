@@ -1,0 +1,10 @@
+# The crates published to crates.io, one per line, each after the crates it depends on (build and
+# dev dependencies included).
+ergo-aeron-src
+ergo-aeron-sys-aarch64-apple-darwin
+ergo-aeron-sys-aarch64-unknown-linux-gnu
+ergo-aeron-sys-x86_64-unknown-linux-gnu
+ergo-aeron-sys-x86_64-unknown-linux-musl
+ergo-aeron-sys
+ergo-aeron
+ergo-aeron-driver

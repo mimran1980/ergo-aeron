@@ -1,70 +1,62 @@
-# Media Driver configuration and back-pressure guide
+# Threads, buffers and back pressure
 
-Aeron uses a Media Driver to handle UDP and IPC transport. Low-latency performance
-depends on configuring the Media Driver and handling back-pressure correctly.
-Configure its threads and buffers for your workload, and retry publication offers
-when subscribers apply back-pressure.
+> Read this page in the [book](https://mimran1980.github.io/ergo-aeron/docs/media_driver_configuration_and_backpressure_guide.html).
 
----
+Set these options on the `AeronDriverContext` of a driver in your own program. For `aeronmd`, use the
+[environment variable or property](media-driver.md#the-aeronmd-and-media_driver-programs) of the same name. Aeron's [best
+practices](https://github.com/aeron-io/aeron/wiki/Best-Practices-Guide) say more about windows and socket buffers.
 
-## Official Aeron documentation
-For tuning guides, system properties, and thread models:
-- [Aeron Wiki: Configuration Options](https://github.com/aeron-io/aeron/wiki/Configuration-Options)
-- [Aeron Wiki: Monitoring and Debugging](https://github.com/aeron-io/aeron/wiki/Monitoring-and-Debugging)
-- [Aeron Wiki: Performance Tuning](https://github.com/aeron-io/aeron/wiki/Performance-Tuning)
-- [Aeron Media Driver guide](https://aeron.io/docs/aeron/media-driver/)
-- [Aeron documentation](https://aeron.io/docs/)
+## Choose the threads
 
----
+The driver has four tasks. The conductor manages streams, the sender and the receiver move UDP packets, and the
+native resource agent resolves names and creates files. `set_threading_mode` gives them threads:
 
-## Rust configuration and tuning snippets
+| `AeronThreadingMode` | Who does the work |
+| --- | --- |
+| `Dedicated` (default) | Each task has a thread. Best when the sender and receiver have cores of their own |
+| `SharedNetwork` | The sender and receiver share one thread. The other two have their own |
+| `Shared` | One thread does everything. Good for tests and for hosts with few cores |
+| `Invoker` | No thread. You run the driver's loop [on your own thread](media-driver.md#run-the-driver-on-your-own-thread) |
 
-### 1. Launching an embedded C Media Driver
+IPC messages do not pass through any of these threads. Publisher and subscriber share the log directly.
 
-Use `rusteron-media-driver` to run the C Media Driver in your Rust process:
+## Choose the buffers
 
-```rust,no_run
-use rusteron_media_driver::bindings::aeron_threading_mode_t;
-use rusteron_media_driver::{AeronDriver, AeronDriverContext};
+Each [session](client.md) has a log in shared memory. A log has three equal parts, called terms. A longer term lets a publisher
+go further ahead of a slow reader, and uses more memory.
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let ctx = AeronDriverContext::new()?;
+| Setting | For | Default term | Memory for each log |
+| --- | --- | --- | --- |
+| `set_term_buffer_length` | UDP | 16 MiB | 48 MiB |
+| `set_ipc_term_buffer_length` | IPC | 64 MiB | 192 MiB |
 
-    // DEDICATED is the default. Conductor, sender, receiver and native resource
-    // agent have separate threads. SHARED runs those agents on one thread
-    ctx.set_threading_mode(aeron_threading_mode_t::AERON_THREADING_MODE_SHARED)?;
-    ctx.set_dir(c"/tmp/aeron-rust")?;
-    ctx.set_term_buffer_length(16 * 1024 * 1024)?;
+- To change one stream only, put `term-length=4m` in its channel. The length is a power of two from 64 KiB to 1 GiB.
+- By default, a page of the log uses memory only once it has been used. The driver still refuses a stream when the disk or
+  shared memory has no room for the whole log.
+- A log has 4 KiB more for its own data, rounded up to the [page size](hugepages.md).
 
-    // runs the driver's duty cycle on a background thread; stops and joins on drop
-    let _driver = AeronDriver::launch_embedded_guard(ctx, false);
+### Touch the memory before you need it
 
-    // application logic here; clients connect with Aeron::connect_dir("/tmp/aeron-rust")
-    Ok(())
-}
-```
+The first use of each page of a log costs a page fault, so the first messages on a new stream take longer. To pay
+that cost at the start instead:
 
-For tests, `rusteron_media_driver::testing::EmbeddedDriver::launch_with(|ctx| { ctx.set_threading_mode(..)?; Ok(()) })` also picks a unique directory.
+- On the driver, call `set_term_buffer_sparse_file(false)`, or set `AERON_TERM_BUFFER_SPARSE_FILE=false`.
+- On each client, call `set_pre_touch_mapped_memory(true)`, or set `AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY=true`.
 
-### 2. Handling publication back-pressure (`BACK_PRESSURED`)
+**All the memory is then used at once.** Adding an IPC stream took 83 ms and 192 MiB with the default terms, and
+5 ms and 12 MiB with `term-length=4m`. Without pre-touch it took 1 ms (x86-64, AWS `c6i.4xlarge`).
 
-`offer` returns `Err(AeronOfferError::BackPressured)` when the publication has reached its publisher limit, because the slowest subscriber (or the sender's flow control) has not consumed enough of the term buffer. `is_retryable()` is true for it, for `AdminAction` (term rotation) and for `NotConnected`; the other errors are fatal. Idle and retry until your deadline:
+## Back pressure
 
-```rust,no_run
-use rusteron_client::{AeronPublication, BackoffIdleStrategy, IdleStrategy};
-use std::time::{Duration, Instant};
+`offer` returns `BackPressured` when the publisher is too far ahead of its readers. The limit is half a term, or
+less if you set a smaller window.
 
-fn publish_message(publication: &AeronPublication, data: &[u8]) -> Result<i64, Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    // pick the idle by latency budget: BusySpinIdleStrategy, YieldingIdleStrategy, BackoffIdleStrategy, ...
-    let mut idle = BackoffIdleStrategy::new();
-    loop {
-        match publication.offer(data) {
-            Ok(position) => return Ok(position),
-            Err(e) if e.is_retryable() && Instant::now() < deadline => idle.idle(0),
-            // a fatal error, or still not accepted at the deadline
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-```
+- **IPC.** The slowest subscriber sets the limit. One that stops polling stops the publisher too.
+- **UDP.** The windows that the receivers report set the limit, and so does a local reader of the log, such as an Archive.
+  The default window is small for a busy stream, so [raise it](tuning_x86_64_linux.md#udp).
+
+[Retry until your deadline](client.md#send). If back pressure stays, find the slow reader with
+[`aeron-stat`](media-driver.md#read-driver-statistics): compare the publisher's position with each subscriber's. A
+longer term helps with short pauses, not with a reader that is always slower.
+
+To let Aeron drop a slow subscriber instead, add `tether=false` to that subscriber's channel. It then loses messages.

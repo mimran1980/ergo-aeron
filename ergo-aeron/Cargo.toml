@@ -1,0 +1,177 @@
+[package]
+name = "ergo-aeron"
+version = "0.1.0+aeron.1.54.4"
+authors.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mimran1980/ergo-aeron"
+homepage.workspace = true
+readme = "README.md"
+description = "Fast, idiomatic Rust API over Aeron's C client, Archive client and media driver"
+keywords = ["aeron", "low-latency", "messaging", "aeron-archive", "media-driver"]
+categories = ["network-programming"]
+
+[dependencies]
+ergo-aeron-sys = { workspace = true }
+ctrlc      = { workspace = true, optional = true }
+log        = { workspace = true }
+regex      = { workspace = true, optional = true }
+
+[dev-dependencies]
+cc                = "1"
+core_affinity     = "0.8"   # the book shows how to pin threads with it
+ctrlc             = { workspace = true, features = ["termination"] }   # and how to stop on SIGTERM
+criterion         = { workspace = true }
+# Include the targeted loss tests in a plain `cargo test`.
+ergo-aeron        = { path = ".", features = ["archive", "media-driver", "test-loss"] }
+hdrhistogram      = { workspace = true }
+proptest          = { workspace = true }
+ergo-aeron-code-gen = { workspace = true }
+serial_test       = { workspace = true }
+
+[features]
+test-loss        = ["media-driver", "ergo-aeron-sys/test-loss"]   # Targeted packet loss for driver tests
+default          = ["client"]
+vendored         = ["ergo-aeron-sys/vendored"]   # Compile the bundled Aeron source
+client           = ["ergo-aeron-sys/client"]   # The Aeron client; every other component builds on it
+archive          = ["client", "ergo-aeron-sys/archive"]   # The Aeron Archive client
+media-driver     = ["client", "ergo-aeron-sys/media-driver"]   # The Aeron media driver, embedded; the standalone programs are in ergo-aeron-driver
+backtrace        = ["dep:regex"]   # Logs a backtrace for each AeronCError made from a bare code, not for those that copy C's message
+strict-lifecycle = []   # Panic on Drop-time lifecycle leaks in tests
+# Cost: a debug log call for most callbacks, including one for every fragment or message delivered.
+extra-logging    = []   # Logs when resources are created and destroyed
+# Cost: a log call for those callbacks and for most Aeron calls: polls, `offerv` and finished claims, but not
+# plain offers. When the log level lets a record through, it formats the arguments into new strings.
+log-c-bindings   = []   # Logs most generated calls with arguments and return values, but few hand-written ones
+examples         = ["dep:ctrlc"]   # Required to build the bundled examples
+
+# The targets of ergo-aeron-sys: docs.rs's other default targets have no bindings
+[package.metadata.docs.rs]
+features = ["archive", "media-driver", "test-loss"]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+]
+
+[[bench]]
+name    = "ping_pong"
+harness = false
+
+[[bench]]
+name    = "ping_pong_ipc"
+harness = false
+
+[[bench]]
+name    = "offer_claim_poll"
+harness = false
+
+[[bench]]
+name    = "offer_poll_ipc"
+harness = false
+
+[[bench]]
+name    = "hot_path"
+harness = false
+
+[[bench]]
+name    = "callback_overhead"
+harness = false
+
+[[bench]]
+name    = "extension_trampolines"
+harness = false
+
+[[example]]
+name              = "basic_publisher"
+path              = "examples/basic_publisher.rs"
+required-features = ["examples"]
+
+[[example]]
+name              = "basic_subscriber"
+path              = "examples/basic_subscriber.rs"
+required-features = ["examples"]
+
+[[example]]
+name              = "embedded_ping_pong"
+path              = "examples/embedded_ping_pong.rs"
+required-features = ["examples"]
+
+[[example]]
+name              = "hugepages"
+path              = "examples/hugepages.rs"
+required-features = ["media-driver"]
+
+[[example]]
+name              = "aeron_ping_pong"
+path              = "examples/aeron_ping_pong.rs"
+required-features = ["examples"]
+
+[[example]]
+name              = "embedded_exclusive_ipc_throughput"
+path              = "examples/embedded_exclusive_ipc_throughput.rs"
+required-features = ["examples"]
+
+[[example]]
+name              = "streaming_rate"
+path              = "examples/streaming_rate.rs"
+required-features = ["examples"]
+
+[[example]]
+name              = "non_blocking_publisher"
+path              = "examples/non_blocking_publisher.rs"
+required-features = ["examples"]
+
+[[example]]
+name = "bounded_flow_control"
+path = "examples/extensions/bounded_flow_control.rs"
+
+[[example]]
+name = "burst_loss"
+path = "examples/extensions/burst_loss.rs"
+
+[[example]]
+name = "congestion_control"
+path = "examples/extensions/congestion_control.rs"
+
+[[example]]
+name = "duty_cycle_tracker"
+path = "examples/extensions/duty_cycle_tracker.rs"
+
+[[example]]
+name = "flow_control"
+path = "examples/extensions/flow_control.rs"
+
+[[example]]
+name = "idle_strategy"
+path = "examples/extensions/idle_strategy.rs"
+
+[[example]]
+name = "incoming_interceptor"
+path = "examples/extensions/incoming_interceptor.rs"
+
+[[example]]
+name = "name_resolver"
+path = "examples/extensions/name_resolver.rs"
+
+[[example]]
+name = "native_transport"
+path = "examples/extensions/native_transport.rs"
+
+[[example]]
+name = "native_transport_owned"
+path = "examples/extensions/native_transport_owned.rs"
+
+[[example]]
+name = "outgoing_interceptor"
+path = "examples/extensions/outgoing_interceptor.rs"
+
+[[example]]
+name = "packet_loss"
+path = "examples/extensions/packet_loss.rs"
+
+[[example]]
+name = "port_manager"
+path = "examples/extensions/port_manager.rs"

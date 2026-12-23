@@ -1,94 +1,89 @@
 # Driver extensions
 
-Typed Rust hooks for the embedded media driver. One runnable file per extension is in
-[`examples/extensions`](../rusteron-media-driver/examples/extensions/README.md).
+> The code samples come from tested source files. GitHub shows them as include lines, so read this page in the [book](https://mimran1980.github.io/ergo-aeron/docs/driver-extensions.html).
 
-## Rules
+An extension is your own Rust code inside the media driver, for example to decide how fast a sender may go.
+Most programs need none.
 
-- Install extensions before `AeronDriver::new`. Setters fail after that.
-- A panic in a callback aborts the process.
-- The adapters add no allocation, lock or dynamic dispatch. Your callback's own cost
-  still applies.
-- Mutable state must be `Send`. `Shared` state must be `Send + Sync`.
-- State drops when Aeron closes the instance, which can be during driver shutdown.
-- Errors carry only the code. Call `capture_errmsg()` straight away for the text.
-- `start(false)` runs every agent on native threads. `start(true)` leaves the main agent
-  on the calling thread through `main_do_work` and `main_idle_strategy`. Other agents still
-  use native threads in dedicated and shared-network modes. INVOKER mode requires `start(true)`.
-- Call `start` once: a second call returns an error. After `start(true)`, call
-  `main_do_work` and `main_idle_strategy` only from the thread that runs the main loop.
-  After `start(false)`, do not call them: Aeron's own conductor thread runs the duty cycle.
-  They are safe to call and add no check on the hot path, so this is a usage contract.
-  Do not call them from an extension or callback that the main loop itself runs.
+1. Enable the `media-driver` feature and start from an [example](../ergo-aeron/examples/extensions/README.md). There
+   is one for each kind of extension.
+2. Install it on the `AeronDriverContext` before you create the driver. For a driver in its own process, put it in a
+   copy of [media_driver](media-driver.md#add-rust-extensions-to-the-program).
 
-## Extensions
+Your code runs on the thread of one of the driver's [four
+tasks](media_driver_configuration_and_backpressure_guide.md#choose-the-threads).
 
-| Extension | Install with | Runs on |
-|---|---|---|
-| Flow control | `set_unicast_flow_control::<T>`, `set_multicast_flow_control::<T>` | Sender |
-| Congestion control | `set_congestion_control::<T>` | Receiver and conductor |
-| Interceptor | `add_outgoing_interceptor::<T>`, `add_incoming_interceptor::<T>` | Its data-path agent |
-| Name resolver | `set_name_resolver_fn`, `set_name_resolver::<T>` | Native resource agent |
-| Idle strategy | `set_idle_strategy(role, ..)` | Its agent |
-| Duty-cycle tracker | `add_duty_cycle_tracker(role, ..)` | Its agent |
-| Port manager | `set_port_manager(role, ..)` | Conductor |
-| Native transport | `unsafe from_callbacks`, then `set_native_transport_bindings` | Sender, receiver or resolver |
+- **A slow extension delays every stream on its thread.** Do not block, allocate or log while you handle a packet.
+- **A panic in an extension aborts the process.**
+- The call into your extension adds no lock, allocation or dynamic dispatch.
 
-## Notes
+## Kinds of extension
 
-- Custom multicast flow control needs channels without `fc=`, which takes priority.
-- Interceptors see plaintext and run inside environment-loaded ones such as ATS.
-- A native transport still runs interceptors. A custom receive function must call the supplied callback.
+| You want to | Install with | It runs on |
+| --- | --- | --- |
+| Limit a sender with one receiver (flow control) | `set_unicast_flow_control::<T>` | Sender and conductor |
+| Limit a sender with several receivers | `set_multicast_flow_control::<T>` | Sender and conductor |
+| Set how much a receiver asks for (congestion control) | `set_congestion_control::<T>` | Receiver and conductor |
+| See or drop outgoing packets | `add_outgoing_interceptor::<T>` | The sending task |
+| See or drop incoming packets | `add_incoming_interceptor::<T>` | The receiving task |
+| Resolve host names | `set_name_resolver_fn`, or `set_native_name_resolver` for one of Aeron's | Native resource agent |
+| Decide how a driver thread waits | [`with_idle_strategies`](#idle-strategies) | That thread |
+| Measure how long each pass takes | `add_duty_cycle_tracker` | That thread |
+| Choose UDP ports | `set_port_manager` | Conductor. The thread that closes the driver can also release ports |
+| Replace the UDP code | [`set_native_transport_bindings`](#native-transports) | Sender, receiver and conductor |
+
+- Multicast flow control also covers [several destinations](mdc_mds_guide.md). A channel with `fc=` in it uses the
+  strategy that `fc=` names, not yours.
+- `add_duty_cycle_tracker` keeps Aeron's own tracker, so its counters go on. `set_duty_cycle_tracker` replaces it.
+
+## State and errors
+
+- State that one task owns must be `Send`. State that several tasks share must be `Send + Sync`.
+- Your state is dropped when the driver closes, or later if you still hold a clone of its context.
+- An error from an extension setter has the code and the kind, without Aeron's text. Call
+  `error.capture_errmsg()` straight away for the text. The next Aeron call can overwrite it.
 
 ## Idle strategies
 
-Set `const BUSY_SPIN: bool = true` on an `IdleStrategy` that never sleeps, yields or
-parks. The driver then reports the strategy as `rusteron-spin` instead of `rusteron`.
-Closures always report `rusteron`. See the
-[idle strategy example](../rusteron-media-driver/examples/extensions/idle_strategy.rs).
+Pass a closure, a type that implements `extensions::IdleStrategy`, or one of
+[Aeron's strategies](media-driver.md#idle-strategies). Choose a role that your threading mode uses.
 
-## Duty-cycle trackers
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:shared_idle_strategy}}
+```
 
-`add_duty_cycle_tracker` runs the existing tracker first, so Aeron's max-cycle-time
-and stall counters keep updating. Added trackers run in the order you add them.
-`set_duty_cycle_tracker` replaces the chain, and the built-in counters stop unless
-your tracker updates them. The
-[duty-cycle example](../rusteron-media-driver/examples/extensions/duty_cycle_tracker.rs)
-uses `set_duty_cycle_tracker`.
+It gets the work count after every pass. Start again from the shortest wait when the count is above 0. If a type never
+sleeps, set `const BUSY_SPIN: bool = true` on it, and `context.busy_spins(role)` returns true.
 
-## Loss testing
+## Interceptors
 
-Copy the example interceptors into your own tests:
+An interceptor borrows a packet for one call. Copy what you keep.
 
-- `SeededLoss` drops every Nth outgoing batch after a seeded offset.
-- `GilbertElliottLoss` applies seeded two-state burst loss.
-- `DestinationLoss` limits another loss model to one destination address and port.
+- On send, it gets a batch of packets, and a drop discards the whole batch. It runs before the interceptors that
+  Aeron loads from the environment.
+- On receive, it gets one packet at a time, after those interceptors.
 
-They do not allocate per packet. They drop batches, and one batch can hold several
-datagrams. See [packet loss](../rusteron-media-driver/examples/extensions/packet_loss.rs)
-and [burst loss](../rusteron-media-driver/examples/extensions/burst_loss.rs).
-
-Interceptors borrow the packet for the call only, so they cannot delay or reorder
-packets. To do that, write a native transport with its own queue.
+To test your application under loss, see [packet_loss](../ergo-aeron/examples/extensions/packet_loss.rs) and
+[burst_loss](../ergo-aeron/examples/extensions/burst_loss.rs). The same seed makes the same decisions, but Aeron can
+group the packets differently in each run. To drop chosen messages, use [the test-loss
+feature](media-driver.md#test-packet-loss).
 
 ## Native transports
 
-`NativeTransportBindings::from_callbacks(table, keepalive)` keeps `keepalive` until
-the driver context closes. Make it a guard whose `Drop` shuts down your C runtime.
-Stop and join all agents before the context closes. See the
-[owned runtime example](../rusteron-media-driver/examples/extensions/native_transport_owned.rs).
+A native transport replaces the driver's UDP code with a [table of C
+functions](media-driver.md#custom-udp-transports-in-c). Start from Aeron's own table,
+`NativeTransportBindings::udp().callbacks()`, and replace what you need.
+`NativeTransportBindings::from_callbacks(table, keepalive)` is **`unsafe`**. It checks nothing, so these rules are
+yours:
 
-Outgoing interceptors run before your send callback. Incoming interceptors run when
-your transport calls the supplied receive callback. Flow control still runs in the
-driver.
+- Set every function, and the name and type in the table.
+- Match Aeron's C signatures and data layouts. Stay inside the buffers and fill in every output.
+- The sender and the receiver can call the table at the same time. Synchronise what they share.
+- Release your resources if a setup call fails. Never let a panic leave a callback.
+- If you call Aeron's own poller, keep the `poller.bindings_clientd` that it was given.
+- Give each packet to the receive callback that you were passed. Otherwise incoming interceptors do not run.
+- The library, the functions and their state must outlive the driver and the last clone of its context. `keepalive` is
+  dropped when that context closes, so put the shutdown of your C code in its `Drop`.
 
-## Tests
-
-```sh
-cargo test -p rusteron-media-driver --features static --lib extensions
-cargo test -p rusteron-media-driver --features static --examples
-cargo test -p rusteron-media-driver --features static --test driver_extensions
-cargo test -p rusteron-media-driver-links-test --features rusteron-media-driver/static
-```
-
-`just test-tsan` runs the ThreadSanitizer checks on Linux. See [thread safety](thread-safety.md#threadsanitizer).
+Install it with `context.set_native_transport_bindings(TransportRole::Data, bindings)`. The
+[owned runtime example](../ergo-aeron/examples/extensions/native_transport_owned.rs) shows the whole order.

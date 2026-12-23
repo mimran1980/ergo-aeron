@@ -1,0 +1,7 @@
+# Undefined behaviour inside Aeron's C code that our tests reach. Each line allows one check in one file.
+
+# The term ID wraps past i32::MAX by design (aeron_exclusive_publication.h:86), covered by tests/delivery.rs.
+signed-integer-overflow:aeron_exclusive_publication.h
+
+# C writes a 4-byte session ID through a pointer typed as 8-byte aligned (aeron_client_conductor.c:3974).
+alignment:aeron_client_conductor.c

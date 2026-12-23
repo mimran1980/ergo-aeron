@@ -7,75 +7,485 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
 
 env:
+  ERGO_AERON_SYS_FROM_SOURCE: "1"
+  CARGO_BUILD_JOBS: 4
   RUST_BACKTRACE: 1
   CARGO_TERM_COLOR: always
 
 jobs:
   lint:
-    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    needs: inputs
     name: Lint
     runs-on: ubuntu-22.04
     timeout-minutes: 15
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.98.1
           components: clippy, rustfmt
 
-      # aeron archive cmake for some reason starts java
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0,cargo-deny@0.20.2,cargo-audit@0.22.2
+
+      - name: Fingerprint the native CPU features
+        id: cpu
+        shell: bash
+        run: echo "features=$(rustc -C target-cpu=native --print cfg | grep '^target_feature=' | sort | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: test-inputs
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+          key: lint-${{ steps.cpu.outputs.features }}
+
+      - run: sudo apt-get update && sudo apt-get install -y uuid-dev libbsd-dev
+      - run: just check-scripts
+      - run: just check
+      - run: cargo deny check
+      - run: cargo audit --deny warnings
+
+  inputs:
+    name: Cargo lockfile and Archive jar
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.98.1
+
+      - run: cargo generate-lockfile
+
       - name: Install Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: 'temurin'
-          java-version: '23'
+          java-version: '25'
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Find the Aeron revision
+        id: aeron
+        run: echo "revision=$(git rev-parse HEAD:ergo-aeron-src/aeron)" >> "$GITHUB_OUTPUT"
 
-      - name: Check clippy lints
-        run: cargo clippy --all -- --deny warnings
+      - name: Cache the JDK 25 Archive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: target/archive
+          key: archive-jdk25-${{ hashFiles('scripts/prepare-archive.sh') }}-${{ steps.aeron.outputs.revision }}
 
-      - name: Check docs
+      - run: bash scripts/prepare-archive.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-inputs
+          path: |
+            Cargo.lock
+            target/archive/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  features:
+    needs: inputs
+    # Each feature alone, then the lowest version each direct dependency's requirement allows
+    name: MSRV, features and minimum dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install the tools
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0,cargo-hack@0.6.48,cargo-minimal-versions@0.1.40
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y uuid-dev libbsd-dev
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: test-inputs
+
+      - name: Read the minimum Rust version
+        id: msrv
         run: |
-          sudo apt-get update && sudo apt-get install -y uuid-dev libbsd-dev
-          cargo test --doc
-          cargo test --doc -p rusteron-client --features static
+          version=$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml)
+          [ -n "$version" ] || { echo "::error::no rust-version in Cargo.toml"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - name: Check every feature with exactly that toolchain
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
+        run: |
+          rustc --version
+          cargo check -p ergo-aeron --all-features -p ergo-aeron-driver
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.98.1
+
+      - name: Fingerprint the native CPU features
+        id: cpu
+        shell: bash
+        run: echo "features=$(rustc -C target-cpu=native --print cfg | grep '^target_feature=' | sort | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+          key: features-${{ steps.cpu.outputs.features }}
+
+      - name: Check each feature
+        run: just check-features
+
+      - name: Check the lowest dependency versions
+        run: just check-minimal-versions
+
+  docs:
+    needs: inputs
+    name: Documentation (rustdoc, book, links)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.98.1
+
+      - name: Install Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install the book tools
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0,mdbook@0.5.4,mdbook-mermaid@0.17.1
+
+      - name: Fingerprint the native CPU features
+        id: cpu
+        shell: bash
+        run: echo "features=$(rustc -C target-cpu=native --print cfg | grep '^target_feature=' | sort | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: test-inputs
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+          key: docs-${{ steps.cpu.outputs.features }}
+
+      # The Docs workflow deploys exactly what this builds
+      - name: Build the API documentation (warnings denied) and the book, and check its links
+        run: |
+          sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
+          just check-docs
+
+      - name: Save the verified site for Pages
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: site-${{ github.sha }}
+          path: target/book
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+          retention-days: 7
+
+      - run: just check-codecs
+
+  docs-rs:
+    needs: inputs
+    if: github.event_name == 'workflow_dispatch'
+    # Each published crate documented as docs.rs does it: nightly rustdoc, DOCS_RS=1, the crate's
+    # package.metadata.docs.rs features and targets, cargo offline. ergo-aeron-sys must skip the C build there.
+    name: docs.rs build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0
+
+      - id: nightly
+        run: echo "channel=$(cat scripts/nightly)" >> "$GITHUB_OUTPUT"
+
+      # The other targets in the crates' package.metadata.docs.rs; the host is x86_64-unknown-linux-gnu
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ steps.nightly.outputs.channel }}
+          targets: aarch64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-unknown-linux-musl
+
+      - name: Install the pinned Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.98.1
+
+      # Restores the cargo-docs-rs binary installed below on later runs
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: test-inputs
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+          key: docs-rs
+
+      - name: Install cargo-docs-rs
+        run: cargo install --locked --version 1.0.4 cargo-docs-rs
+
+      - name: Build the documentation as docs.rs does
+        run: just check-docs-rs
+
+  prebuilt:
+    name: Prebuilt (${{ matrix.target }})
+    runs-on: ${{ matrix.runner || 'macos-26' }}
+    timeout-minutes: 60
+    env:
+      ERGO_AERON_SYS_FROM_SOURCE: ""
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["x86_64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-gnu","aarch64-apple-darwin"]' || '["x86_64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-gnu"]') }}
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.98.1
+
+      - run: scripts/build-prebuilt.sh "${{ matrix.target }}"
+      - run: scripts/package-driver.sh "${{ matrix.target }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ergo-aeron-sys-${{ matrix.target }}
+          path: |
+            ergo-aeron-sys-${{ matrix.target }}/lib
+            ergo-aeron-sys-${{ matrix.target }}/include
+          if-no-files-found: error
+          overwrite: true
+      - name: Verify the staged headers and standalone client
+        if: endsWith(matrix.target, '-gnu')
+        run: |
+          cargo test -p ergo-aeron-sys-links-test
+          cargo test -p ergo-aeron-sys --test smoke
+
+  package:
+    needs: prebuilt
+    name: Package the crates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.98.1
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          pattern: ergo-aeron-sys-*
+
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0
+
+      - name: Verify packages and offline IPC consumers
+        run: |
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            just check-packages
+          else
+            just check-packages linux
+          fi
+
+      - name: Build and run a consumer against the packaged crates
+        env:
+          ERGO_AERON_SYS_FROM_SOURCE: ""
+        run: scripts/check-consumer.sh
+
+  docker-examples:
+    # The release builds these before it publishes anything, so CI builds them on every push too
+    name: Docker examples
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Build the examples
+        run: scripts/docker-examples.sh
+      - name: Record and replay ticker messages
+        run: docker-samples/test-ticker.sh
+
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0
+
+      - run: just check-generated x86_64-unknown-linux-gnu
+
+  musl:
+    name: Docker compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install just
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0
+
+      - name: Check compatibility
+        env:
+          COMPAT_LOG_DIR: ${{ runner.temp }}/compat-logs
+        run: |
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            just docker-compat
+          else
+            just docker-compat alpine-vendored alpine-libdir ubuntu24-libdir
+          fi
+
+      - name: Upload the build and run logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: compat-logs
+          path: ${{ runner.temp }}/compat-logs
+
+      - run: just check-generated x86_64-unknown-linux-musl
 
   memory-check:
-    if: "!contains(github.event.head_commit.message, '[skip ci]')"
     name: Memory Check (Valgrind)
     runs-on: ubuntu-22.04
     timeout-minutes: 75
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      # The container builds and runs everything; the host needs only the task runner
+      - name: Install just
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0
+
+      - name: Find the Aeron revision
+        id: aeron
+        run: echo "revision=$(git rev-parse HEAD:ergo-aeron-src/aeron)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Aeron's Java build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ergo-aeron-src/aeron/aeron-all/build
+            target/valgrind/gradle/caches
+            target/valgrind/gradle/wrapper
+          key: aeron-java-${{ runner.os }}-${{ runner.arch }}-valgrind-${{ steps.aeron.outputs.revision }}
+
+      - name: Cache Valgrind crate downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: target/valgrind/cargo/registry/cache
+          key: valgrind-registry-${{ hashFiles('Dockerfile', 'rust-toolchain.toml', '**/Cargo.toml') }}
 
       - name: Run tests under Valgrind
+        run: just test-valgrind
+      - name: Check that the container left no root-owned files
+        if: always()
         run: |
-          cargo install just
-          just test-valgrind
+          file=$(find . -uid 0 -print -quit)
+          if [[ -n $file ]]; then echo "::error::Root owns $file"; exit 1; fi
 
   extension-thread-sanitizer:
+    needs: inputs
     name: ThreadSanitizer (${{ matrix.os }})
     # Instrumented builds use compiler atomics. Aeron's normal x86 assembly
     # and ARM volatile/fence operations cannot establish TSan synchronization.
@@ -83,20 +493,36 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04", "ubuntu-24.04-arm"]' || '["ubuntu-24.04"]') }}
     timeout-minutes: 45
+    env:
+      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/target/archive
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.98.1
           components: rust-src
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: 'temurin'
-          java-version: '23'
+          java-version: '25'
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: test-inputs
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> target/tsan"
+          save-if: ${{ github.event_name != 'pull_request' }}
+          key: tsan-${{ matrix.os }}
       - name: Install native build dependencies
         run: |
           sudo apt-get update
@@ -105,22 +531,26 @@ jobs:
         env:
           CC: clang-18
           CXX: clang++-18
-        run: bash scripts/test-tsan.sh
+        run: just test-tsan
 
   sanitize:
-    if: "!contains(github.event.head_commit.message, '[skip ci]')"
-    name: Sanitizer (AddressSanitizer)
+    needs: inputs
+    name: Sanitizers (AddressSanitizer, UBSan)
+    # Clang 18 on Ubuntu 24.04 reports a misaligned store in Aeron's client conductor.
     runs-on: ubuntu-22.04
     timeout-minutes: 45
 
+    env:
+      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/target/archive
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.98.1
           components: rustfmt
@@ -128,12 +558,11 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y curl pkg-config libssl-dev libbsd-dev uuid-dev ca-certificates make cmake gcc g++ clang zlib1g-dev
 
-      # aeron archive cmake for some reason starts java
       - name: Install Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: 'temurin'
-          java-version: '23'
+          java-version: '25'
 
       - name: Find ASan runtime path
         id: asan-path
@@ -156,226 +585,422 @@ jobs:
           fi
 
           echo "Found ASan runtime at: $ASAN_PATH"
-          echo "path=$ASAN_PATH" >> $GITHUB_OUTPUT
+          echo "path=$ASAN_PATH" >> "$GITHUB_OUTPUT"
 
-      - name: Clean up any stale build artifacts
-        run: rm -rf target
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0
 
-      # sanitize-address instruments the Aeron C code, not the Rust wrappers.
-      # Link and preload Clang's ASan runtime. Adding -Zsanitizer=address
-      # would also link Rust's incompatible ASan runtime.
-      - name: Test with AddressSanitizer
-        env:
-          CC: clang
-          CXX: clang++
-          RUSTERON_SANITIZE: address
-          RUSTFLAGS: "-C target-cpu=x86-64"
-          ASAN_OPTIONS: "detect_leaks=0:symbolize=1:allocator_may_return_null=1"
-          # Load ASan into test programs. Preloading it into Cargo also loads
-          # it into rustc, which crashes with Clang 14's runtime.
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: "env LD_PRELOAD=${{ steps.asan-path.outputs.path }}"
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: test-inputs
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: asan-x86-64
+          workspaces: ". -> target/asan"
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      - name: Test with AddressSanitizer and UBSan
         run: |
-          set -o pipefail
-          # Cargo's runner applies to unit and integration tests. The lint job
-          # runs doc tests, which do not use this runner.
-          cargo test -p rusteron-client --features sanitize-address --tests --no-run
-          for attempt in 1 2 3; do
-            if cargo test -p rusteron-client --features sanitize-address --tests -- --nocapture 2>&1 | tee asan-output.txt; then
-              exit 0
-            fi
-            if grep -q "Shadow memory range interleaves" asan-output.txt; then
-              echo "ASan shadow-memory collision on attempt $attempt/3 — retrying with fresh ASLR layout"
-              continue
-            fi
-            exit 1
-          done
-          echo "ASan could not initialise (shadow-memory collision) — infrastructure limitation on this runner, not a rusteron bug. Leak detection is covered by valgrind (Memory Check job) and the ManagedCResource Drop warning."
-          exit 0
+          sudo sysctl vm.mmap_rnd_bits
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          just test-asan
 
-  build:
-    if: "!contains(github.event.head_commit.message, '[skip ci]')"
-    name: Build
+  test:
+    needs: inputs
+    name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     strategy:
-      fail-fast: false  # one flaky job (e.g. archive integration tests on macOS) must not cancel the matrix and hide results from other platforms/features
+      fail-fast: false  # one flaky job (e.g. archive integration tests on macOS) must not cancel the matrix and hide results from other platforms
       matrix:
-#        os: [ubuntu-latest, macos-latest, windows-latest]
-        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-latest]
-        features: [default, static]
-        rust-version: ["stable"]
+        # macOS minutes cost ten times Linux minutes, so macOS runs only on a manual dispatch
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-22.04", "ubuntu-22.04-arm", "macos-26"]' || '["ubuntu-22.04", "ubuntu-22.04-arm"]') }}
 
     env:
-      feature-flags: ${{ matrix.features != 'default' && format('--features {0}', matrix.features) || '' }}
-
+      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/target/archive
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: ${{ matrix.rust-version }}
+          toolchain: 1.98.1
           components: clippy, rustfmt
-
-      - name: Install dependencies on Ubuntu
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y curl pkg-config libssl-dev libbsd-dev uuid-dev ca-certificates make cmake gcc g++ clang zlib1g-dev libbsd-dev
-
-      # aeron archive cmake for some reason starts java
-      - name: Install Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '23'
-
-      - name: Clean artifacts on Linux and macOS
-        if: runner.os != 'Windows'
-        run: rm -rf rusteron-archive/artifacts rusteron-client/artifacts rusteron-media-driver/artifacts
-
-      - name: Clean artifacts on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Remove-Item -LiteralPath 'rusteron-archive/artifacts','rusteron-client/artifacts','rusteron-media-driver/artifacts' -Recurse -Force -ErrorAction SilentlyContinue
-
-      - name: Build
-        env:
-          PUBLISH_ARTIFACTS: true
-        run: |
-          cargo build --release --workspace ${{ env.feature-flags }}
-
-      - name: Test
-        run: |
-          cargo test --workspace --all --all-targets ${{ env.feature-flags }} -- --nocapture
-
-      - name: Check ownership and lifetime compile contracts
-        if: runner.os == 'Linux' && matrix.features == 'static'
-        run: |
-          cargo test -p rusteron-client -p rusteron-archive --doc ${{ env.feature-flags }}
-
-      - name: Check usage and migration guide examples
-        if: runner.os == 'Linux' && matrix.features == 'static'
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import subprocess
-
-          dependencies = Path('target/debug/deps')
-          externs = []
-          for crate in ('rusteron_client', 'rusteron_archive', 'rusteron_media_driver'):
-              library = max(dependencies.glob(f'lib{crate}-*.rlib'), key=lambda p: p.stat().st_mtime)
-              externs.extend(['--extern', f'{crate}={library}'])
-          for guide in ('client-guide.md', 'archive-guide.md', 'migrating_0.2_to_0.3.md'):
-              subprocess.run(['rustdoc', '--edition', '2024', '--test', f'docs/{guide}',
-                              '-L', f'dependency={dependencies}', *externs], check=True)
-          PY
-
-      - name: Lifecycle leak check (strict-lifecycle)
-        # Re-run the client lib tests with the strict-lifecycle feature on, so
-        # any owned resource dropped without an explicit close PANICS (the
-        # manual_close_required Drop gate). Catches the Box::leak-class bug at
-        # test time on Linux CI. Only on ubuntu+default to avoid multiplying the
-        # matrix. The panic path is platform-independent.
-        if: (matrix.os == 'ubuntu-22.04' || matrix.os == 'ubuntu-22.04-arm') && matrix.features == 'default'
-        run: |
-          cargo test -p rusteron-client --features strict-lifecycle --lib -- --nocapture
-
-      - name: Upload Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: artifacts-${{ matrix.os }}-${{ matrix.features }}
-          retention-days: 1
-          path: |
-            rusteron-archive/artifacts
-            rusteron-client/artifacts
-            rusteron-media-driver/artifacts
-
-  precompiled:
-    # Separate from Build so it runs in parallel. The recipe publishes and loads its own bundle
-    if: "!contains(github.event.head_commit.message, '[skip ci]')"
-    name: Precompiled (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-latest]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-          components: rustfmt
 
       - name: Install dependencies on Ubuntu
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y curl pkg-config libssl-dev libbsd-dev uuid-dev ca-certificates make cmake gcc g++ clang zlib1g-dev
 
-      # aeron archive cmake for some reason starts java
       - name: Install Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: 'temurin'
-          java-version: '23'
+          java-version: '25'
 
-      - name: Test precompiled libraries and bindings
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0
+
+      - name: Fingerprint the native CPU features
+        id: cpu
+        shell: bash
+        run: echo "features=$(rustc -C target-cpu=native --print cfg | grep '^target_feature=' | sort | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: test-inputs
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+          key: test-${{ matrix.os }}-${{ steps.cpu.outputs.features }}
+
+      - name: Enable core dumps
+        if: runner.os == 'Linux'
+        run: scripts/crash-logs.sh enable
+
+      # bash with pipefail, so a failing cargo is not hidden by tee. cargo test, not nextest: the
+      # Aeron tests share drivers, so nextest must run them one at a time and is about 20% slower.
+      - name: Test
+        shell: bash
         run: |
-          cargo install just --locked
-          just test-precompiled-bindings
+          # Linux only, and a runner that refuses the limit still runs the tests
+          if [ "$RUNNER_OS" = Linux ]; then ulimit -c unlimited || echo "::warning::could not raise the core file limit"; fi
+          just test-default 2>&1 | tee "$RUNNER_TEMP/test.log"
+
+      - name: Workspace doctests
+        if: matrix.os == 'ubuntu-22.04'
+        run: just test-doc
+      - name: ARM ownership and lifetime contracts
+        if: matrix.os == 'ubuntu-22.04-arm'
+        run: cargo test -p ergo-aeron --doc
+      - name: Instructions against the C API
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y valgrind
+          just check-instructions
+      - name: All features and targets
+        if: github.event_name == 'workflow_dispatch' && matrix.os == 'ubuntu-22.04'
+        run: just test-all-features
+      - name: Regenerate ARM bindings
+        if: matrix.os == 'ubuntu-22.04-arm' && github.event_name == 'workflow_dispatch'
+        run: just check-generated aarch64-unknown-linux-gnu
+      - name: Regenerate Apple bindings
+        if: runner.os == 'macOS'
+        run: just check-generated aarch64-apple-darwin
+
+      - name: Per-binary test times
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Test binary times (${{ matrix.os }})"
+            scripts/test-timings.sh "$RUNNER_TEMP/test.log"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect crash logs
+        if: failure() && runner.os == 'Linux'
+        run: scripts/crash-logs.sh collect "$RUNNER_TEMP/crash-logs"
+
+      - name: Upload crash logs
+        if: failure() && runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crash-logs-test-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/crash-logs
+            ${{ runner.temp }}/test.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  release-build:
+    needs: inputs
+    # The optimised build (fat LTO, one codegen unit) shares no artifacts with the tests, so it runs beside them
+    name: Release build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-22.04", "ubuntu-22.04-arm", "macos-26"]' || '["ubuntu-22.04"]') }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.98.1
+          components: clippy, rustfmt
+
+      - name: Install dependencies on Ubuntu
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y curl pkg-config libssl-dev libbsd-dev uuid-dev ca-certificates make cmake gcc g++ clang zlib1g-dev
+
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0
+
+      - name: Fingerprint the native CPU features
+        id: cpu
+        shell: bash
+        run: echo "features=$(rustc -C target-cpu=native --print cfg | grep '^target_feature=' | sort | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: test-inputs
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+          key: release-build-${{ matrix.os }}-${{ steps.cpu.outputs.features }}
+
+      # The generators compare checked-in text, so one host is enough.
+      - name: Test the generators
+        if: matrix.os == 'ubuntu-22.04'
+        run: just test-generators
+
+      - name: Build
+        run: |
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            just release
+          else
+            just release-libs
+          fi
+
+  strict-lifecycle:
+    needs: inputs
+    # Re-runs the client lib tests with the strict-lifecycle feature on, so any owned resource
+    # dropped without an explicit close PANICS (the manual_close_required Drop gate). Catches
+    # the Box::leak-class bug at test time. Linux only: the panic path is platform-independent.
+    name: Lifecycle leak check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-22.04", "ubuntu-22.04-arm"]' || '["ubuntu-22.04"]') }}
+
+    env:
+      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/target/archive
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.98.1
+          components: clippy, rustfmt
+
+      - name: Install dependencies on Ubuntu
+        run: sudo apt-get update && sudo apt-get install -y curl pkg-config libssl-dev libbsd-dev uuid-dev ca-certificates make cmake gcc g++ clang zlib1g-dev
+
+      - name: Install Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0
+
+      - name: Fingerprint the native CPU features
+        id: cpu
+        shell: bash
+        run: echo "features=$(rustc -C target-cpu=native --print cfg | grep '^target_feature=' | sort | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: test-inputs
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+          key: strict-lifecycle-${{ matrix.os }}-${{ steps.cpu.outputs.features }}
+
+      - name: Enable core dumps
+        run: scripts/crash-logs.sh enable
+
+      - name: Lifecycle leak check (strict-lifecycle)
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then ulimit -c unlimited || echo "::warning::could not raise the core file limit"; fi
+          just test-strict
+
+      - name: Collect crash logs
+        if: failure()
+        run: scripts/crash-logs.sh collect "$RUNNER_TEMP/crash-logs"
+
+      - name: Upload crash logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crash-logs-strict-lifecycle-${{ matrix.os }}
+          path: ${{ runner.temp }}/crash-logs
+          if-no-files-found: ignore
+          retention-days: 7
 
   cross-language-lto:
+    needs: inputs
     # Aeron C compiled to bitcode by a clang matching rustc's LLVM and inlined into Rust at link time
-    if: "!contains(github.event.head_commit.message, '[skip ci]')"
-    name: Cross-language LTO
+    name: Cross-language LTO (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-22.04-arm]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-22.04", "ubuntu-22.04-arm"]' || '["ubuntu-22.04"]') }}
+    env:
+      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/target/archive
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.98.1
           components: rustfmt
 
+      - name: Install Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+
       - name: Install dependencies and the LLVM that rustc uses
         run: |
-          sudo apt-get update && sudo apt-get install -y pkg-config libbsd-dev uuid-dev cmake lsb-release wget gnupg software-properties-common
-          llvm=$(rustc -vV | sed -n 's/^LLVM version: \([0-9]*\).*/\1/p')
-          wget -q https://apt.llvm.org/llvm.sh && sudo bash llvm.sh "$llvm" && sudo apt-get install -y "lld-$llvm"
-          echo "CC=clang-$llvm" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=-Ctarget-cpu=native -Clinker-plugin-lto -Clinker=clang-$llvm -Clink-arg=-fuse-ld=lld-$llvm" >> "$GITHUB_ENV"
+          sudo apt-get update && sudo apt-get install -y pkg-config libbsd-dev uuid-dev cmake lsb-release curl gnupg
+          bash scripts/install-llvm.sh
+
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0
+
+      - name: Fingerprint the native CPU features
+        id: cpu
+        shell: bash
+        run: echo "features=$(rustc -C target-cpu=native --print cfg | grep '^target_feature=' | sort | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: test-inputs
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+          key: lto-${{ matrix.os }}-${{ steps.cpu.outputs.features }}
+
+      - name: Enable core dumps
+        run: scripts/crash-logs.sh enable
 
       - name: Test
-        run: cargo test -p rusteron-client --features static --lib -- --nocapture
-
-      - name: Check aeron_buffer_claim_commit was inlined
-        # pipefail, so a failed build piped into tee fails the step
-        shell: bash
         run: |
-          cargo bench -p rusteron-client --features static --bench hot_path --no-run 2>&1 | tee build.log
-          grep -q "cross-language LTO: Aeron C compiled to bitcode" build.log
-          bin=$(grep -o 'Executable.*' build.log | tail -1 | sed 's/.*(\(.*\))/\1/')
-          test -x "$bin"
-          nm "$bin" | grep -E ' aeron_buffer_claim_commit$' || true
-          left=$(nm "$bin" | grep -cE ' aeron_buffer_claim_commit$' || true)
-          echo "out-of-line aeron_buffer_claim_commit: $left"
-          test "$left" = 0
+          if [ "$RUNNER_OS" = Linux ]; then ulimit -c unlimited || echo "::warning::could not raise the core file limit"; fi
+          just test-lto
+
+      - name: Collect crash logs
+        if: failure()
+        run: scripts/crash-logs.sh collect "$RUNNER_TEMP/crash-logs"
+
+      - name: Upload crash logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crash-logs-lto-${{ matrix.os }}
+          path: ${{ runner.temp }}/crash-logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+  debug-c:
+    needs: inputs
+    # Aeron's C code as a CMake Debug build: its assert()s and bounds checks run, which every other
+    # job's Release build compiles out (ERGO_AERON_SYS_C_DEBUG). x86-64 only: the checks are not per-CPU.
+    name: Aeron C Debug build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/target/archive
+      ERGO_AERON_SYS_C_DEBUG: "1"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.98.1
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y curl pkg-config libssl-dev libbsd-dev uuid-dev ca-certificates make cmake gcc g++ clang zlib1g-dev
+
+      - name: Install Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: just@1.59.0
+
+      - name: Fingerprint the native CPU features
+        id: cpu
+        shell: bash
+        run: echo "features=$(rustc -C target-cpu=native --print cfg | grep '^target_feature=' | sort | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      # The job's ERGO_AERON_SYS_C_DEBUG changes the C build, so the key names it
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: test-inputs
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+          workspaces: ". -> target/debug-c"
+          key: debug-c-${{ steps.cpu.outputs.features }}
+
+      - name: Enable core dumps
+        run: scripts/crash-logs.sh enable
+
+      - name: Test
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then ulimit -c unlimited || echo "::warning::could not raise the core file limit"; fi
+          just test-debug-c
+
+      - name: Collect crash logs
+        if: failure()
+        run: scripts/crash-logs.sh collect "$RUNNER_TEMP/crash-logs"
+
+      - name: Upload crash logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crash-logs-debug-c
+          path: ${{ runner.temp }}/crash-logs
+          if-no-files-found: ignore
+          retention-days: 7

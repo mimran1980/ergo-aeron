@@ -1,0 +1,14 @@
+[package]
+name = "lto-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+ergo-aeron = { path = "../../ergo-aeron" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

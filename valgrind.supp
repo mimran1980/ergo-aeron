@@ -11,7 +11,7 @@
 # mapping. ManagedCResource's manual_close_required Drop warning detects those
 # lifecycle errors on every platform.
 #
-# Fix leaks in Rusteron. Suppress only external leaks in the Rust runtime, test
+# Fix leaks in ergo-aeron. Suppress only external leaks in the Rust runtime, test
 # harness or system libraries. Run with VALGRIND_GEN_SUPPRESSIONS=1 to generate
 # suppression entries.
 
@@ -76,7 +76,7 @@
 # valgrind trace terminates at `lang_start` before reaching `main`. code_gen and
 # media_driver test binaries both truncate there. The `set_current_info` +
 # `lang_start_internal` signature is unique to this std-internal allocation, so
-# the wildcard cannot mask a real rusteron leak.
+# the wildcard cannot mask a real ergo-aeron leak.
 {
    rust_runtime_stack_overflow_thread_info_reachable
    Memcheck:Leak
@@ -90,26 +90,6 @@
 }
 
 # Rust runtime ThreadInfo allocations persisting to exit (all leak kinds).
-{
-   rust_runtime_thread_info_all_leak_kinds
-   Memcheck:Leak
-   match-leak-kinds: definite,indirect,possible,reachable
-   fun:malloc
-   fun:_ZN3std3sys5alloc4unix81_$LT$impl$u20$core..alloc..global..GlobalAlloc$u20$for$u20$std..alloc..System$GT$5alloc*
-   fun:_ZN100_$LT$rusteron_archive..test_alloc..TrackingAllocator$u20$as$u20$core..alloc..global..GlobalAlloc$GT$5alloc*
-   fun:_RNvCsj4CZ6flxxfE_7___rustc12___rust_alloc
-   fun:alloc
-   fun:alloc_impl
-   fun:allocate
-   fun:try_new_uninit_in*
-   ...
-   fun:*thread_info*set_current_info*
-   ...
-   fun:*lang_start_internal*
-   fun:main
-}
-
-# Same, different allocator chain in the trace.
 {
    rust_runtime_thread_info_all_leak_kinds_alt
    Memcheck:Leak
@@ -141,32 +121,6 @@
    fun:main
 }
 
-# Exact fallback for toolchains that emit this as an unsuppressed reachable block.
-{
-   rust_runtime_stack_overflow_thread_info_reachable_exact
-   Memcheck:Leak
-   match-leak-kinds: reachable
-   fun:malloc
-   fun:_ZN3std3sys5alloc4unix81_$LT$impl$u20$core..alloc..global..GlobalAlloc$u20$for$u20$std..alloc..System$GT$5alloc*
-   fun:_ZN100_$LT$rusteron_archive..test_alloc..TrackingAllocator$u20$as$u20$core..alloc..global..GlobalAlloc$GT$5alloc*
-   fun:_RNvCsj4CZ6flxxfE_7___rustc12___rust_alloc
-   fun:alloc
-   fun:alloc_impl
-   fun:allocate
-   ...
-   fun:_ZN3std3sys3pal4unix14stack_overflow11thread_info16set_current_info*
-   fun:init
-   fun:init
-   fun:init
-   fun:{closure#0}
-   fun:do_call<std::rt::lang_start_internal::{closure_env#0}, isize>
-   fun:catch_unwind<isize, std::rt::lang_start_internal::{closure_env#0}>
-   fun:catch_unwind<std::rt::lang_start_internal::{closure_env#0}, isize>
-   fun:_ZN3std2rt19lang_start_internal*
-   fun:_ZN3std2rt10lang_start*
-   fun:main
-}
-
 # Fallback for `serial_test` + `scc` lock-map allocations where symbol hashes differ across toolchains.
 {
    serial_test_lock_map_generic_malloc
@@ -192,137 +146,15 @@
    fun:run_test_in_process
 }
 
-# Archive replay-merge test leaves an async-publication allocation reachable at exit.
+# Known Valgrind false positive: Memcheck reads msync's range as data, and a file-backed Aeron mapping
+# (cnc.dat, loss report, term buffers) has bytes this process never wrote. Match it whichever Aeron close
+# path (conductor, agent, driver) or glibc frames lead to aeron_msync.
 {
-   archive_reply_merge_async_add_publication_reachable
-   Memcheck:Leak
-   match-leak-kinds: reachable
-   fun:malloc
-   fun:aeron_alloc
-   fun:aeron_client_conductor_async_add_publication
-   fun:aeron_async_add_publication
-   fun:_ZN16rusteron_archive24AeronAsyncAddPublication3new*
-   fun:_ZN16rusteron_archive25ManagedCResource$LT$T$GT$10initialise*
-   fun:_ZN16rusteron_archive25ManagedCResource$LT$T$GT$3new*
-   fun:_ZN16rusteron_archive24AeronAsyncAddPublication3new*
-   fun:_ZN16rusteron_archive5Aeron15add_publication*
-   fun:_ZN16rusteron_archive5tests21reply_merge_publisher*
-   fun:_ZN16rusteron_archive5tests24test_simple_replay_merge*
-}
-
-# `serial_test` + `scc` keep process-global lock state for the duration of the test binary.
-{
-   serial_test_lock_map_possible_leak_archive
-   Memcheck:Leak
-   match-leak-kinds: possible,reachable
-   fun:calloc
-   fun:_ZN3std3sys5alloc4unix81_$LT$impl$u20$core..alloc..global..GlobalAlloc$u20$for$u20$std..alloc..System$GT$12alloc_zeroed17hc569447a31655ef0E
-   fun:_ZN100_$LT$rusteron_archive..test_alloc..TrackingAllocator$u20$as$u20$core..alloc..global..GlobalAlloc$GT$12alloc_zeroed17h4425f3a586c41142E
-   fun:_RNvCsj4CZ6flxxfE_7___rustc19___rust_alloc_zeroed
-   fun:_ZN5alloc5alloc12alloc_zeroed17h27670231c478d932E
-   fun:_ZN3scc10hash_table12bucket_array32BucketArray$LT$K$C$V$C$L$C$_$GT$3new17hbb6c0a06a498d6ffE
-   fun:_ZN3scc10hash_table9HashTable17get_current_array17hc35367fe5daa88fdE
-   fun:_ZN3scc10hash_table9HashTable13reserve_entry17hb3f08c02c9f6c945E
-   fun:_ZN3scc8hash_map24HashMap$LT$K$C$V$C$H$GT$5entry17hf985f8b7eae91381E
-   fun:_ZN11serial_test9code_lock13check_new_key17hd0c855291c673b23E
-   fun:_ZN11serial_test16serial_code_lock29local_serial_core_with_return28_$u7b$$u7b$closure$u7d$$u7d$17h56bafad0b4001411E
-   fun:_ZN4core4iter8adapters3map8map_fold28_$u7b$$u7b$closure$u7d$$u7d$17ha7e4b4384cafb834E
-   fun:_ZN103_$LT$alloc..vec..into_iter..IntoIter$LT$T$C$A$GT$$u20$as$u20$core..iter..traits..iterator..Iterator$GT$4fold17hd59010db4f0cb72cE
-   fun:_ZN102_$LT$core..iter..adapters..map..Map$LT$I$C$F$GT$$u20$as$u20$core..iter..traits..iterator..Iterator$GT$4fold17hbcebc82711546defE
-   fun:_ZN4core4iter6traits8iterator8Iterator8for_each17he9448ed6b6a4e3b9E
-   fun:_ZN5alloc3vec16Vec$LT$T$C$A$GT$14extend_trusted17h8f6d69924fe12661E
-   fun:_ZN97_$LT$alloc..vec..Vec$LT$T$C$A$GT$$u20$as$u20$alloc..vec..spec_extend..SpecExtend$LT$T$C$I$GT$$GT$11spec_extend17h24dfb556443b64e5E
-   fun:_ZN111_$LT$alloc..vec..Vec$LT$T$GT$$u20$as$u20$alloc..vec..spec_from_iter_nested..SpecFromIterNested$LT$T$C$I$GT$$GT$9from_iter17h4a09671eeb2dfddaE
-   fun:_ZN111_$LT$alloc..vec..Vec$LT$T$GT$$u20$as$u20$alloc..vec..spec_from_iter_nested..SpecFromIterNested$LT$T$C$I$GT$$GT$39from_iter$u7b$$u7b$reify.shim$u7d$$u7d$17h5d79e06dd4479710E
-   fun:_ZN5alloc3vec16in_place_collect108_$LT$impl$u20$alloc..vec..spec_from_iter..SpecFromIter$LT$T$C$I$GT$$u20$for$u20$alloc..vec..Vec$LT$T$GT$$GT$9from_iter17h91e04788fca07892E
-   fun:_ZN95_$LT$alloc..vec..Vec$LT$T$GT$$u20$as$u20$core..iter..traits..collect..FromIterator$LT$T$GT$$GT$9from_iter17h4a13c459a5fa847fE
-   fun:_ZN4core4iter6traits8iterator8Iterator7collect17h2d09548c2bbb240dE
-   fun:_ZN11serial_test16serial_code_lock29local_serial_core_with_return17h21461fb5c5f95577E
-   fun:_ZN16rusteron_archive5tests18test_aeron_archive17h7f76219c48bd6d83E
-   fun:_ZN16rusteron_archive5tests18test_aeron_archive28_$u7b$$u7b$closure$u7d$$u7d$17h96f27ba5dcf9a075E
-   fun:_ZN4core3ops8function6FnOnce9call_once17hf0c61abe70b68edfE
-   fun:call_once<fn() -> core::result::Result<(), alloc::string::String>, ()>
-   fun:_ZN4test28__rust_begin_short_backtrace17ha52ab26e77157f03E
-   fun:{closure#0}
-   fun:call_once<core::result::Result<(), alloc::string::String>, test::run_test_in_process::{closure_env#0}>
-   fun:do_call<core::panic::unwind_safe::AssertUnwindSafe<test::run_test_in_process::{closure_env#0}>, core::result::Result<(), alloc::string::String>>
-   fun:catch_unwind<core::result::Result<(), alloc::string::String>, core::panic::unwind_safe::AssertUnwindSafe<test::run_test_in_process::{closure_env#0}>>
-   fun:catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<test::run_test_in_process::{closure_env#0}>, core::result::Result<(), alloc::string::String>>
-   fun:run_test_in_process
-   fun:_ZN4test8run_test28_$u7b$$u7b$closure$u7d$$u7d$17h0364ba59bf23f652E
-   fun:{closure#1}
-   fun:_ZN3std3sys9backtrace28__rust_begin_short_backtrace17h177cb952fc54ad2cE
-   fun:{closure#0}<test::run_test::{closure_env#1}, ()>
-   fun:call_once<(), std::thread::{impl#0}::spawn_unchecked_::{closure#1}::{closure_env#0}<test::run_test::{closure_env#1}, ()>>
-   fun:do_call<core::panic::unwind_safe::AssertUnwindSafe<std::thread::{impl#0}::spawn_unchecked_::{closure#1}::{closure_env#0}<test::run_test::{closure_env#1}, ()>>, ()>
-   fun:catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::{impl#0}::spawn_unchecked_::{closure#1}::{closure_env#0}<test::run_test::{closure_env#1}, ()>>>
-   fun:catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<std::thread::{impl#0}::spawn_unchecked_::{closure#1}::{closure_env#0}<test::run_test::{closure_env#1}, ()>>, ()>
-   fun:{closure#1}<test::run_test::{closure_env#1}, ()>
-   fun:_ZN4core3ops8function6FnOnce40call_once$u7b$$u7b$vtable.shim$u7d$$u7d$17hddcd7484a13fd793E
-}
-
-# Same `serial_test` global lock-map behaviour in the client test binary.
-{
-   serial_test_lock_map_possible_leak_client
-   Memcheck:Leak
-   match-leak-kinds: possible,reachable
-   fun:calloc
-   fun:_ZN3std3sys5alloc4unix81_$LT$impl$u20$core..alloc..global..GlobalAlloc$u20$for$u20$std..alloc..System$GT$12alloc_zeroed17h7c29577a3e08a123E
-   fun:_ZN99_$LT$rusteron_client..test_alloc..TrackingAllocator$u20$as$u20$core..alloc..global..GlobalAlloc$GT$12alloc_zeroed17ha827320d0875d48cE
-   fun:_RNvCsj4CZ6flxxfE_7___rustc19___rust_alloc_zeroed
-   fun:_ZN5alloc5alloc12alloc_zeroed17h27670231c478d932E
-   fun:_ZN3scc10hash_table12bucket_array32BucketArray$LT$K$C$V$C$L$C$_$GT$3new17hbb6c0a06a498d6ffE
-   fun:_ZN3scc10hash_table9HashTable17get_current_array17hc35367fe5daa88fdE
-   fun:_ZN3scc10hash_table9HashTable13reserve_entry17hb3f08c02c9f6c945E
-   fun:_ZN3scc8hash_map24HashMap$LT$K$C$V$C$H$GT$5entry17hf985f8b7eae91381E
-   fun:_ZN11serial_test9code_lock13check_new_key17hd0c855291c673b23E
-   fun:_ZN11serial_test16serial_code_lock29local_serial_core_with_return28_$u7b$$u7b$closure$u7d$$u7d$17hca87a595901961fcE
-   fun:_ZN4core4iter8adapters3map8map_fold28_$u7b$$u7b$closure$u7d$$u7d$17hc9e1c6a54fd81a5bE
-   fun:_ZN103_$LT$alloc..vec..into_iter..IntoIter$LT$T$C$A$GT$$u20$as$u20$core..iter..traits..iterator..Iterator$GT$4fold17h32c0bbd4b7d6e07eE
-   fun:_ZN102_$LT$core..iter..adapters..map..Map$LT$I$C$F$GT$$u20$as$u20$core..iter..traits..iterator..Iterator$GT$4fold17h30c89135123d3144E
-   fun:_ZN4core4iter6traits8iterator8Iterator8for_each17h7030ef0d7f8e2257E
-   fun:_ZN5alloc3vec16Vec$LT$T$C$A$GT$14extend_trusted17he312fcefbe8255d9E
-   fun:_ZN97_$LT$alloc..vec..Vec$LT$T$C$A$GT$$u20$as$u20$alloc..vec..spec_extend..SpecExtend$LT$T$C$I$GT$$GT$11spec_extend17hfd51450ee7041eecE
-   fun:_ZN111_$LT$alloc..vec..Vec$LT$T$GT$$u20$as$u20$alloc..vec..spec_from_iter_nested..SpecFromIterNested$LT$T$C$I$GT$$GT$9from_iter17he8fc0f8254283775E
-   fun:_ZN111_$LT$alloc..vec..Vec$LT$T$GT$$u20$as$u20$alloc..vec..spec_from_iter_nested..SpecFromIterNested$LT$T$C$I$GT$$GT$39from_iter$u7b$$u7b$reify.shim$u7d$$u7d$17hbcc7a0f87eb91a46E
-   fun:_ZN5alloc3vec16in_place_collect108_$LT$impl$u20$alloc..vec..spec_from_iter..SpecFromIter$LT$T$C$I$GT$$u20$for$u20$alloc..vec..Vec$LT$T$GT$$GT$9from_iter17h3d586c68e65f74a8E
-   fun:_ZN95_$LT$alloc..vec..Vec$LT$T$GT$$u20$as$u20$core..iter..traits..collect..FromIterator$LT$T$GT$$GT$9from_iter17h00059c6eb8debb66E
-   fun:_ZN4core4iter6traits8iterator8Iterator7collect17h574c4ec8e5f8b20fE
-   fun:_ZN11serial_test16serial_code_lock29local_serial_core_with_return17h2bec20eb29cc70f1E
-   fun:_ZN15rusteron_client5tests49async_pub_sub_invalid_endpoint_create_drop_stress17h0e5793abe6c4bc9aE
-   fun:_ZN15rusteron_client5tests49async_pub_sub_invalid_endpoint_create_drop_stress28_$u7b$$u7b$closure$u7d$$u7d$17h7799faa69135ac17E
-   fun:_ZN4core3ops8function6FnOnce9call_once17h79306401a0ad81afE
-   fun:call_once<fn() -> core::result::Result<(), alloc::string::String>, ()>
-   fun:_ZN4test28__rust_begin_short_backtrace17ha52ab26e77157f03E
-   fun:{closure#0}
-   fun:call_once<core::result::Result<(), alloc::string::String>, test::run_test_in_process::{closure_env#0}>
-   fun:do_call<core::panic::unwind_safe::AssertUnwindSafe<test::run_test_in_process::{closure_env#0}>, core::result::Result<(), alloc::string::String>>
-   fun:catch_unwind<core::result::Result<(), alloc::string::String>, core::panic::unwind_safe::AssertUnwindSafe<test::run_test_in_process::{closure_env#0}>>
-   fun:catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<test::run_test_in_process::{closure_env#0}>, core::result::Result<(), alloc::string::String>>
-   fun:run_test_in_process
-   fun:_ZN4test8run_test28_$u7b$$u7b$closure$u7d$$u7d$17h0364ba59bf23f652E
-   fun:{closure#1}
-   fun:_ZN3std3sys9backtrace28__rust_begin_short_backtrace17h177cb952fc54ad2cE
-   fun:{closure#0}<test::run_test::{closure_env#1}, ()>
-   fun:call_once<(), std::thread::{impl#0}::spawn_unchecked_::{closure#1}::{closure_env#0}<test::run_test::{closure_env#1}, ()>>
-   fun:do_call<core::panic::unwind_safe::AssertUnwindSafe<std::thread::{impl#0}::spawn_unchecked_::{closure#1}::{closure_env#0}<test::run_test::{closure_env#1}, ()>>, ()>
-   fun:catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::{impl#0}::spawn_unchecked_::{closure#1}::{closure_env#0}<test::run_test::{closure_env#1}, ()>>>
-   fun:catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<std::thread::{impl#0}::spawn_unchecked_::{closure#1}::{closure_env#0}<test::run_test::{closure_env#1}, ()>>, ()>
-   fun:{closure#1}<test::run_test::{closure_env#1}, ()>
-   fun:_ZN4core3ops8function6FnOnce40call_once$u7b$$u7b$vtable.shim$u7d$$u7d$17hddcd7484a13fd793E
-}
-
-# Known Aeron driver shutdown false positive from Valgrind's view of mapped memory.
-{
-   aeron_driver_conductor_msync_uninitialised
+   aeron_msync_mapped_file_uninitialised
    Memcheck:Param
    msync(start)
-   fun:__syscall_cancel_arch
-   fun:__internal_syscall_cancel
-   fun:__syscall_cancel
-   fun:msync
+   ...
    fun:aeron_msync
-   fun:aeron_driver_conductor_on_close
    ...
 }
 
@@ -337,7 +169,20 @@
    fun:__syscall_cancel
 }
 
-# Upstream Aeron C shutdown race (idle strategy read after context close frees it); outside rusteron's lifecycle.
+# Aeron C leaks the parsed channel when asked to remove a receive destination that was never added
+# (the receiver frees it only on the found-and-removed path). Real apps remove only what they added,
+# so this is an error-path leak; the MDS test removes unknown destinations on purpose.
+{
+   aeron_remove_unknown_receive_destination_parse_leak
+   Memcheck:Leak
+   match-leak-kinds: definite
+   ...
+   fun:aeron_udp_channel_do_initial_parse
+   fun:aeron_driver_conductor_on_remove_receive_network_destination
+   ...
+}
+
+# Upstream Aeron C shutdown race (idle strategy read after context close frees it); outside ergo-aeron's lifecycle.
 {
    aeron_idle_strategy_sleeping_after_context_close
    Memcheck:Addr8
@@ -485,24 +330,6 @@
    ...
    fun:start_thread
    fun:clone
-}
-
-# `serial_test` file-lock path keeps process-global lock state reachable at exit.
-{
-   serial_test_file_lock_reachable_archive
-   Memcheck:Leak
-   match-leak-kinds: reachable
-   fun:malloc
-   fun:_ZN3std3sys5alloc4unix81_$LT$impl$u20$core..alloc..global..GlobalAlloc$u20$for$u20$std..alloc..System$GT$5alloc*
-   fun:_ZN100_$LT$rusteron_archive..test_alloc..TrackingAllocator$u20$as$u20$core..alloc..global..GlobalAlloc$GT$5alloc*
-   fun:*
-   ...
-   fun:_ZN11serial_test9file_lock4Lock3new*
-   fun:_ZN11serial_test9file_lock27make_lock_for_name_and_path*
-   fun:_ZN11serial_test9file_lock9get_locks*
-   ...
-   fun:_ZN11serial_test16serial_file_lock14fs_serial_core*
-   fun:_ZN16rusteron_archive52aeron_archive_encoded_credentials_t_allocation_tests12test_default*
 }
 
 # Same Rust test-harness context leak with newer symbol names in the codegen binary
@@ -773,7 +600,7 @@
    fun:*test*run_test*
 }
 
-# Same glibc pthread-TLS false positive, for rusteron-spawned threads (embedded media
+# Same glibc pthread-TLS false positive, for ergo-aeron-spawned threads (embedded media
 # driver). Anchored on the glibc chain alone. trace truncates before the runner
 # frames, so no trailing run_test frame.
 {
@@ -817,20 +644,10 @@
    fun:*serial_test*code_lock*check_new_key*
 }
 
-{
-   aeron_cnc_metadata_load_from_file_intentional_leak
-   Memcheck:Leak
-   match-leak-kinds: definite
-   fun:malloc
-   ...
-   fun:*AeronCncMetadata*load_from_file*
-   fun:*rusteron_client*simple_large_send*
-}
-
 # Aeron 1.52.2: driver conductor leaks a publication allocation when resolving a
 # network publication with an invalid endpoint (error path in
 # aeron_driver_conductor_execute_add_network_publication_resolve_publication).
-# Pure Aeron C bug, not a rusteron leak.
+# Pure Aeron C bug, not an ergo-aeron leak.
 {
    aeron_driver_conductor_network_publication_resolve_definite
    Memcheck:Leak
@@ -846,9 +663,7 @@
    fun:clone
 }
 
-# Aeron 1.52.2: new native-resource agent thread leaks a log-buffer mapping
-# allocation on shutdown (aeron_driver_native_resource_agent_on_map_log_buffer).
-# Pure Aeron C bug, not a rusteron leak.
+# The driver can stop before the conductor frees a log buffer mapping.
 {
    aeron_driver_native_resource_agent_map_log_buffer_definite
    Memcheck:Leak
@@ -864,9 +679,35 @@
    fun:clone
 }
 
+# The same shutdown leak occurs when the compiler folds malloc and memset into calloc.
+{
+   aeron_driver_native_resource_agent_map_log_buffer_calloc_definite
+   Memcheck:Leak
+   match-leak-kinds: definite
+   fun:calloc
+   fun:aeron_alloc
+   fun:aeron_driver_native_resource_agent_on_map_log_buffer
+   fun:aeron_spsc_rb_read
+   fun:aeron_driver_native_resource_agent_do_work
+   fun:agent_main
+   fun:start_thread
+   fun:clone
+}
+
+# Aeron C leaves open static counters allocated when the client closes.
+{
+   aeron_static_counter_on_client_close_definite
+   Memcheck:Leak
+   match-leak-kinds: definite
+   fun:calloc
+   fun:aeron_alloc
+   fun:aeron_counter_create
+   fun:aeron_client_conductor_on_driver_response
+}
+
 # Aeron 1.54.0: driver conductor leaks the async UDP channel parse made when removing a
 # receive network destination (aeron_driver_conductor_on_remove_receive_network_destination).
-# Pure Aeron C bug, not a rusteron leak.
+# Pure Aeron C bug, not an ergo-aeron leak.
 {
    aeron_driver_conductor_remove_receive_destination_parse_definite
    Memcheck:Leak
@@ -882,23 +723,17 @@
    fun:clone
 }
 
-# Upstream Aeron C 1.54.2 bug: get_required_error_state mallocs the per-thread error state
-# without zeroing it, and aeron_err_append uses its offset without resetting it, so the first
-# append on a fresh thread reads an uninitialised offset (for example a recording id lookup
-# on an invalid counter id). Remove once the vendored Aeron initialises the state
+# Aeron C tests an uninitialised error offset on the first append in a thread.
 {
    aeron_err_append_uninitialised_offset_cond
    Memcheck:Cond
    ...
-   fun:aeron_err_vprintf
-   ...
    fun:aeron_err_append
 }
+# Aeron C also uses that uninitialised offset to format the error.
 {
    aeron_err_append_uninitialised_offset_value8
    Memcheck:Value8
-   ...
-   fun:aeron_err_vprintf
    ...
    fun:aeron_err_append
 }

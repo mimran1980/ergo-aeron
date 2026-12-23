@@ -1,0 +1,13 @@
+[package]
+name = "ergo-aeron-sys-links-test"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Checks that ergo-aeron-sys exports the Aeron header paths a custom UDP transport compiles against"
+
+[dependencies]
+# A transport crate depends on the sys crate directly: cargo passes its `links` metadata only to direct dependants.
+ergo-aeron-sys = { workspace = true, features = ["media-driver"] }
+
+[build-dependencies]
+cc = "1"

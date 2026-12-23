@@ -1,496 +1,425 @@
 # Client guide
 
-This guide covers callbacks, channels, errors and polling in `rusteron-client`.
-See the [client README](../rusteron-client/README.md) for setup and a first example.
+> The code samples come from tested source files. GitHub shows them as include lines, so read this page in the [book](https://mimran1980.github.io/ergo-aeron/docs/client-guide.html).
 
-[Callbacks](#handlers-and-callbacks) · [Threads](#sharing-across-threads) · [Channel URIs](#building-channel-uris) ·
-[Send errors](#errors-and-offer-results) · [Idle strategies](#idle-strategies) ·
-[Sanitizers](#addresssanitizer)
+Read [Send and receive](client.md) first. This page covers what a larger program needs: settings, errors,
+callbacks, channels, and what to do when the driver stops.
 
-## Handlers and callbacks
+## Settings of the client
 
-The client accepts retained and synchronous callbacks.
+`Aeron::connect_dir` uses Aeron's default settings. To change them, create an `AeronContext`, set everything,
+then create the client from it. The client may not see a setting that you change later.
 
-**The poll path uses no `Rc`, `Arc`, `RefCell` or `Mutex`.** `poll(&mut callback, limit)`,
-`poll_fn` and the owned assemblers pass Aeron C a plain `&mut` to your callback as
-`clientd`. For each fragment, the trampoline casts `clientd` back to `&mut F` and calls
-it. Rusteron adds no lock, borrow check, reference count or allocation per fragment or
-per poll. `Handler` (`Rc<RefCell<T>>`) and `SharedHandler` (`Arc<Mutex<T>>`) exist only for
-callbacks that C keeps after the call returns, such as error, available image,
-unavailable image and close handlers. The conductor calls those on events, not per
-message.
-
-See [callback costs](thread-safety.md#hot-path-behaviour) for each API.
-
-### Retained callbacks
-
-The C client stores these and can invoke them later from the conductor thread.
-Owned setters accept a closure or callback implementation and put it in a
-`SharedHandler`. The registering resource retains it through native cleanup.
-Dropping the returned handler does not unregister the callback. You do not need
-to call `release()`.
-
-For example:
-
-```rust,no_run
-# use rusteron_client::*;
-# fn snippet(ctx: &AeronContext) -> Result<(), AeronCError> {
-ctx.set_error_handler(Some(|code: i32, msg: &str| eprintln!("aeron error {code}: {msg}")))?;
-# Ok(()) }
+```rust,ignore
+{{#include ../ergo-aeron/examples/basic_pub_sub.rs:error_handler}}
 ```
 
-Use the returned shared handler's `lock()` for synchronised state access. Each
-`lock()` takes a mutex and waits if the callback is running. For a check that runs
-on every poll, such as "has the archive reported an error", count errors in an
-atomic that the callback and the poll loop share:
+- `set_driver_timeout` is how long the client waits for a driver when it connects. It is also how long a
+  running driver may stay silent before the client closes. The default is 10 seconds.
+- `set_client_name(c"pricer")` shows the name in the driver's **counters**, the numbers that a driver keeps in shared
+  memory for monitoring. A name can have up to 100 bytes.
+- `exit_on_error()` ends the process on a client error. Without it, your program goes on. Some errors leave the client
+  open, and `client.check_open()` tells you.
+- A context works for one client.
 
-```rust,no_run
-# use rusteron_client::*;
-# fn snippet(ctx: &AeronContext) -> Result<(), AeronCError> {
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+### The conductor thread
 
-// Clone the Arc once at setup. The poll loop only loads the counter, so it never
-// touches the reference count or the handler's mutex
-let errors = Arc::new(AtomicUsize::new(0));
-let counted = errors.clone();
-ctx.set_error_handler(Some(move |_code: i32, _msg: &str| {
-    counted.fetch_add(1, Ordering::Release);
-}))?;
-// ... in the poll loop, one atomic load
-if errors.load(Ordering::Acquire) > 0 {
-    // Cold path: take the handler's lock here if it also keeps the last message
-}
-# Ok(()) }
+Each client starts one thread, the conductor. It talks to the driver: it adds and removes streams, tells you
+about new publishers and notices a lost driver. Messages do not pass through it.
+
+With nothing to do, it sleeps for 16 ms. Adding a stream or closing a client can take that much longer.
+To change the wait, choose it when you create the context:
+
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:client_idle_strategy}}
 ```
 
-Registration methods such as `add_subscription` accept
-`Option<&SharedHandler<T>>` for retained image callbacks and keep their own
-reference. Use `SharedHandler::new_shared(...)` to create one yourself.
+| `NativeIdleStrategy` | When the thread has no work |
+| --- | --- |
+| `NoOp` | Returns at once. Uses a whole core |
+| `BusySpin` | Keeps spinning. Uses a whole core. On x86-64 each spin also runs a pause instruction |
+| `Yielding` | Yields the thread |
+| `Sleeping(period)` | Sleeps for the period |
+| `Backoff { max_spins, max_yields, min_park, max_park }` | Spins, then yields, then sleeps. `DEFAULT_BACKOFF` has Aeron's settings, up to 1 ms |
 
-<a id="why-handlers-stay-alive-until-the-client-closes"></a>
+These are for Aeron's own threads. For a loop in your code, use an [idle strategy type](client.md#idle-strategies).
+To run the conductor's work on your own thread, see [invoker mode](thread-safety.md#client-agent-invoker).
 
-### Handler lifetime
+## Errors
 
-The conductor can still call a handler after `close()` returns on a publication,
-subscription or counter. Rusteron therefore keeps retained handlers on the owning
-`Aeron` client and releases them after C cleanup, when the last owning client
-reference drops. Child handles keep the client alive.
+**A call that fails** returns an `AeronCError`. It is a copy, so you can send it to another thread.
 
-Each registration adds a retained handler. On a long-lived client, repeated
-registrations keep their closures and captured values allocated until the client
-closes. Share large application state through an `Arc` rather than copying it into
-each closure. Dropping your own `Handler` reference does not free the registered copy.
+- `error.kind()` names the cause. Match on it. A missing driver is `ClientErrorDriverTimeout`.
+- `error.native_code()` is Aeron's number for the cause, or the operating system's. `error.message()` is Aeron's text.
+  Both return an `Option`, because an error from a Rust check has no number.
 
-Archive connections retain the registrations they copied when connecting.
-Replacing an unused handler on its context releases it. See
-[replacing handlers](archive-guide.md#why-replaced-handlers-stay-alive).
+`offer` and `try_claim` return an [`AeronOfferError`](client.md#send). Archive requests return an
+[`AeronArchiveError`](archive-guide.md#errors).
 
-To update callback state while a callback may be running, keep the setter's returned
-`SharedHandler` and use `handler.lock()`. This takes a mutex, so keep updates short.
-Local `Handler::lock()` and `borrow()` use a `RefCell` check instead.
-`poll(&mut callback, limit)`, `poll_fn` and owned assemblers use direct Rust
-borrowing with no guard. See [callback costs](thread-safety.md#hot-path-behaviour) and
-[replacing callback state](archive-guide.md#replacing-callback-state-through-its-handler).
+A call with a timeout, such as `add_publication`, returns the kind `TimedOut` when the time is up. It can
+take slightly longer than the timeout, because it sleeps for up to 1 ms between tries. With a timeout of zero,
+`add_publication` and the other `add_` calls send nothing, and `poll_blocking` tries once.
 
-Use `AeronErrorHandlerSlot` with `AeronContext::set_error_handler` when replacement
-must not wait for an active callback. See the
-[example](https://github.com/gsrxyz/rusteron/blob/main/rusteron-archive/examples/replaceable_error_handler.rs)
-and [callback docs](https://github.com/gsrxyz/rusteron/blob/main/rusteron-archive/README.md#changing-a-callback-without-registering-another-handler).
+**An error in the background**, such as a lost driver, has no call that can return it. The client records the
+latest one:
+
+- `client.check_open()` returns it once the client has closed. Call it when a poll returns 0 in a receive loop that
+  runs for ever. [Send loops and loops with a time limit do not need it](client.md#when-to-call-check_open).
+- `client.last_error()` returns it even if the client is still open. It takes a lock, so keep it out of the poll loop.
+
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:client_error}}
+```
+
+To hear about an error at once, set a handler before you create the client. This one counts:
+
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:count_errors}}
+```
+
+The handler runs on the conductor thread, and closing the client waits for that thread. So do not block, allocate or
+log in it.
+
+## Callbacks
+
+Aeron calls your code in two ways.
+
+| | During your call | Later, on another thread |
+| --- | --- | --- |
+| Examples | `poll_fragments`, `for_each_image`, `list_recordings_fn` | `set_error_handler`, `add_subscription_with_handlers`, `close_with_handler` |
+| What you pass | A closure. It can borrow local variables | A closure or a `SharedHandler`. It must be `Send` |
+| Runs on | Your thread | The conductor thread |
+| Cost of the callback | A plain call | A lock each time. These events are rare |
 
 ### Callback arguments are borrowed
 
-Wrapper arguments such as `&AeronHeader`, `&AeronImageRef`, `&AeronImageLent<'_>` and
-`&AeronArchiveRecordingDescriptorRef` are valid for the call only. Aeron may
-free or reuse the struct once the callback returns, so the compiler rejects code
-that keeps the references. Copy the fields you need, such
-as `d.recording_id()` or `d.original_channel().to_owned()`. Borrowed wrappers
-have no `Clone` and no safe conversion from raw pointers or native structs.
-`unsafe from_ptr()` needs a lifetime guarantee from you.
-`clone_struct()` makes a shallow copy and is unsafe for structs that hold pointers,
-because the copied pointers still refer to the original memory.
+Whatever Aeron passes to a callback, such as a message, a header or an image, is valid only during that
+call. The compiler rejects code that keeps it. Copy the fields that you need, for example
+`header.position()` or `descriptor.recording_id()`.
 
-### Synchronous callbacks
+### Callbacks that Aeron keeps
 
-Synchronous callbacks run during the call. They accept a stack closure that can borrow
-local state without allocating:
+A setter takes your closure and returns a `SharedHandler`. Call `handler.lock()` to read or change its state.
 
-```rust,no_run
-# use rusteron_client::*;
-# fn snippet(subscription: &AeronSubscription) -> Result<(), AeronCError> {
-subscription.poll_fn(|buf: &[u8], header: &AeronHeader| {
-    println!("received {} bytes", buf.len());
-}, 10)?;
-# Ok(()) }
+- To hear about publishers that come and go, pass two handlers to `add_subscription_with_handlers`. Make them with
+  `SharedHandler::new_shared(closure)`. For an optional callback that you do not want, pass `Handlers::NONE`.
+- `lock()` waits while the callback runs. The conductor skips a client error handler that you hold locked. So
+  hold the lock briefly, or share an atomic with the callback, as `count_errors` does.
+- **Dropping your `SharedHandler` does not remove the callback.** The conductor can call it even after you close
+  the subscription, so the client keeps it until the client itself has closed.
+- Each stream that you add with a handler therefore keeps one more closure in memory. In a client that adds many,
+  put large state in an `Arc`.
+
+If a callback can panic, read [callback panics](callback-panics.md).
+
+## Assemblers
+
+An assembler joins the fragments of a long message. `AeronFragmentClosureAssembler` takes a
+[new closure on each poll](client.md#messages-longer-than-one-fragment). The other kinds are for these needs:
+
+| You need | Use |
+| --- | --- |
+| One callback with state of its own | `FragmentAssembler::new(callback)` |
+| To stop at a message, or to get it again | `AeronControlledFragmentClosureAssembler`, or `ControlledFragmentAssembler::new(callback)` |
+| To poll one publisher's image | `AeronImageFragmentAssembler`, or `AeronImageControlledFragmentAssembler` |
+
+`FragmentAssembler` owns its callback. Read the callback's state between polls with `handler()`:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/basic_pub_sub.rs:fixed_assembler}}
 ```
 
-`poll_fn` delivers raw fragments. To receive complete messages, create an
-assembler once and poll through it. Polling takes no lock and changes no reference count.
+A controlled callback returns what Aeron does next. `Continue` goes on, and `Commit` records the progress at once.
+`Abort` stops this publisher's messages and delivers this one again on the next poll. The same poll still goes on to the
+other publishers. Here `Abort` keeps a message that cannot be passed on yet:
 
-`AeronFragmentClosureAssembler` takes a new closure on each poll. The closure can
-borrow local state for that call only:
-
-```rust,no_run
-# use rusteron_client::*;
-# fn snippet(subscription: &AeronSubscription) -> Result<(), AeronCError> {
-let mut bytes = 0;
-let mut assembler = AeronFragmentClosureAssembler::new()?;
-let fragments = assembler.poll(subscription, |msg, _header| bytes += msg.len() as u64, 10)?;
-println!("{fragments} fragments, {bytes} bytes received");
-# Ok(()) }
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:controlled_poll}}
 ```
 
-`FragmentAssembler` owns one fixed callback, such as a struct with its
-own state. Read that state between polls with `handler()`:
+### Reserving assembler buffers
 
-```rust,no_run
-# use rusteron_client::*;
-# fn snippet(subscription: &AeronSubscription) -> Result<(), AeronCError> {
-#[derive(Default)]
-struct Bytes(u64);
+An assembler allocates a buffer when the first message longer than one fragment arrives, and again for a
+larger one. To allocate before trading starts, reserve room for your largest message. An image assembler has one
+buffer. A subscription assembler has one for each session.
 
-impl AeronFragmentHandlerCallback for Bytes {
-    fn handle_aeron_fragment_handler(&mut self, msg: &[u8], _header: &AeronHeader) {
-        self.0 += msg.len() as u64;
-    }
-}
-
-let mut assembler = FragmentAssembler::new(Bytes::default())?;
-assembler.poll(subscription, 10)?;
-println!("{} bytes received", assembler.handler().0);
-# Ok(()) }
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:reserve_buffers}}
 ```
 
-To poll an image or use a bounded poll, pass `&mut assembler` for the fixed
-form, or `&mut assembler.with(closure)` for the closure form.
+`delete_session_buffer(session_id)` frees the buffer of a publisher that has gone.
 
-For controlled polling, use `ControlledFragmentAssembler` or
-`AeronControlledFragmentClosureAssembler` with a callback that returns an Aeron action. `ABORT` leaves the last fragment
-available for the next poll:
+## Images
 
-```rust,no_run
-# use rusteron_client::*;
-# fn snippet(subscription: &AeronSubscription) -> Result<(), AeronCError> {
-use rusteron_client::bindings::aeron_controlled_fragment_handler_action_t::AERON_ACTION_CONTINUE;
+A subscription has one image for each publisher session. You need images only to treat publishers separately.
 
-let mut assembler = ControlledFragmentAssembler::new(
-    |msg: &[u8], _header: &AeronHeader| {
-        println!("received {} bytes", msg.len());
-        AERON_ACTION_CONTINUE
-    },
-)?;
-assembler.poll(subscription, 10)?;
-# Ok(()) }
-```
+- `for_each_image(visitor)` and `with_image_by_session_id(id, closure)` lend you an image during the call.
+- `image_at_index(i)` and `image_by_session_id(id)` return a handle that you can keep and poll. They allocate, so
+  call them once. When the publisher has gone, the handle polls nothing.
+- Never poll an image while its subscription is being polled, on another thread or inside a callback. They share
+  one position, so messages would arrive twice or not at all. The compiler does not catch this.
+- In the callback for a publisher that has gone, `image.position()` is how far you have read. It is final once your
+  polling thread has polled the last fragment.
 
-Both assemblers expose `handler()` and `handler_mut()` to inspect or update
-callback state between polls. Their `delete_session_buffer(session_id)` method
-releases an unfinished message for a session.
+## Closing
 
-To poll one image, use `AeronImageFragmentAssembler` or
-`AeronImageControlledFragmentAssembler` with `assembler.poll(&image, limit)`. They
-keep one buffer, allocated at creation. The subscription assemblers allocate a
-buffer the first time each session sends a fragmented message.
-Both kinds grow their buffer when a larger fragmented message arrives.
+Dropping a handle closes it. The client itself closes when its last clone and everything made from it have been dropped.
 
-Pass `Handlers::NONE` for any optional callback parameter you do not need.
+- `close()` does the same and returns the error, if there is one.
+- `close_with_handler(handler)` calls your handler once the close has finished. It fails if another clone is still
+  alive. Use a timeout when you wait for the handler. Do not hold the handler's lock during the call: if the client has
+  already closed, the handler runs inside it.
+- `revoke_with_handler(handler)` on an exclusive publication does not wait until subscribers have read everything. They
+  can lose the rest. Wait for the handler before you close the client.
 
----
-
-## Sharing across threads
-
-`Aeron`, `AeronPublication`, `AeronCounter` and `AeronCountersReader` are
-`Send + Sync`. Put one in an `Arc` to share it with other threads, or clone it.
-A clone shares the same native object, and native cleanup runs when the last
-owner drops. Several threads can offer on one regular publication at once.
-
-`AeronSubscription` is `Send` but not `Sync`, so one thread at a time can poll it.
-`AeronExclusivePublication` and `AeronImage` are neither `Send` nor `Sync`, so the
-compiler rejects moving them to another thread. Move the client into the thread
-instead and create the exclusive publication there. Subscription and image polls
-take `&self`. Do not poll an image from inside its own fragment callback. See
-[nested polls](thread-safety.md#nested-polls).
-
-```rust,no_run
-use rusteron_client::*;
-use std::sync::Arc;
-use std::thread;
-use std::time::Duration;
-
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let client = Aeron::connect_default()?;
-let timeout = Duration::from_secs(5);
-
-// One regular publication, shared by every producer thread
-let publication = Arc::new(client.add_publication(c"aeron:ipc", 1001, timeout)?);
-let producers: Vec<_> = (0..4u8)
-    .map(|id| {
-        let publication = Arc::clone(&publication);
-        thread::spawn(move || loop {
-            // Wait for the subscriber so no message is dropped
-            if !publication.is_connected() {
-                std::hint::spin_loop();
-                continue;
-            }
-            match publication.offer(&[id]) {
-                Ok(_) => return Ok(()),
-                Err(error) if error.is_retryable() => std::hint::spin_loop(),
-                Err(error) => return Err(error),
-            }
-        })
-    })
-    .collect();
-
-// The subscription is created on the thread that polls it
-let consumer_client = client.clone();
-let consumer = thread::spawn(move || -> Result<usize, AeronCError> {
-    let subscription = consumer_client
-        .async_add_subscription(c"aeron:ipc", 1001, Handlers::NONE, Handlers::NONE)?
-        .poll_blocking(timeout)?;
-    let mut received = 0;
-    while received < 4 {
-        received += subscription.poll_fn(|_message, _header| {}, 10)? as usize;
-    }
-    Ok(received)
-});
-
-for producer in producers {
-    producer.join().expect("producer panicked")?;
-}
-consumer.join().expect("consumer panicked")?;
-# Ok(()) }
-```
-
-Put callback state shared with another thread in a `SharedHandler`, which
-locks a mutex on each access. State used only by the polling thread
-can stay on that thread's stack and be passed as `&mut callback`, with no lock.
-See [retained callbacks](#retained-callbacks) and
-[thread safety](thread-safety.md).
+**A sender may exit after its last `offer` returned `Ok`**, if the driver is a program of its own. The message is in
+the driver's shared memory. Over IPC, the driver keeps the log until every connected subscriber has read it. Over UDP,
+it sends the rest while a receiver is connected, then keeps the log for another 5 seconds to send lost packets again.
+That time is called **linger**. An embedded driver ends with your program, so wait until the subscriber has everything.
+If you must know that a message arrived, wait for the receiver's answer, or for the recording.
 
 ## Building channel URIs
 
-Prefer [`AeronUriStringBuilder`] over hand-written URI strings. Its typed setters
-rule out misspelled keys. The driver still validates values when it registers the
-channel:
+`AeronUriStringBuilder` has a method for each setting, so you cannot misspell one. The driver checks the values
+when you add the stream.
 
-```rust,no_run
-# use rusteron_client::*;
-# fn snippet(id: i64) -> Result<(), AeronCError> {
-let channel = AeronUriStringBuilder::udp("localhost:20121")?
-    .socket_tos(0x28)?
-    .build(256)?;
-let untethered = AeronUriStringBuilder::ipc()?
-    .tether(false)?
-    .untethered_linger_timeout(1_000_000_000)?
-    .build(256)?;
-let mds_sub = AeronUriStringBuilder::udp_control("localhost:9998", ControlMode::Manual)?.build(256)?;
-let response = AeronUriStringBuilder::udp_control("localhost:9999", ControlMode::Response)?
-    .response_correlation_id(id)?
-    .build(256)?;
-# Ok(()) }
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:channels}}
 ```
 
-`socket_tos` sets the UDP traffic class byte, including DSCP and ECN bits. The driver
-context's `set_socket_tos` sets the default for channels without `so-tos`.
-`untethered_linger_timeout` takes nanoseconds and sets an untethered subscription's
-linger timeout. It is separate from publication `linger`.
+- Start with `ipc()`, `udp(endpoint)` or `udp_control(control, mode)`. Finish with `build()`, or with
+  `build_into(&mut string)` to reuse a string.
+- Common settings are `term_length`, `mtu_length` and `session_id(SessionId::Id(42))`. `fc(ChannelFlowControl::Min {
+  .. })` sets the flow control, which decides whether the fastest or the slowest of several receivers sets the pace.
+  `put_str(key, value)` sets any other one.
+- A time setting has two forms. `linger_timeout` takes a `Duration`, and `linger_timeout_ns` takes Aeron's number.
+- `param_owned(key)` reads a setting back. It is `None` if the setting is not there.
 
-Use `ipc()`, `udp(endpoint)` or `udp_control(control, ControlMode)` to create a builder.
-The builder also has about 50 typed setters, including `session_id`, `mtu_length`,
-`term_length`, `fc`, `gtag` and `reliable`. See
-`examples/multi_destination_subscription.rs` and `examples/request_response.rs`.
+To read a channel that you got from elsewhere, call `parse` on `AeronUri::new_zeroed_on_heap()`.
 
-The `*_duration` URI helpers, such as `linger_timeout_duration`, accept
-`Duration` and check that the nanosecond value fits Aeron's signed 64-bit range.
-Avoid near-maximum values, because Aeron adds the timeout to the current time and
-can overflow.
+## Text without hidden allocations
 
-Response channels can also set `session_id`. Use the same session ID on the response
-subscription and publication. `examples/request_response.rs` shows this.
+Aeron takes C strings. A literal such as `c"aeron:ipc"` costs nothing, and a computed one allocates where you
+can see it:
 
-## Errors and offer results
-
-- Install a client error handler with `ctx.set_error_handler(Some(handler))` to receive asynchronous errors.
-- An `AeronCError` holds only the code. The message text lives in thread-local
-  native storage until the next failing call. Call `capture_errmsg()` straight away,
-  on the same thread, to keep a copy, or `with_last_err_message` to read it without
-  a heap copy.
-- A publication error frame is borrowed during its callback. Call `frame.try_to_owned()` to keep it. Aeron allocates a copy only when you call this method. Read the full message with `error_message()` or use `error_message_bytes()` for the original bytes.
-- `offer()` and `try_claim()` return `Result<i64, AeronOfferError>`. `Ok` contains the new log position. Use `is_retryable()` to check the error. Retry after back pressure, an administrative action or a missing connection. A closed publication or an exceeded maximum position is a fatal error. Use an idle strategy between retries:
-
-  ```rust,no_run
-  # use rusteron_client::*;
-  # fn snippet(publication: &AeronPublication, msg: &[u8], idle: &mut BackoffIdleStrategy) -> Result<(), Box<dyn std::error::Error>> {
-  match publication.offer(msg) {
-      Ok(_) => idle.reset(),
-      Err(e) if e.is_retryable() => idle.idle(0), // no work done, so back off and retry
-      Err(e) => return Err(e.into()),             // publication gone
-  }
-  # Ok(()) }
-  ```
-  Zero-copy `try_claim_owned()` returns an `AeronClaim<'_>` that borrows the
-  publication. An uncommitted claim aborts when dropped. Safe close of another
-  owning clone keeps the claim's owner alive. `commit()` and `abort()` take the claim
-  by value, so it finishes once. The driver reclaims a claim that stays unfinished past
-  its publication unblock timeout (15 s by default) as padding, and that deadline is not
-  enforced: finish the claim promptly and do not hold it across a long pause. For example:
-
-  ```rust,no_run
-  # use rusteron_client::*;
-  # fn snippet(publication: &AeronPublication, msg: &[u8], idle: &mut BackoffIdleStrategy) -> Result<(), Box<dyn std::error::Error>> {
-  match publication.try_claim_owned(msg.len()) {
-      Ok(mut claim) => {
-          claim.data().copy_from_slice(msg);
-          claim.set_reserved_value(Aeron::nano_clock()); // optional; read with header.reserved_value()
-          claim.commit()?;
-          idle.reset();
-      }
-      Err(e) if e.is_retryable() => idle.idle(0),
-      Err(e) => return Err(e.into()),
-  }
-  # Ok(()) }
-  ```
-  `offer_raw()` and `try_claim_raw()` return the raw `i64` sentinel without converting it to a Rust error.
-  A successful typed call allocates nothing. Only a failed call builds the error enum.
-- For image handlers, pass `Handlers::NONE` when you do not need image callbacks. Applications can use them to log image availability or synchronise startup. Aeron's `Ping` sample uses one as a latch.
-
-## Idle strategies
-
-Poll loops should back off when a cycle does no work. `idle(work_count)` returns
-immediately when work was done and backs off otherwise. For example:
-
-```rust,no_run
-# use rusteron_client::{AeronFragmentHandlerCallback, AeronSubscription, AeronCError, Handler};
-# fn snippet<H: AeronFragmentHandlerCallback>(subscription: &AeronSubscription, mut handler: H) -> Result<(), AeronCError> {
-use rusteron_client::{BackoffIdleStrategy, IdleStrategy};
-
-let mut idle = BackoffIdleStrategy::new(); // Aeron's default spins, yields, then sleeps
-loop {
-    let fragments = subscription.poll(&mut handler, 10)?;
-    if fragments == 0 { /* break when done */ }
-    idle.idle(fragments);
-}
-# }
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:channel_strings}}
 ```
 
-Use an idle strategy in retry and poll loops rather than calling CPU pause hints
-directly. Keep one strategy instance per loop or thread and pass the work count
-after each cycle. When idling only on retries, call `reset()` after a successful
-operation so backoff does not carry over to the next message.
+Some calls take a `&str` and allocate a C string each time. They are for setup: `Aeron::connect_dir`,
+`AeronArchive::connect`, and the channels of the persistent subscription and replication builders.
 
-Available strategies are [`BusySpinIdleStrategy`], [`YieldingIdleStrategy`],
-[`SleepingIdleStrategy`], [`BackoffIdleStrategy`] and [`NoOpIdleStrategy`].
-`BusySpinIdleStrategy` occupies a core.
-`SleepingIdleStrategy` sleeps for a fixed interval, and
-`BackoffIdleStrategy` progresses through spinning, yielding and sleeping.
+Text that a setter can change has three getters. For the driver directory of a context:
 
-`BackoffIdleStrategy::new()` uses Aeron C's backoff of 10 spins, 20 yields, then
-sleeps from 1 µs to 1 ms. The client conductor defaults to `sleep-ns` instead.
-Change it with `ctx.set_idle_strategy_kind(AeronIdleStrategyKind::Backoff)?`, which
-also sets matching initialisation arguments. The media driver's per-agent kind
-setters do not, so set the role's `*_idle_strategy_init_args` first when the new
-strategy needs them. Spinning does not pin a core. Set CPU affinity yourself.
-
-For recording, replay and persistent subscriptions, see [`rusteron-archive`](https://github.com/gsrxyz/rusteron/blob/main/rusteron-archive/README.md#persistent-subscriptions).
-
----
-
-## C strings without hidden allocations
-
-Generated channel and URI arguments use `&CStr`, as the C API does. Constructing
-a dynamic C string allocates at the call site. Reusing a `&CStr` does not allocate.
-
-A few hand-written convenience helpers take `&str` and allocate on each call:
-`AeronArchive::connect`, the persistent-subscription builder's `live_channel` and
-`replay_channel`, and the replication params builder's `replication_channel` and
-`src_response_channel`. Call these during setup, outside the hot path.
-
-Text getters that a setter, poll or close can change, such as `get_client_name()`,
-are `unsafe`. They return a `&str` into native storage with no copy, and the text
-can change even through another clone of the handle. Use it straight away and
-note why in a `// SAFETY:` comment, or call the `_owned` getter for a copy. Text
-fixed for the handle's life, such as publication `channel()`, stays safe. See [borrowed strings](migrating_0.2_to_0.3.md#borrowed-strings).
-
-Choose the allocation pattern for your use case:
-
-```rust,no_run
-# use rusteron_client::*;
-# fn snippet(aeron: &Aeron, port: u16, endpoint: &str, reconnect_attempts: usize) -> Result<(), AeronCError> {
-// 1. Constant channels: c"..." literals are compile-time &'static CStr, zero runtime cost
-aeron.async_add_publication(c"aeron:ipc", 10)?;
-
-// 2. Format a dynamic URI into one CString allocation with cformat!
-let uri = cformat!("aeron:udp?endpoint=localhost:{port}");
-aeron.async_add_publication(&uri, 10)?;
-
-// 3. Repeated paths: build the CString once, store it, pass `&it` (zero-copy on reuse).
-let chan: std::ffi::CString = cformat!("aeron:udp?endpoint={endpoint}");
-for _ in 0..reconnect_attempts {
-    aeron.async_add_publication(&chan, 10)?; // reuses the CString; registration still allocates
-}
-# Ok(()) }
-```
-
----
+- `get_dir_owned()` returns a `String`. It allocates.
+- `with_dir(|text| ...)` lends a `&str` to the closure. It does not allocate. Do not call a setter in the closure.
+- `unsafe { get_dir() }` returns a `&str`. It does not allocate. Do not call a setter while you hold it.
 
 ## Driver failure and reconnecting
 
-Aeron C's default error handler exits the process on a fatal client error. To
-survive driver loss, install your own handler before connecting. After a fatal
-error, create a new context and client, then register publications and
-subscriptions again. The old client does not reconnect to a restarted driver.
+A client cannot outlive its media driver. When the driver stops, the client closes for good. Your
+process keeps running and must create everything again.
 
-A persistent subscription survives a lost live image, but not a failed client. To
-resume after a restart, store the recording ID and the position after the last
-message you processed. Then build a new persistent subscription with
-`start_position(position)`. See [persistent subscriptions](archive-guide.md#persistent-subscriptions).
+- **What closes.** The client and everything made from it: publications, subscriptions, the Archive
+  connection and persistent subscriptions. An Archive that uses the same driver stops too.
+- **How you notice.** `offer` and `try_claim` return `Closed`. A poll returns 0 for ever, so a receive loop without a
+  time limit calls `client.check_open()` when it does.
+  The first error can be `ClientErrorClientIllegalState`. The next check gives the cause.
+- **How long it takes.** By default, half a second after a clean stop, and about 10 seconds after a crash.
+  `context.set_driver_timeout(..)` changes the second.
+  With a short timeout, a pause of the host can close the client too.
+- **When a new driver can start.** By default, also about 10 seconds after a crash. Before that, `aeronmd` exits
+  with an error in the same directory, so keep restarting it.
+
+To reconnect:
+
+1. Drop the client and everything made from it.
+2. Create a new client. Without a running driver, this waits up to the driver timeout and returns an error.
+   Try again, but not for ever: a wrong setting fails every time.
+3. Connect to the Archive again.
+4. Create your publications and subscriptions again.
+
+One function can create all of it, and a loop can run it again after each error:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/reconnect.rs:connect}}
+```
+
+To end the process instead, call `context.exit_on_error()?` before you create the client. On a client error it
+prints `ERROR: (<code>): <message>` to stderr and exits with status 1, as Aeron's own handler does. It replaces
+your own error handler.
+
+Messages sent while a subscriber is away are lost to it, unless the Archive records them.
+
+### What a crash can lose from a recording
+
+**`offer` returns `Ok` before the Archive has the message on disk.** It puts the message in shared memory. A
+subscriber can read it there before the Archive writes it to its file.
+
+A crash loses the messages that were not written. They can be many. After the driver crashes, a publisher can
+keep sending until its window is full. Nothing records those messages, but subscribers on the same host still receive
+them over IPC. `offer` then returns `BackPressured` until the client notices the crash, after about 10 seconds by
+default. To know earlier, watch for a `position()` that stands still for some seconds although you have messages to
+send, or run [`aeron-stat`](media-driver.md#read-driver-statistics).
+
+After the restart, the publisher continues from the end of the recording. **New messages then get the
+positions of the lost ones:**
+
+```text
+Before the crash    recorded 1 2 3, consumer processed 1 2 3 4 5
+After the restart   recorded 1 2 3 6 7 8
+```
+
+A consumer that starts after its last message, 5, starts at message 8. If all messages have the same size, it
+skips 6 and 7, and Aeron reports no error. If its position falls inside a new message, the persistent
+subscription fails each time with `does not point to a valid frame`.
+
+### Resume without losing messages
+
+With these rules, the publisher and the consumers can be separate processes and restart in any order.
+
+**Publisher**
+
+1. Give each message a sequence number, one higher than the last. Continue the numbers after a restart.
+2. Keep your own copy of each message, with the position that `offer` returned for it. Drop the copy only when
+   `RecordingProgress::check` has passed the position of a later message, so you always keep the last confirmed one.
+3. When `check` returns `Stopped` or `CounterReplaced`, close the publication and connect again. If only the
+   Archive crashes, this is your only sign. The client and the publication stay open.
+4. After a restart or a reconnect, continue the recording at its stop position. First drop the copies that the
+   recording holds up to that position. Then send the rest again, in order. Each one gets a new position.
+
+Where you keep the copy depends on the message:
+
+- **You may not lose it, such as an order.** Save it to disk before you confirm it to its sender, or be able to
+  get it again from its source. A copy in memory is lost if the publisher crashes too.
+- **The next one replaces it, such as a price.** Keep no copy and send only new messages after a restart. The
+  next message shows the consumer a gap. If there is no next message, nothing shows the loss.
+
+**Consumer**
+
+1. Check the sequence number first. Drop a number that you have already processed, because some messages arrive
+   twice. At a gap, stop and report it at once. For prices, report it and continue. Never drop messages by
+   position, because new messages reuse positions.
+2. Process the message. Save its sequence number together with the state that it changed.
+3. Remember `header.position()` of the last message you finished. When the recording has reached that position,
+   store it. Never store the recording's own position, because the recording can be far ahead of you.
+4. Start the persistent subscription at the stored position. Do this after a restart, and also when
+   `on_live_left` runs. The old subscription would continue after messages that may not be recorded.
+5. When `check` says that the recording stopped, connect to the Archive again. Then ask for its ID and look up the
+   counter again.
+
+The [reconnect example](../ergo-aeron/examples/reconnect.rs) kills the driver and the Archive, restarts them, and
+checks that the consumer and the recording have every message. Its publisher and consumer are threads that stay
+alive, so it keeps their state in memory. It has one recording and finds it by its stream ID. **In your program, save
+the recording ID with each position**, because two channels can use the same stream ID. This is the publisher's loop.
+`sent` counts the messages in the queue that this session has sent:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/reconnect.rs:publish}}
+```
+
+After a restart, it continues the recording:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/reconnect.rs:resume_recording}}
+```
+
+The consumer's loop. `left_live` is set by the listener's `on_live_left`:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/reconnect.rs:consume}}
+```
+
+And what it does with each message:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/reconnect.rs:on_message}}
+```
+
+Some cases need more:
+
+- **The consumer is on another host.** `RecordingProgress` needs a client of the Archive's own media driver.
+  Without one, call `archive.get_max_recorded_position(recording_id)` on a separate thread with its own Archive
+  connection. It waits for the Archive's answer, by default up to 10 seconds when the Archive is down.
+- **The host can lose power.** A recorded message is in the Archive's file, but the operating system may not have
+  written it to disk. The recording then ends earlier after the restart, usually without an error. To prevent that,
+  start the Archive with `-Daeron.archive.file.sync.level=1` and `-Daeron.archive.catalog.file.sync.level=1`. Each
+  write then waits for the disk. If only the processes die, the operating system still writes what is in the file.
+- **The Archive refuses to start.** It never shortens a recording by itself. It exits with this error at every start:
+
+  ```text
+  Found potentially incomplete last fragment straddling page boundary in file: /archive/0-16777216.rec
+  Run `ArchiveTool verify` for corrective action!
+  ```
+
+  The last message crosses a 4,096-byte page of the file, and its part in a later page is all zeros. Either the crash
+  interrupted the write, or the message really holds those zeros. The Archive cannot tell, so you must decide. The
+  tool cuts off this one message, even if it is complete and `check` had confirmed it:
+
+  1. Copy the Archive's directory.
+  2. Run the tool from the Archive's own jar. The file name starts with the recording ID, here 0. Answer `y` to cut
+     off the last fragment.
+
+     ```sh
+     java --add-opens java.base/jdk.internal.misc=ALL-UNNAMED -cp aeron-all-1.54.4.jar \
+       io.aeron.archive.ArchiveTool /archive verify 0
+     ```
+
+  3. Start the Archive and compare the recording's stop position with the last position that `check` gave your
+     publisher. If the stop position is lower, a confirmed message is gone. Send it again before you send anything
+     new. If you no longer have it, stop and report the loss.
+  4. Start a consumer whose stored position is higher than the stop position at the stop position.
+
+  For messages that you may not lose, drop a copy only when `check` is past its position. A later message is then in
+  the file, and the tool cannot cut this one. Save the last confirmed position too.
+
+### Stop without losing messages
+
+A clean stop loses messages as well if the publisher is still sending. Stop in this order:
+
+1. The publisher stops sending.
+2. It [waits for the recording](archive-guide.md#waiting-for-a-recording) to reach the position that its last `offer`
+   returned.
+3. Stop the Archive and the driver.
 
 ## Driver diagnostics
 
-`AeronCnc::read(dir, closure)` opens the driver's `cnc.dat` for one query, then
-closes it:
+To look at a running driver, use [`aeron-stat`](media-driver.md#read-driver-statistics) first. To read the same
+data from your own program:
 
-```rust,no_run
-# use rusteron_client::{AeronCError, AeronCnc};
-# fn read_counters(dir: &std::ffi::CStr) -> Result<(), AeronCError> {
-AeronCnc::read(dir, |cnc| {
-    cnc.counters_reader().foreach_counter_fn(|value, id, _type_id, _key, label| {
-        println!("{id}: {label} = {value}");
-    });
-})?;
-# Ok(()) }
+- `AeronCnc::read(dir, closure)` opens the driver's file for one look. It needs no client.
+- `AeronCnc::open(dir)?` keeps it open. Read its counters and `driver_heartbeat_ms()` as often as you like. The
+  heartbeat is `None` after a clean stop of the driver.
+- `AeronCncMetadata::load_from_file(dir)?` reads only the driver's settings. It works on a read-only mount and returns
+  `None` while the driver is starting.
+- `client.counters_reader()` reads the counters through a client that you already have.
+
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:read_counters}}
 ```
 
-For buffer claims, `try_claim_owned` is the safe route, and the raw `AeronBufferClaim`
-methods (`data`, `commit`, `abort`, `frame_header_mut`) are the `unsafe` fast route.
+The reader returns plain numbers for types and states. Convert them to names:
 
-For repeated queries, keep the handle from `AeronCnc::open(dir)?` and read
-`cnc.to_driver_heartbeat()` or its counters each cycle. `loss_reporter_read_fn`
-reads the separate `loss-report.dat` file, opening it on each call.
-
-The error-log and loss-report readers trust the record lengths in these files and
-do not check for corruption.
-
-## AddressSanitizer
-
-The `sanitize-address` feature enables `build-from-source` and compiles the Aeron
-C sources with `-fsanitize=address`. It detects use-after-free and
-double-free errors across the FFI boundary. For example:
-
-```bash
-# macOS uses stable rustc. Apple's ASan runtime links automatically and must be
-# on the loader path
-export DYLD_LIBRARY_PATH="$(clang -print-resource-dir)/lib/darwin"
-ASAN_OPTIONS=detect_leaks=0 cargo test --features rusteron-client/sanitize-address
-
-# Linux uses nightly, which also instruments the Rust side
-RUSTFLAGS="-Zsanitizer=address" cargo +nightly test -Zbuild-std \
-  --target x86_64-unknown-linux-gnu --features rusteron-client/sanitize-address
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:inspect_counter}}
 ```
 
-Keep `detect_leaks=0` when a media driver runs in the same process.
-`RUSTERON_SANITIZE` selects instrumentation for native C sources. Rust needs its
-own sanitizer flags and runtime. In this repository, `just test-asan` sets up
-AddressSanitizer and `just test-tsan` sets up ThreadSanitizer for both languages.
-See [ThreadSanitizer](thread-safety.md#threadsanitizer) for its native atomics and
-suppression rules.
+### Counters of your own
+
+`client.add_counter(..)` adds a counter that lives as long as your handle. `client.add_static_counter(..)` adds
+one that keeps its value across client restarts, until the driver stops. To open it again, call
+`add_static_counter` with the same type ID and registration ID.
+
+To find a counter without its number, use the counters reader:
+
+- `find_by_type_id_and_registration_id` finds a counter by its own registration ID.
+- `find_by_stream_registration_id` finds one that Aeron keeps for a stream, such as a publisher's limit. Pass the
+  subscription's `registration_id()` or the publication's `original_registration_id()`.
+
+### Session IDs and positions
+
+- `client.async_next_session_id(stream_id)` gives you a free session ID before you add a publication. Call
+  `poll()` on the request until it returns `Some(id)`.
+- `ergo_aeron::logbuffer` converts between a position, a term ID and an offset, for example to find a gap in
+  a stream. A term is one of the three parts of a log. Take the initial term ID and
+  `position_bits_to_shift` from the same stream.

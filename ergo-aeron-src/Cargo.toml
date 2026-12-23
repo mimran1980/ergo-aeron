@@ -1,0 +1,38 @@
+[package]
+name = "ergo-aeron-src"
+version = "0.1.0+aeron.1.54.4"
+authors.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "Apache-2.0"
+description = "Aeron's C sources for ergo-aeron-sys, including the optional test loss generators"
+keywords = ["aeron", "build"]
+categories = ["development-tools::build-utils"]
+readme = "README.md"
+repository = "https://github.com/mimran1980/ergo-aeron"
+homepage.workspace = true
+exclude = [
+    "aeron/**/src/main/java/**",
+    "aeron/**/src/test/**",
+    "aeron/buildSrc/**",
+    "aeron/gradle/**",
+    "aeron/gradlew*",
+    "aeron/**/*.gradle",
+    "aeron/**/*.gradle.kts",
+    "aeron/aeron-cluster/**",
+    "aeron/aeron-system-tests/**",
+    "aeron/aeron-test-support/**",
+    "!aeron/aeron-test-support/src/main/c/aeron_data_in_range_loss_generator.[ch]",
+    "!aeron/aeron-test-support/src/main/c/aeron_setup_at_position_loss_generator.[ch]",
+    "aeron/aeron-samples/**",
+    "aeron/aeron-annotations/**",
+    "aeron/aeron-agent/**",
+    "aeron/aeron-all/**",
+    "aeron/cppbuild/googletest*",
+    "aeron/CHANGELOG.adoc",
+    "aeron/.github/**",
+    "aeron/.gitattributes",
+    "aeron/.gitignore",
+    "aeron/**/build/**",
+    "aeron/.gradle/**",
+]

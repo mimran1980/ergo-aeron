@@ -1,9 +1,3 @@
-[submodule "rusteron-archive/aeron"]
-	path = rusteron-archive/aeron
-	url = https://github.com/real-logic/aeron.git
-[submodule "rusteron-media-driver/aeron"]
-	path = rusteron-media-driver/aeron
-	url = https://github.com/real-logic/aeron.git
 [submodule "rusteron-client/aeron"]
-	path = rusteron-client/aeron
+	path = ergo-aeron-src/aeron
 	url = https://github.com/real-logic/aeron.git

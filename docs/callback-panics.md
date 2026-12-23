@@ -1,32 +1,40 @@
 # Callback panics
 
-Aeron calls Rust callbacks from C. The generated bindings choose panic handling
-for each C function:
+> Read this page in the [book](https://mimran1980.github.io/ergo-aeron/docs/callback-panics.html).
 
-| Callback | Runs on | What happens to the panic | What happens to the message |
-|---|---|---|---|
-| Fragment, controlled or block handler passed to a subscription, image or replay-merge `poll`, including `_fn` variants | Your thread, inside `poll` | Unwinds through C to the caller of `poll` with its original payload | The next poll redelivers fragments from the start of the failed poll or its last `COMMIT`. Handlers must tolerate redelivery. Aeron preserves order within each image. A subscription with several images can start the next poll at a different image. |
-| `FragmentAssembler` or `AeronFragmentClosureAssembler` delegate | Your thread, inside `poll` | The wrapper catches the panic and raises it after the assembler updates its state | Aeron does not redeliver the panicking message. It still delivers the rest of that poll. |
-| `ControlledFragmentAssembler` or `AeronControlledFragmentClosureAssembler` delegate | Your thread, inside `poll` | The wrapper catches the panic and raises it from `poll` | The delegate returns `ABORT`, so the next poll delivers the panicking message again. |
-| Persistent subscription handler and its `on_live_joined`, `on_live_left` and `on_error` listeners | Your thread, inside the persistent `poll` | The wrapper catches the panic and raises it from `poll` | Aeron does not redeliver the panicking fragment. |
-| Recording descriptor consumer stored by `reset` on an owned poller | Your thread, inside the poller's `poll` | The wrapper catches the panic and raises it from the poller's `poll` | The poller advances past that descriptor and does not deliver it again. Borrowed pollers returned by `AeronArchive` reject `reset`. |
-| `for_each_image` visitor | Your thread | The wrapper catches the panic and raises it from `for_each_image` after C releases the image list | C still visits the remaining images. |
-| Reserved-value supplier passed to `offer_with_reserved_value` | Your thread, inside `offer` | The wrapper catches the panic and raises it from `offer` | Aeron still publishes the message with reserved value `0`. |
-| Other synchronous callbacks, such as `aeron_cnc_error_log_read`, counter `foreach`, loss-report readers and URI parsers | Your thread | The wrapper catches the panic, returns a default value to C and raises it after C returns | The C function receives `0`, null or `()` according to the callback's return type. |
-| Typed media driver extensions, including setup and destruction | Native agent or closing caller | An escaping panic aborts at the `extern "C"` boundary | No fallback or recovery occurs. |
-| Retained image, error, registration, client-close, Archive and generated driver hooks | Usually the conductor thread | The wrapper logs the panic with `log::error!` and `eprintln!` and lets the client continue | The wrapper drops that event. Later events still arrive. |
+You need this page only if your program catches panics and carries on.
+With `panic = "abort"`, the first panic ends the process.
 
-Notes:
+A panic in your fragment callback reaches the code that called the poll. If you catch it and poll again, some
+messages can arrive a second time. The callback may already have sent an order before it panicked,
+so check the order ID before you send again.
 
-- Aeron C has no exception cleanup, so most callbacks cannot unwind through it. Subscription, image and replay merge fragment polls (`poll`, `controlled_poll`, `bounded_poll`, `block_poll`) are the exception. They save the read position only after the handler returns, so a panic unwinds straight through them. A panic skips the read-position commit, so the next poll redelivers the fragments. These poll functions add no `catch_unwind` or check to the poll loop.
-- Other synchronous callbacks catch the panic, return the value the callback type needs (`()`, `0`, null or `ABORT`) and raise the panic after C returns.
-- A retained callback has no waiting Rust caller. The wrapper logs the panic and drops that event.
+| You polled with | What arrives again |
+| --- | --- |
+| A `_fragments` poll on a subscription, image or replay merge | Every fragment since the poll started or last committed, and the one that panicked |
+| `poll_block` or `block_poll` | The whole block |
+| `FragmentAssembler` or `AeronFragmentClosureAssembler` | Nothing |
+| `ControlledFragmentAssembler` or `AeronControlledFragmentClosureAssembler` | The message that panicked |
+| `poll` or `poll_messages` on a persistent subscription | Nothing |
+| `controlled_poll` or `controlled_poll_messages` on a persistent subscription | The message that panicked |
 
-Edge cases:
+- Only a controlled callback can commit during a poll, by returning `Commit`.
+- Where nothing arrives again, the message that panicked is gone. Your callback may get later messages
+  before you see the panic.
+- Only the image that panicked repeats. The next poll may start on another image.
+- Pass an assembler straight to the poll. If you wrap it in a callback of your own, its panic can wait on the
+  thread until a later call.
 
-- Only the first caught panic on a thread is kept until it is raised. A later one is reported by the panic hook and dropped.
-- A caught panic is raised at the next resume point on the same thread. If you drive the image fragment assemblers through the raw bindings, or wrap an assembler in your own handler type, the panic waits until the next call that raises a caught panic. The same applies to a persistent subscription listener when the persistent `poll` is given no fragment handler.
-- With `use_conductor_agent_invoker`, conductor callbacks run inside `main_do_work` or any other call that runs the conductor, but still log panics rather than raising them.
-- For raw bindings, declare poll handlers as `unsafe extern "C-unwind" fn`. The compiler rejects `extern "C"` handlers for these poll functions. Other raw callbacks must not panic because Rust aborts at the `extern "C"` boundary.
-- To make any panic stop the process, set `panic = "abort"` in your Cargo profile. Every panic then aborts immediately, before any of the above runs.
-- Driver loss suppliers expose native endpoint pointers. Dereferencing them follows the native lifetime and threading contract.
+## Other callbacks
+
+| Callback | What happens |
+| --- | --- |
+| `offer_with_supplier` closure | You get the panic. The message may still have been sent, with 0 in the header field. Check before you retry |
+| `for_each_image` visitor | You get the panic after the other images have been visited |
+| Persistent subscription listener | You get the panic from the poll. The event does not come again |
+| Client error handler | The client catches the panic. The error is still in `client.last_error()` |
+| Archive credential supplier | It returns no credentials |
+| Image, counter, close and Archive error handlers | ergo-aeron logs the panic and goes on |
+| [Driver extension](driver-extensions.md) | The process aborts |
+
+If two callbacks panic during one call, you get the first panic.

@@ -1,386 +1,237 @@
 # Archive guide
 
-This guide covers ownership, callbacks, replay and persistent subscriptions.
-See the [Archive README](../rusteron-archive/README.md) for setup and examples.
+> The code samples come from tested source files. GitHub shows them as include lines, so read this page in the [book](https://mimran1980.github.io/ergo-aeron/docs/archive-guide.html).
 
-[Ownership](#general-patterns) · [Callbacks](#handlers-and-errors) ·
-[Empty recordings](#replaying-an-empty-recording) · [Duty cycle](#duty-cycle) ·
-[Persistent subscriptions](#persistent-subscriptions)
+Read the [Archive page](archive.md) first. This page covers waiting for a recording, replay limits, joining a live
+stream, and what to do when the Archive fails. Aeron's wiki describes [the Archive
+server](https://github.com/aeron-io/aeron/wiki/Aeron-Archive) and its settings, and [persistent
+subscriptions](https://github.com/aeron-io/aeron/wiki/Persistent-Subscriptions).
 
-## General patterns
+<a id="hot-path-costs"></a>
 
-### Cloneable wrappers
+## What each call costs
 
-Supported owning wrappers implement `Clone` and share the same underlying Aeron
-C resource. Borrowed and inline storage do not implement `Clone`.
+Only the first two calls belong in a busy loop. Make the others on a thread that may wait.
 
-`AeronArchiveContext` has no `Clone`. A `Ref` returned by an archive
-borrows that archive and cannot be cloned. `retain_archive_context()` keeps the
-archive alive and exposes its context through `as_ref()`. `aeron_owned()` returns
-a clone of the archive's client, which does not keep the archive open.
-To share an owning context in setup code, create it inside an `Rc` and clone
-the `Rc`.
+| Call | Cost |
+| --- | --- |
+| `progress.check()` on a [recording](#waiting-for-a-recording) | Reads shared memory. Never waits |
+| `ps.poll_messages(..)` on a [persistent subscription](#persistent-subscriptions) | Polls its Archive connection, then delivers messages |
+| `archive.do_work()`, `archive.poll_for_error()` | A lock, and one look for an answer from the Archive |
+| `publication.get_archive_position()` | A lock and a scan of all the driver's counters |
+| Every request, such as `start_recording`, `start_replay` or `list_recordings_fn` | Waits for the Archive's answer. Sleeps for up to 1 ms between looks |
 
-Native fragment assemblers and callback-only structs such as
-`AeronArchiveRecordingDescriptor` are also not cloneable. See
-[Callback arguments are borrowed](https://github.com/gsrxyz/rusteron/blob/main/rusteron-client/README.md#callback-arguments-are-borrowed).
-For plain data structs, `.clone_struct()` makes a shallow copy. It is `unsafe`
-when the struct holds pointers such as strings.
+To change how requests wait, create the context with
+`AeronArchiveContext::with_idle_strategy(NativeIdleStrategy::Yielding)` or another
+[strategy](client-guide.md#the-conductor-thread).
 
-### Resource management
+## Waiting for a recording
 
-Most methods take `&self` and update the C resource without transferring ownership.
-Owning constructors and completed asynchronous registrations clean up native
-resources. A borrowed getter does not create an independent native owner.
+The Archive shows how far it has recorded in a counter, which clients of the same media driver can read.
+[`wait_for_recording`](archive.md#2-wait-for-the-archive) does it in three steps:
 
-`archive.get_archive_context()`, the pollers and other getters return a `Ref`, which
-borrows the archive. The compiler rejects dropping or closing the archive while
-you still use the result. Retained-callback setters and new archive connections
-need an owning context and reject a borrowed one. See
-[the migration guide](migrating_0.2_to_0.3.md#archive-ownership-and-strings).
+1. Find the counter with `RecordingPos::find_counter_id_by_session`. It returns `None` until the Archive has
+   created the counter, so look again on the next pass.
+2. Create a `RecordingProgress` from the counter ID.
+3. Call `check()` on each pass. It never waits. Compare the position with the one that your last `offer` returned.
 
-### Handlers and errors
+| `check()` returns | What to do |
+| --- | --- |
+| `Recording(position)` | The Archive has everything up to `position` |
+| `Stopped`, `CounterReplaced` | The recording has ended. It may still have reached your position: compare `archive.get_stop_position(id)` |
 
-Retained-callback setters accept a closure or callback implementation by value.
-The registering resource keeps it alive. The setter returns a `SharedHandler`
-for synchronised state access.
-For synchronous polling, pass a stack closure:
+- Pass the ID from `archive.get_archive_id()` to the lookup when several Archives share the driver.
+- If you choose session IDs yourself, several recorded streams can have the same one. Then use
+  `find_counter_id_by_recording_id`, not the session ID lookup or `publication.get_archive_position()`.
 
-```rust,no_run
-# use rusteron_archive::*;
-# fn snippet(archive_context: &AeronArchiveContext, subscription: &AeronSubscription) -> Result<(), AeronCError> {
-// retained (e.g. an error handler on the archive context)
-archive_context.set_error_handler(Some(|code: i32, msg: &str| eprintln!("archive error {code}: {msg}")))?;
+**On another host**, you cannot read that counter. Ask the Archive instead:
 
-// synchronous poll, note the fragment-limit argument
-subscription.poll_fn(|buf: &[u8], header: &AeronHeader| println!("{} bytes", buf.len()), 10)?;
-# Ok(()) }
+1. Call `archive.find_last_matching_recording(0, channel_part, stream_id, session_id)?`. It returns `None` until a
+   recording matches. `channel_part` is any part of the recorded channel.
+2. Call `archive.get_max_recorded_position(id)?` until it reaches your position.
+
+Set a deadline for both steps. If you choose session IDs yourself, step 1 can return an older recording with the same
+one. That recording has stopped, so its position never moves, and `get_stop_position(id)?` is `Some`.
+
+## Finding recordings
+
+- `list_recordings_fn(from_id, limit, closure)?` calls your closure for each recording and returns how many there
+  were. Do not call the Archive inside the closure. Keep a copy with `descriptor.to_owned()`.
+- `find_recording_for_stream(stream_id)?` returns the newest recording of a stream. It reads the whole list, so save the
+  recording ID instead of asking on every start.
+- `get_recording_position(id)?` is `Some` only while the recording runs, and `get_stop_position(id)?` only after it
+  has stopped. `get_max_recorded_position(id)?` works in both cases.
+
+**Do not restart a consumer at the end of the recording.** It would skip the messages that it has not read. Start at
+[the consumer's own position](#after-a-crash-of-the-archive-or-its-driver).
+
+## Replay limits
+
+A replay starts at the beginning of the recording. `position(..)` starts it after a message that you name by its
+position. Take that from `offer`, or from `header.position()` of a whole message: in one fragment of a long message, it
+points inside the message. It must also lie before the end of a stopped recording. `limit(..)` chooses the end:
+
+| `ReplayLimit` | The replay ends |
+| --- | --- |
+| `Available` (default) | At what is recorded when the Archive gets the request, even if the recording goes on |
+| `FollowLive` | When the recording stops. Until then it delivers what is added |
+| `Bytes(n)` | After `n` bytes, headers and padding included. It finishes the fragment that it is in, so a long message can be cut between two fragments |
+
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:replay_limits}}
 ```
 
-`Handlers::NONE` fits any optional callback slot.
-
-<a id="why-replaced-handlers-stay-alive"></a>
-
-### Replacing handlers on a context
-
-`AeronArchiveAsyncConnect::new_with_aeron()` copies the C archive context, including
-its handler pointers, before you poll for the connection. Replacing a handler on the
-original context afterwards changes only that context. The connection keeps the handler
-it copied. Configure handlers before starting a connection.
-
-- The error, recording-signal, delegating-invoker and custom idle-strategy setters
-  replace the context's retained handler after a successful C call. Replacing or
-  clearing an unused handler frees its captured values.
-- A pending connection keeps the registrations it copied. On success they move to the
-  connected archive. Explicit `SharedHandler` clones can keep a callback alive longer.
-- A connection keeps its source context alive, because C borrows the idle-strategy state.
-- An archive-owned context is borrowed. Its retained-callback setters and connection
-  methods return an error before changing C. Configure an owning context before
-  connecting.
-- Replacing a running or borrowed callback returns an error. Change it after the call
-  finishes.
-- Set the idle strategy before connecting. Replacing it afterwards is unsafe in
-  Aeron 1.54.4, because closing the context frees the replacement's state.
-
-### Replacing callback state through its handler
-
-Keep the `SharedHandler` returned by the original setter when updates can wait
-for a running callback. `handler.lock()` gives exclusive access to its state.
-Changing that state also affects connections that copied the same native handler
-pointer. It does not register another callback.
-
-A shared handler uses a mutex for state updates and each callback call, so keep
-updates short. For transport receive loops, use `poll_fn` or an owned assembler,
-which take no callback mutex. See [callback costs](thread-safety.md#hot-path-behaviour).
-
-A concrete callback struct can update its fields without dynamic dispatch. To
-replace it with different closure types, register a boxed callback:
-
-```rust,no_run
-use rusteron_archive::*;
-
-# fn replace(context: &AeronArchiveContext) -> Result<(), AeronCError> {
-type ErrorCallback = Box<dyn FnMut(i32, &str) + Send>;
-let callback: ErrorCallback = Box::new(|code, message| {
-    eprintln!("first: {code}: {message}");
-});
-let handler = context.set_error_handler(Some(callback))?.unwrap();
-
-let replacement: ErrorCallback = Box::new(|code, message| {
-    eprintln!("second: {code}: {message}");
-});
-let previous = std::mem::replace(&mut *handler.lock(), replacement);
-drop(previous); // Drop captured values after releasing the handler lock
-# Ok(()) }
-```
-
-The boxed form adds a dynamic call. Keep the returned handler. Passing another
-handler as the setter's callback value adds a wrapper and another lock.
-
-Replacement waits for an active callback and must not be attempted from inside
-that callback. Use a slot when replacement must finish while an earlier
-call is still running, or when a callback must replace or clear itself.
-
-### Changing a callback without waiting for an active call
-
-<a id="changing-a-callback-without-registering-another-handler"></a>
-
-Use `AeronErrorHandlerSlot` for replacement that does not wait for the previous
-callback to finish. Register the slot once, then use `set` to replace its callback
-or `clear` to remove it. The C handler stays registered.
-
-```rust
-use rusteron_archive::{AeronArchiveContext, AeronErrorHandlerSlot};
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let ctx = AeronArchiveContext::new()?;
-let handler = AeronErrorHandlerSlot::new();
-ctx.set_error_handler(Some(handler.clone()))?;
-
-let label = String::from("first");
-handler.set(move |code, message| eprintln!("{label}: {code}: {message}"));
-handler.set(|code, message| eprintln!("second: {code}: {message}"));
-handler.clear();
-# Ok(())
-# }
-```
-
-Old callbacks and their captured values are freed after their last call finishes.
-Archive connections share the slot, so they also use the new callback.
-
-Captures must be owned and safe to move between threads. Calls to the same callback
-run one at a time. A callback can replace or clear itself, but calling itself again
-deadlocks. A non-empty slot takes two internal mutex locks and clones an `Arc` per
-call. Called through a retained handler, it adds the handler's own lock, which makes three.
-
-The [runnable example](https://github.com/gsrxyz/rusteron/blob/main/rusteron-archive/examples/replaceable_error_handler.rs)
-needs no archive server:
-
-```sh
-cargo run -p rusteron-archive --features precompile,static --example replaceable_error_handler
-```
-
-The client, archive and media driver crates provide named slots for callbacks.
-For callbacks that return a value, choose what to return when empty. This slot
-returns `AERON_ACTION_ABORT` until you set a callback:
-
-```rust
-use rusteron_archive::{
-    AeronControlledFragmentHandlerSlot,
-    bindings::aeron_controlled_fragment_handler_action_t::AERON_ACTION_ABORT,
-};
-
-let handler = AeronControlledFragmentHandlerSlot::new(|| AERON_ACTION_ABORT);
-```
-
-Handler registration, callbacks, error checking and idle strategies work as in
-`rusteron-client`:
-
-- [Client handlers and callbacks](https://github.com/gsrxyz/rusteron/blob/main/rusteron-client/README.md#handlers-and-callbacks)
-- [Client errors and offer results](https://github.com/gsrxyz/rusteron/blob/main/rusteron-client/README.md#errors--offer-results)
-- [Client idle strategies](https://github.com/gsrxyz/rusteron/blob/main/rusteron-client/README.md#idle-strategies)
-
-Archive control operations such as `start_recording`, `start_replay` and
-`stop_recording_subscription` return `Result<_, AeronArchiveError>`.
-The error contains an `AeronArchiveErrorCode` and the archive's message.
-Constructors, async-connect and context setters return `AeronCError`.
-`From<AeronArchiveError> for AeronCError` keeps `?` working across both and
-preserves the native code and captured message.
-
-Known codes map to Aeron's public `AERON_ARCHIVE_ERROR_CODE_*` and
-`AERON_ARCHIVE_CLIENT_ERROR_*` constants. Other errors keep their numeric code and
-sign in `Unknown(code)`.
-
-Archive error handlers receive positive native codes. Convert them with
-`AeronArchiveErrorCode::from_native_code(code)`, which also accepts negative
-thread-local Archive codes. `as_native_code()` returns the negative code for a
-known variant and the original value for an unknown code.
-
----
-
-## Replaying an empty recording
-
-`AeronArchiveReplayParams` uses `position(-1)` to start at the recording's start position.
-Use `length(-2)` to replay all available data and stop. An empty recording returns
-`AeronArchiveErrorCode::EmptyRecording`, whether it is still recording or has stopped.
-Use `length(-1)` to follow a live recording. That replay waits for new messages when the
-recording is empty.
-
-```rust
-use rusteron_archive::AeronArchiveReplayParams;
-
-let replay_available = AeronArchiveReplayParams::builder()
-    .position(-1)
-    .length(-2)
-    .build()?;
-let follow_live = AeronArchiveReplayParams::builder()
-    .position(-1)
-    .length(-1)
-    .build()?;
-# Ok::<(), rusteron_archive::AeronCError>(())
-```
-
-Truncating a recording stops its active replays. Stop recording before calling
-`truncate_recording`.
-
-An Archive connection needs an `Aeron` client. Pass it to
-`AeronArchiveAsyncConnect::new_with_aeron`, or set it with `set_aeron` before `new`.
-Name the client on its `AeronContext`. The Archive context's `set_client_name` names
-the Archive control session counter. Names must fit in 100 UTF-8 bytes.
-
----
-
-## Duty cycle
-
-Each object is driven by its own call, once a cycle:
-
-| Object | Call | Notes |
-|---|---|---|
-| `Aeron` client | Nothing with its conductor thread, the default. With an agent invoker, call `main_do_work()`. | Archive operations also run an agent-invoker conductor. See [client agent invoker](thread-safety.md#client-agent-invoker). |
-| `AeronArchive` | `archive.do_work()` | Runs an agent-invoker client's conductor, then hands one recording signal to the context's consumer, or one archive error to its error handler. With a conductor thread only the second part is left, and it can be skipped if you use neither a signal consumer nor errors for requests no longer awaited, because blocking calls dispatch the signals they meet. |
-| Persistent subscription | `ps.poll_fn(..)` | Drives its own archive client. With the agent invoker every poll also runs the client's conductor, so many persistent subscriptions on one client should use its conductor thread. |
-| `AeronArchiveReplayMerge` | `unsafe { AeronArchiveReplayMerge::new(..) }`, then `merge.poll_fn(..)` | Poll the subscription only through the merge, never on another thread. Until it has merged or failed, poll only the merge and leave its archive client alone. `archive.do_work()`, `poll_for_error` and blocking calls read the same responses, skip the merge's, and stall it until its progress timeout. Archive errors come back as `Err` from the merge's poll. |
-
-```rust,no_run
-# use rusteron_archive::*;
-# fn snippet(archive: &AeronArchive, ps: &mut AeronArchivePersistentSubscription) -> Result<(), AeronCError> {
-loop {
-    archive.do_work()?;
-    ps.poll_fn(|message, _header| { /* a replayed or live message */ }, 100)?;
-}
-# }
-```
-
-Each persistent subscription has its own Archive client, and every poll checks its
-control session before reading the live image. Each poll costs a little more than a
-plain subscription poll. With the agent invoker, every poll also runs the client's
-conductor, so use the conductor thread when you run many persistent subscriptions on
-one client.
-
-Blocking archive calls use the C client's default backoff strategy between
-polls. Aeron C++ yields instead. Use `archive_context.set_idle_strategy(..)` to
-replace the default strategy.
-
-`archive.do_work()` fails only on an archive error its context has no error handler for. Client faults go to the client's error handler, and a lost archive shows as `archive.get_control_response_subscription().is_connected()` turning false.
-
----
+An `Available` replay of an empty recording fails with `AeronArchiveErrorCode::EmptyRecording`. A `FollowLive` replay
+of one waits for the first message, if the recording is still running.
 
 ## Persistent subscriptions
 
-A persistent subscription replays a recording from a start position, then merges into the live stream. A consumer catches up on history without missing new messages and without a gap at the handover. It needs Aeron Archive 1.51.0 or later.
+A persistent subscription replays a recording, then changes over to the live stream. If it loses the live stream,
+it goes back to the recording and joins again later. It needs Aeron Archive 1.51 or later.
 
-- [Aeron persistent subscription release notes](https://aeron.io/software-release/persistent-subscriptions-replay-to-live-transitions/)
-- [Aeron wiki on persistent subscriptions](https://github.com/aeron-io/aeron/wiki/Persistent-Subscriptions)
+The first change from the recording to the live stream misses and repeats nothing. **Losing the live stream during a poll
+can repeat or lose messages, and you get no error:**
 
-Create one with
-`PersistentSubscriptionBuilder::new_with_aeron(&archive_context, &aeron)` and
-`build()`. The subscription and its archive context share one client.
-Implement `PersistentSubscriptionListener` to receive state changes and errors.
-The builder exposes the fields of Aeron's `PersistentSubscription.Context`.
+- The messages of that poll can come again.
+- Rarely, a message of three or more fragments is lost. With the default MTU, that is one longer than 2,752 bytes.
 
-```rust,no_run
-# use rusteron_archive::{Aeron, AeronArchiveContext, AeronPublication};
-# fn snippet(archive_context: &AeronArchiveContext, aeron: &Aeron, publication: &AeronPublication, recording_id: i64) -> Result<(), Box<dyn std::error::Error>> {
-use rusteron_archive::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+This happens in Aeron's C code when the driver drops a slow subscriber of a `tether=false` channel, or when the publisher
+revokes its publication. Put a sequence number in each message, skip the numbers that you have already seen, and treat a
+missing number as an error. Or use a client in [invoker mode](thread-safety.md#client-agent-invoker) for this
+subscription. In our tests with a slow subscriber, that client repeated and lost nothing.
 
-// `archive` is a connected AeronArchive. Record and publish history first, then resolve recording_id
-let live_channel = "aeron:ipc";
-let stream_id = 1001;
-
-struct MyListener { live_joined: Arc<AtomicUsize> }
-impl PersistentSubscriptionListener for MyListener {
-    fn on_live_joined(&self) { self.live_joined.fetch_add(1, Ordering::SeqCst); }
-    fn on_live_left(&self)  { /* fell back to replay */ }
-    fn on_error(&self, code: i32, msg: &str) { eprintln!("ps error {code}: {msg}"); }
-}
-let live_joined = Arc::new(AtomicUsize::new(0));
-
-// one client for the subscription and its archive context
-let mut ps = PersistentSubscriptionBuilder::new_with_aeron(&archive_context, &aeron)?
-    .live_channel(live_channel)?        // the live stream to join
-    .live_stream_id(stream_id)?
-    .replay_channel("aeron:udp?endpoint=localhost:0")?  // scratch channel for the replay
-    .replay_stream_id(stream_id + 1)?
-    .start_from_beginning()?            // replay from the start, or use .start_from_live()
-    .recording_id(recording_id)?        // which recording to replay
-    .listener(MyListener { live_joined: live_joined.clone() })?
-    .build()?;
-
-// Replay runs first, then the subscription joins live. `ps.poll_fn()` drives its own
-// archive client, so it needs nothing from `archive`. A control loop still calls
-// `archive.do_work()` each cycle, see Duty cycle. Check `has_failed()` each
-// iteration for terminal failure and stop once `is_live()`
-while !ps.is_live() {
-    if ps.has_failed() {
-        return Err(format!("persistent subscription failed: {:?}", ps.get_failure_reason()).into());
-    }
-    let _ = publication.offer(b"live"); // NotConnected/BackPressured are fine to skip in a demo
-    ps.poll_fn(|buf, _hdr| { /* an assembled replayed or live message */ }, 100)?;
-}
-
-ps.close()?;
-# Ok(()) }
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:persistent_subscription}}
 ```
 
-`ps.poll_fn()` runs the persistent subscription state machine and its Archive
-client. It needs no calls on your `AeronArchive`. See [Duty cycle](#duty-cycle)
-for what else to call each cycle. Loop until `ps.is_live()` returns true.
-Check `ps.has_failed()` each iteration and use `get_failure_reason()` on failure.
-The listener's `on_error` reports every error, including terminal ones. `on_live_left` and
-`on_live_joined` can run repeatedly if the subscription loses and rejoins the
-live stream.
+- `recording_id` is needed even if you start live. Save it when you record.
+- `live_channel` is the channel that a live **subscriber** would use, and `live_stream_id` is the recorded stream.
+  If several publishers share the stream, add `session-id` to the channel.
+- Give the replay a stream ID of its own, and a channel that the Archive can reach. For an Archive on another host,
+  replace `localhost` with your own address.
+- `start_position` takes `StartPosition::Beginning`, `StartPosition::At(position)` or `StartPosition::Live`. The
+  default is `Live`, with no replay.
+- Many persistent subscriptions can share a client. Give each one an Archive context of its own, and do not change
+  that context while the subscription is open.
 
-A persistent subscription reassembles fragments itself, so your handler receives whole messages directly:
+The optional listener tells you when the subscription joins and leaves the live stream. It runs on the thread that polls.
 
-```rust,no_run
-# use rusteron_archive::*;
-# fn snippet(ps: &mut AeronArchivePersistentSubscription) -> Result<(), AeronCError> {
-loop {
-    // handler receives whole messages, so no assembler is needed
-    ps.poll_fn(|buf, _hdr| { /* handle reassembled message */ }, 100)?;
-}
-# }
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:persistent_listener}}
 ```
 
-Poll with `ps.poll_fn`, or `ps.controlled_poll_fn` for the controlled form, rather than
-a fragment assembler. Every message already arrives whole, so an assembler on a
-persistent subscription only adds a call per message. It still works if you want to
-share handler code with plain subscriptions. Pass it to `ps.poll`, for example through
-`AeronFragmentClosureAssembler::with`, and it passes each message through unchanged.
-`AeronControlledFragmentClosureAssembler` and `ControlledFragmentAssembler` work the same
-way with `ps.controlled_poll`.
+<a id="duty-cycle"></a>
 
-```rust,no_run
-# use rusteron_archive::*;
-# fn snippet(ps: &mut AeronArchivePersistentSubscription) -> Result<(), AeronCError> {
-let mut assembler = AeronFragmentClosureAssembler::new()?;
-let mut total = 0;
-loop {
-    ps.poll(&mut assembler.with(|msg, _hdr| total += msg.len()), 100)?;
-}
-# }
+### Poll it
+
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:duty_cycle}}
 ```
 
-The examples cover these cases:
+- Check `has_failed()` after **every** poll. A failed subscription can return zero work for ever, with no error.
+- Remember a position only after you have processed the message. [After a
+  crash](#after-a-crash-of-the-archive-or-its-driver) you start from it.
+- Use `poll_messages` or `controlled_poll_messages`, never both on one subscription. Each has its own buffer for a
+  long message.
+- The closure gets whole messages, so you need no assembler. Count messages there: the work count includes other steps.
+- `ps.is_live()` is true once the subscription has changed over. It can still be behind.
 
-| Example | Behaviour |
+**The first receiver of a UDP stream can wait before it joins.** Say the Archive records on the publisher's host, the
+publisher's channel has `ssc=true`, and nobody else receives the stream. No receiver then holds the publisher
+back, and your subscription can need up to the image liveness timeout, 10 seconds by default, to join. It misses and
+repeats nothing. To avoid the wait, keep another receiver on the stream, or shorten `AERON_IMAGE_LIVENESS_TIMEOUT` on
+the subscriber's driver.
+
+### After a crash of the Archive or its driver
+
+A persistent subscription alone does not protect you from an Archive crash. A live message can arrive before the
+Archive has recorded it. The crash then loses it from the recording, and a new message takes its position.
+[Resume without losing messages](client-guide.md#resume-without-losing-messages) has the rules to follow. It also
+covers power loss and an Archive that refuses to start.
+
+These errors mean that your start position was not recorded. Start from a position that is.
+
+| Error contains | Cause |
 | --- | --- |
-| [`record_and_replay.rs`](https://github.com/gsrxyz/rusteron/blob/main/rusteron-archive/examples/record_and_replay.rs) | Record a stream, find the recording and replay it |
-| [`persistent_subscription.rs`](https://github.com/gsrxyz/rusteron/blob/main/rusteron-archive/examples/persistent_subscription.rs) | Replay history and join a live stream |
-| [`archive_error_handling.rs`](https://github.com/gsrxyz/rusteron/blob/main/rusteron-archive/examples/archive_error_handling.rs) | Handle context errors, recording signals and reconnects |
-| [`persistent_subscription_failover.rs`](https://github.com/gsrxyz/rusteron/blob/main/rusteron-archive/examples/persistent_subscription_failover.rs) | Rejoin a live stream after its publisher resumes the same session |
-| [`replay_merge.rs`](https://github.com/gsrxyz/rusteron/blob/main/rusteron-archive/examples/replay_merge.rs) | Replay history, then merge into a live multi-destination stream |
-| [`recording_throughput.rs`](https://github.com/gsrxyz/rusteron/blob/main/rusteron-archive/examples/recording_throughput.rs) | Measure publishing and recording rates and list recording descriptors |
-| [`recording_replication.rs`](https://github.com/gsrxyz/rusteron/blob/main/rusteron-archive/examples/recording_replication.rs) | Replicate a finished recording between archives and verify the copy |
+| `must be less than the limit position` | The recording ends before the start position. |
+| `does not point to a valid frame` | New messages of another size have taken the position. |
 
-Run the standalone subscription example with
-`cargo run --release --features "static precompile" --example persistent_subscription`.
+To continue a recording that stopped:
 
-Blocking control requests return `AeronArchiveError` with a typed `code`.
-`archive.poll_for_error()` reads unsolicited errors with their typed code and
-full message. It returns `Some(error)` even when the message is empty.
-The error-handling example shows both forms. The replication example follows
-Aeron's `RecordingReplicator` sample.
+1. Read `stop_position` from its `RecordingDescriptor`. If it is `None`, the Archive is still recording. Try later.
+2. Add an exclusive publication with the recording's session ID. Give its channel that position with
+   `AeronUriStringBuilder::set_initial_position`, and the recording's MTU with `mtu_length`. The error
+   `existing publication has clashing sessionId` means that the old publication is not gone yet. Try again.
+3. Call `archive.extend_recording`.
+4. Send nothing until the recording's [position counter](#waiting-for-a-recording) exists.
 
----
+The `resume` function of the [reconnect example](../ergo-aeron/examples/reconnect.rs) does this.
+
+If only the Archive crashes, your client and the live stream keep running, but nothing is recorded:
+
+- By default, `RecordingProgress::check` returns `Stopped` after about 10 seconds. Until then, an IPC publisher gets
+  back pressure once its window is full.
+- The publisher must then close its publication and continue the recording with a new one.
+- The restarted Archive has a new counter, and a new ID unless you set `aeron.archive.id`. Publisher and consumer must
+  connect to it again and look the counter up again.
+
+## Replay merge
+
+A replay merge moves a UDP subscription that you manage from history to live messages, once. Prefer a persistent
+subscription, unless you need to control the live subscription yourself. The
+[replay merge example](../ergo-aeron/examples/replay_merge.rs) shows all of it.
+
+1. Give the merge an Archive connection of its own. Any other call on that connection can take an answer that the
+   merge waits for. One context can make both connections, as below.
+2. Create a UDP subscription with `control-mode=manual`, the live stream ID and the publisher's session ID. Pass it to
+   `AeronArchiveReplayMerge::new`, with the replay and live destinations.
+3. Poll the merge until `is_merged()`, as below. Set a deadline, because two cases never end: a subscriber that is
+   slower than the publisher, and a publisher that has stopped.
+4. Drop the merge and its clones. Then poll the subscription directly.
+
+The two connections:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/replay_merge.rs:two_connections}}
+```
+
+The loop:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/replay_merge.rs:merge_loop}}
+```
+
+- If a deadline passes, drop the merge. Start a new one when the publisher is back: at your last position if it
+  continues the recording, or at the beginning if it makes a new one.
+- Dropping an unfinished merge waits for the driver. If the driver has died, that takes up to 10.5 seconds by default.
+
+## Errors
+
+A request that the Archive refuses returns an `AeronArchiveError`. Match on its `code`, an `AeronArchiveErrorCode`.
+Settings and `connect` return an `AeronCError`. In a function that returns `AeronCError`, `?` converts the first into
+the second.
+
+An error can also arrive after you stopped waiting for it. If you hold an Archive connection, call `archive.do_work()`
+now and then on its thread:
+
+- It passes late errors to the context's error handler. Without a handler it returns them.
+- It passes recording signals, such as start and stop, to the context's signal consumer.
+- It returns an error when the connection is lost, before your next request finds out.
+
+Set handlers on the context before you connect. A connection keeps the ones that its context had then. To
+change one later, keep the `SharedHandler` that the setter returned, and change what is inside
+`handler.lock()`. Never do that from inside the callback, because it would wait for itself.
+
+### When the Archive goes away
+
+After a crash, the client finds the Archive's connection gone, by default within about 10 seconds. The next call returns
+`NotConnected`, and later calls on that connection return `IllegalState`. Call `archive.do_work()` every few seconds
+on a connection that you keep: the Archive can close one that nobody reads.
+
+1. Drop the connection, its clones and the contexts from `retain_archive_context()`.
+2. Call `client.check_open()`. If the client has closed too, [create everything
+   again](client-guide.md#driver-failure-and-reconnecting).
+3. Connect again. A request that timed out may have worked, so look at which recordings and replays run
+   before you repeat it.
+
+The [error handling example](../ergo-aeron/examples/archive_error_handling.rs) does this.

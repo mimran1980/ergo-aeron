@@ -1,0 +1,53 @@
+[package]
+name = "ergo-aeron-sys"
+version = "0.1.0+aeron.1.54.4"
+authors.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Raw bindings to the Aeron C client, media driver and archive client, and links to Aeron's static libraries"
+keywords = ["aeron", "ffi", "bindings"]
+categories = ["external-ffi-bindings"]
+readme = "README.md"
+repository = "https://github.com/mimran1980/ergo-aeron"
+homepage.workspace = true
+links = "aeron"
+build = "build/main.rs"
+include = ["Cargo.toml", "build/**", "src/**", "codecs/**", "LICENSE-*"]
+
+[features]
+default = ["client"]
+client = []
+archive = ["client"]
+media-driver = ["client"]
+test-loss = ["media-driver"]
+vendored = []
+
+# docs.rs builds default features only: without these, its pages lack the archive and media_driver modules.
+# Its default targets include Windows, which has no bindings (src/bindings/<target>), so the targets are the ones
+# that do, with the first as the landing page. ergo-aeron and ergo-aeron-driver list the same targets.
+[package.metadata.docs.rs]
+features = ["archive", "media-driver"]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+]
+
+[build-dependencies]
+cc = { workspace = true }
+cmake = { workspace = true }
+ergo-aeron-src = { version = "=0.1.0", path = "../ergo-aeron-src" }
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
+ergo-aeron-sys-aarch64-apple-darwin = { version = "=0.1.0", path = "../ergo-aeron-sys-aarch64-apple-darwin" }
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"))'.dependencies]
+ergo-aeron-sys-aarch64-unknown-linux-gnu = { version = "=0.1.0", path = "../ergo-aeron-sys-aarch64-unknown-linux-gnu" }
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))'.dependencies]
+ergo-aeron-sys-x86_64-unknown-linux-gnu = { version = "=0.1.0", path = "../ergo-aeron-sys-x86_64-unknown-linux-gnu" }
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "musl"))'.dependencies]
+ergo-aeron-sys-x86_64-unknown-linux-musl = { version = "=0.1.0", path = "../ergo-aeron-sys-x86_64-unknown-linux-musl" }

@@ -1,0 +1,18 @@
+# ergo-aeron integration tests
+
+Tests that use `ergo-aeron` the way an application does, through its public API only. Unit tests live beside the code in `ergo-aeron/src/`, and the ownership and lifetime compile checks are doctests (see [CONTRIBUTING.md](../../CONTRIBUTING.md)). Run these with `cargo test -p ergo-aeron --tests`, or everything with `just test`.
+
+| Group | Files |
+| --- | --- |
+| Client behaviour | `edge_cases`, `failed_connect` (Linux only), `lifecycle`, `recording_position`, `soundness_regression` |
+| What arrives when a consumer stalls, a network path drops or a publisher stops | `delivery` |
+| Closing handles after the driver has gone | `recovery` |
+| Archive (each starts a Java Archive: they need `java`, and build Aeron's jars with Gradle on first use) | `archive_edge_cases`, `authentication` |
+| Driver extensions | `driver_extensions` |
+| Idle strategies, chosen and read back in a crate that forbids `unsafe` | `idle_strategies` |
+| Value APIs and ownership of callbacks | `client_value_apis`, `media_driver_value_apis`, `callback_ownership` |
+| Thread-safety checks, also run under ThreadSanitizer by `just test-tsan` | `client_thread_safety`, `archive_thread_safety`, `media_driver_thread_safety`, `tsan_detection` (deliberate races, ignored in normal runs; `scripts/test-tsan.sh` requires TSan to report them) |
+| Raw bindings | `sys_bindings` |
+| Book code | `book_snippets` holds the fragments the book includes |
+
+CI runs these files in the Test, AddressSanitizer, ThreadSanitizer and Valgrind jobs ([`.github/workflows`](../../.github/workflows/README.md)).

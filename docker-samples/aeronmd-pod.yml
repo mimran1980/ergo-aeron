@@ -1,0 +1,60 @@
+# aeronmd and an application in one pod. Needs Kubernetes 1.29 or later, for native sidecars.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: my-app
+spec:
+  terminationGracePeriodSeconds: 30
+  # One non-root user for both containers, so that they can share the driver's files.
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile: {type: RuntimeDefault}
+  # A native sidecar starts before the application and stops after it.
+  initContainers:
+    - name: aeronmd
+      restartPolicy: Always
+      image: my-app:latest
+      imagePullPolicy: IfNotPresent
+      command: ["aeronmd"]
+      securityContext: &restricted {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+      # Whole CPUs, with requests equal to limits, so that a node with the static CPU policy gives the container its
+      # own. With hyper-threading, ask for 6 here and 4 below.
+      resources:
+        requests: {cpu: "3", memory: 768Mi}
+        limits: {cpu: "3", memory: 768Mi}
+      volumeMounts: &shm
+        - {name: shm, mountPath: /dev/shm}
+      env:
+        - {name: AERON_DIR, value: /dev/shm/aeron}
+        - {name: AERON_TERM_BUFFER_SPARSE_FILE, value: "false"}
+        # CPU 0 is the first one that this container has. Without the static CPU policy, leave out these five lines.
+        - {name: AERON_THREAD_AFFINITY_USE_CPUSET_OFFSETS, value: "true"}
+        - {name: AERON_CONDUCTOR_CPU_AFFINITY, value: "0"}
+        - {name: AERON_DRIVER_NATIVE_RESOURCE_AGENT_CPU_AFFINITY, value: "0"}
+        - {name: AERON_SENDER_CPU_AFFINITY, value: "1"}
+        - {name: AERON_RECEIVER_CPU_AFFINITY, value: "2"}
+        - {name: AERON_SENDER_IDLE_STRATEGY, value: noop}
+        - {name: AERON_RECEIVER_IDLE_STRATEGY, value: noop}
+      # The application starts once the driver has made its control file.
+      startupProbe:
+        exec: {command: ["test", "-s", "/dev/shm/aeron/cnc.dat"]}
+        periodSeconds: 1
+        failureThreshold: 60
+  containers:
+    - name: my-app
+      image: my-app:latest
+      imagePullPolicy: IfNotPresent
+      command: ["my-app"]
+      securityContext: *restricted
+      resources:
+        requests: {cpu: "2", memory: 256Mi}
+        limits: {cpu: "2", memory: 256Mi}
+      volumeMounts: *shm
+      env:
+        - {name: AERON_DIR, value: /dev/shm/aeron}
+        - {name: AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY, value: "true"}
+  volumes:
+    - name: shm
+      emptyDir: {medium: Memory, sizeLimit: 512Mi}

@@ -1,0 +1,6 @@
+# LeakSanitizer suppressions for the AddressSanitizer job. Each entry is a leak in Aeron's own C,
+# with the reason; fix the cause upstream and drop the entry, never suppress an ergo-aeron leak.
+
+# Aeron 1.54.4: the UDP channel parsed for a remove-receive-destination command is not freed
+# (aeron_udp_channel_do_initial_parse, called at aeron_driver_conductor.c:6226).
+leak:aeron_driver_conductor_on_remove_receive_network_destination

@@ -1,158 +1,82 @@
 #!/usr/bin/env bash
-# valgrind-run.sh builds the workspace, then runs each test binary under Valgrind.
-#
-# This script is the Docker ENTRYPOINT for test-valgrind / test-valgrind2.
-# Running `valgrind cargo test` wraps the Cargo *build* process, not the test
-# binaries themselves. This script fixes that by separating the two phases.
-#
-# Exit code: non-zero if any test binary or valgrind invocation fails.
-
+# Run the test binaries under Memcheck. Wrapping Cargo would check the build instead.
 set -euo pipefail
+java -version
+javac -version
+export ERGO_AERON_SYS_FROM_SOURCE=1 ERGO_AERON_VALGRIND=1
+export RUSTFLAGS="-C target-cpu=x86-64"
+unset CARGO_BUILD_TARGET CARGO_ENCODED_RUSTFLAGS
+CARGO=$(command -v "${CARGO:-cargo}")
+export CARGO
 
-SUPP_FILE="${VALGRIND_SUPP:-/work/valgrind.supp}"
-CARGO="${CARGO:-cargo}"
-GEN_SUPPRESSIONS="${VALGRIND_GEN_SUPPRESSIONS:-0}"
-
-# Keep cargo/rustup lookup stable for trybuild subprocesses spawned by tests.
-export PATH="/usr/local/cargo/bin:${PATH}"
-if command -v cargo >/dev/null 2>&1; then
-  export CARGO="$(command -v cargo)"
-fi
-export RUSTERON_VALGRIND=1
+# A busy agent can starve the thread it waits for under Valgrind.
 for agent in CONDUCTOR SENDER RECEIVER SHAREDNETWORK SHARED; do
   export "AERON_${agent}_IDLE_STRATEGY=yield"
 done
-unset CARGO_BUILD_TARGET || true
-unset CARGO_ENCODED_RUSTFLAGS || true
-export RUSTFLAGS="-C target-cpu=x86-64"
+options=(--tool=memcheck --fair-sched=yes --track-origins=yes --leak-check=full
+         --show-leak-kinds=all --num-callers=30 --gen-suppressions=all)
+generate=${VALGRIND_GEN_SUPPRESSIONS:-0}
+if [[ $generate == 1 ]]; then
+  options+=(--track-fds=yes)
+else
+  # The Rust runtime keeps some allocations reachable until exit.
+  options+=(--error-exitcode=1 "--errors-for-leak-kinds=definite,possible" -s
+            --suppressions="${VALGRIND_SUPP:-/work/valgrind.supp}")
+fi
 
-echo "=== Phase 1: build test binaries ==="
-# --no-run builds but does not execute; --message-format=json lets us extract
-# the exact paths of the compiled test executables via jq.
-BINARIES=$(
-  COPY_BINDINGS=true \
-  "$CARGO" test --workspace --no-run --message-format=json \
-  | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable'
+binaries=$(
+  "$CARGO" test --workspace --no-run --message-format=json |
+    jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable'
 )
+[[ -n $binaries ]] || { echo "No test binaries found" >&2; exit 1; }
 
-if [[ -z "$BINARIES" ]]; then
-  echo "ERROR: no test binaries found after build" >&2
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+failed=0
+client=0
+sys=0
+smoke=0
+timings=()
+while IFS= read -r bin; do
+  name=${bin##*/}
+  case "$name" in
+    # The generator tests compare text and call no Aeron C code.
+    ergo_aeron_code_gen-*|ergo_aeron_regen-*) continue ;;
+    ergo_aeron-*) client=1 ;;
+    ergo_aeron_sys-*) sys=1 ;;
+    smoke-*) smoke=1 ;;
+  esac
+  echo "=== Valgrind: $name"
+  start=$SECONDS
+  status=0
+  timeout --kill-after=60 "${VALGRIND_BIN_TIMEOUT:-25m}" valgrind "${options[@]}" \
+    "$bin" --test-threads=1 --nocapture </dev/null 2>&1 | tee "$log" || status=$?
+  timings+=("$((SECONDS - start)) $name")
+  if (( status == 124 || status == 137 )); then
+    echo "FAIL: $name timed out after ${VALGRIND_BIN_TIMEOUT:-25m}" >&2
+    failed=1
+  elif (( status != 0 )); then
+    echo "FAIL: $name exited with status $status" >&2
+    failed=1
+  fi
+  # Even a zero exit needs a complete report. Only generation expects unsuppressed errors.
+  if ! awk -v generate="$generate" '
+    /ERROR SUMMARY: [0-9,]+ errors/ {
+      seen = 1
+      if (generate != 1 && !/ERROR SUMMARY: 0 errors/) bad = 1
+    }
+    END { exit (!seen || bad) }
+  ' "$log"; then
+    echo "FAIL: $name has errors or no Valgrind summary" >&2
+    failed=1
+  fi
+done <<< "$binaries"
+
+echo "Ran ${#timings[@]} binaries under Valgrind"
+if (( !client || !sys || !smoke )); then
+  echo "Expected ergo_aeron, ergo_aeron_sys and smoke under Valgrind" >&2
   exit 1
 fi
-
-# Collect all .so library directories from the build output so test binaries
-# can find libaeron.so, libaeron_archive_c_client.so, libaeron_driver.so etc.
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/work/target/valgrind/target}"
-LIB_DIRS=$(find "${CARGO_TARGET_DIR}/debug/build" -name "*.so" -exec dirname {} \; 2>/dev/null | sort -u | tr '\n' ':')
-export LD_LIBRARY_PATH="${LIB_DIRS}${LD_LIBRARY_PATH:-}"
-echo "=== LD_LIBRARY_PATH: $LD_LIBRARY_PATH ==="
-echo ""
-
-echo "=== Test binaries to run under Valgrind ==="
-echo "$BINARIES"
-echo ""
-
-OVERALL_EXIT=0
-
-for BIN in $BINARIES; do
-  BIN_NAME=$(basename "$BIN")
-
-  # The code generator's tests are pure Rust and call no C, so memcheck finds nothing there.
-  # Parsing the full bindings under valgrind takes longer than the per-binary timeout
-  case "$BIN_NAME" in
-    rusteron_code_gen-*)
-      echo "=== Skipping $BIN_NAME: no native code"
-      continue
-      ;;
-  esac
-  echo "======================================================"
-  echo "=== Valgrind: $BIN_NAME"
-  echo "======================================================"
-
-  if [[ "$GEN_SUPPRESSIONS" == "1" ]]; then
-    # Output suppression stanzas for every error found. Redirect to append to valgrind.supp
-    valgrind \
-      --tool=memcheck \
-      --fair-sched=yes \
-      --track-origins=yes \
-      --leak-check=full \
-      --show-leak-kinds=all \
-      --track-fds=yes \
-      --num-callers=30 \
-      --gen-suppressions=all \
-      "$BIN" --test-threads=1 --nocapture 2>&1 || true
-  else
-    # Run valgrind and capture output for error detection.
-    # Leak gate: --errors-for-leak-kinds=definite,possible fails CI on REAL
-    # leaks (malloc with no reachable pointer). "Still reachable" allocations
-    # (Rust runtime / std bookkeeping held by statics/Arcs at process exit) are
-    # shown via --show-leak-kinds=all but do NOT fail. Every Rust binary has
-    # them and they are not bugs.
-    #
-    # The Box::leak-class lifecycle bug (e.g. the AeronCncMetadata mmap leak,
-    # reachable not lost) is NOT caught by this gate. It is caught
-    # deterministically by the manual_close_required Drop warning in
-    # ManagedCResource (common.rs), which fires per-resource on every platform
-    # including macOS, not just under valgrind on Linux.
-    # --fair-sched=yes: valgrind runs one thread at a time and its default lock is
-    # unfair, so busy-polling driver/client threads can starve the thread they wait
-    # on, turning ms handshakes into minutes of timeouts (see panic_tests).
-    # Output is streamed via tee (so hangs are visible live) and kept in a file
-    # for the error scan below. timeout turns a hung test binary into a failure.
-    OUT_FILE=$(mktemp)
-    set +e
-    timeout --kill-after=60 "${VALGRIND_BIN_TIMEOUT:-25m}" valgrind \
-      --tool=memcheck \
-      --fair-sched=yes \
-      --error-exitcode=1 \
-      --track-origins=yes \
-      --leak-check=full \
-      --show-leak-kinds=all \
-      --errors-for-leak-kinds=definite,possible \
-      --num-callers=30 \
-      -s \
-      --gen-suppressions=all \
-      --suppressions="$SUPP_FILE" \
-      "$BIN" --test-threads=1 --nocapture 2>&1 | tee "$OUT_FILE"
-    VALGRIND_EXIT=${PIPESTATUS[0]}
-    set -e
-    VALGRIND_OUTPUT=$(cat "$OUT_FILE")
-    rm -f "$OUT_FILE"
-
-    if [[ $VALGRIND_EXIT -eq 124 || $VALGRIND_EXIT -eq 137 ]]; then
-      echo "FAIL: $BIN_NAME - timed out after ${VALGRIND_BIN_TIMEOUT:-25m} (hung test?)" >&2
-      OVERALL_EXIT=1
-      continue
-    fi
-
-    # Check for actual (non-suppressed) errors in the output
-    # "ERROR SUMMARY: N errors from M contexts". We care about N (actual errors)
-    # Suppressed errors are shown as "(suppressed: X from Y)"
-    if echo "$VALGRIND_OUTPUT" | grep -q "ERROR SUMMARY:"; then
-      # Extract the actual error count (first number after "ERROR SUMMARY:")
-      ACTUAL_ERRORS=$(echo "$VALGRIND_OUTPUT" | grep "ERROR SUMMARY:" | grep -oE '[0-9]+ errors from [0-9]+ contexts' | grep -oE '^[0-9]+' | head -1)
-
-      if [[ -n "$ACTUAL_ERRORS" && "$ACTUAL_ERRORS" -eq 0 ]]; then
-        echo "✓ $BIN_NAME: No actual errors (suppressions working correctly)"
-      else
-        echo "FAIL: $BIN_NAME - Found $ACTUAL_ERRORS actual errors" >&2
-        OVERALL_EXIT=1
-      fi
-    else
-      # No ERROR SUMMARY found. Check if valgrind itself failed
-      if [[ ${VALGRIND_EXIT:-0} -ne 0 ]]; then
-        echo "FAIL: $BIN_NAME - Valgrind exited with code $VALGRIND_EXIT" >&2
-        OVERALL_EXIT=1
-      fi
-    fi
-  fi
-done
-
-echo ""
-if [[ "$OVERALL_EXIT" -eq 0 ]]; then
-  echo "=== All test binaries passed Valgrind ==="
-else
-  echo "=== FAILURES detected — see output above ===" >&2
-fi
-
-exit "$OVERALL_EXIT"
+echo "=== Seconds per test binary under Valgrind ==="
+printf '%s\n' "${timings[@]}" | sort -rn
+exit "$failed"

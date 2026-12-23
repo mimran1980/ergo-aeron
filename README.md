@@ -1,208 +1,194 @@
-# Rusteron
+# ergo-aeron
 
-[![Crates.io](https://img.shields.io/crates/v/rusteron-archive)](https://crates.io/crates/rusteron-archive)
-[![CI](https://github.com/gsrxyz/rusteron/actions/workflows/ci.yml/badge.svg)](https://github.com/gsrxyz/rusteron/actions/workflows/ci.yml)
-[![API Docs](https://docs.rs/rusteron-archive/badge.svg)](https://docs.rs/rusteron-archive/)
-[![GitHub API Docs](https://custom-icon-badges.demolab.com/badge/githubdocs-blue.svg?logo=log&logoSource=feather)](https://gsrxyz.github.io/rusteron)
+[![Crates.io](https://img.shields.io/crates/v/ergo-aeron)](https://crates.io/crates/ergo-aeron)
+[![CI](https://github.com/mimran1980/ergo-aeron/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mimran1980/ergo-aeron/actions/workflows/ci.yml)
+[![API Docs](https://docs.rs/ergo-aeron/badge.svg)](https://docs.rs/ergo-aeron/)
+[![Book](https://img.shields.io/badge/book-mimran1980.github.io%2Fergo--aeron-blue)](https://mimran1980.github.io/ergo-aeron/)
 
-Rusteron provides fast, idiomatic Rust wrappers over the [Aeron](https://github.com/real-logic/aeron) C API
-for IPC and UDP messaging, recording, replay and replication. It exposes the C API with
-minimal abstraction, optimised for production use in latency-sensitive environments,
-and manages resource ownership and callback lifetimes.
+ergo-aeron sends messages between threads, programs and hosts, through shared memory or UDP. It is a Rust library over
+the C code of [Aeron](https://github.com/real-logic/aeron): its client, its Archive client and its media driver.
+This release contains Aeron 1.54.4.
 
-## Design goals
+You need these words to start:
 
-- Match the safety and cost of the Aeron Java and C++ clients. Prefer compile-time
-  checks such as lifetimes and borrow rules. Avoid runtime validation, locks and
-  copies that those clients do not have.
-- Pass calls through to Aeron C. If Aeron C accepts an invalid argument or state,
-  report it to [Aeron](https://github.com/real-logic/aeron/issues) so every client
-  gets the fix, rather than adding a workaround here.
-- Document the rules Aeron leaves to the caller, such as not polling an image from
-  inside a poll on the same image.
-- Keep Aeron's names, so Aeron's own documentation applies. Applications still
-  follow Aeron's ownership, thread-safety and polling rules. To check whether an
-  issue is in a wrapper, reproduce it against the C API.
+- A **publication** sends messages. A **subscription** receives them.
+- A **channel** says how messages travel. `aeron:ipc` is shared memory on one host, called IPC.
+  `aeron:udp?endpoint=10.0.0.5:40123` is UDP to that address.
+- A **stream ID** is a number that you choose. A subscription receives from the publications that have
+  the same channel and stream ID.
+- The **media driver** moves the messages. Each host runs one, as its own program or inside yours.
+- The **Archive** is an optional server that records streams to disk and replays them.
 
-## Sponsored by GSR
+For low-latency code: sending and polling take no lock, count no references and allocate nothing. Only messages longer
+than one packet need a buffer, to put them together again.
 
-Rusteron is sponsored and maintained by [GSR](https://www.gsr.io), a global leader in algorithmic trading and market making in digital assets.
-Rusteron has been running in production in GSR's low-latency trading system since the beginning of 2025. It is mature and battle tested.
-It is developed under the GSR GitHub organisation. We welcome contributions, feedback and discussion. To integrate or contribute, open an issue or reach out directly.
+**ergo-aeron is an independent fork of [rusteron](https://github.com/gsrxyz/rusteron)**, by its [original
+author](#history). Most method names and signatures are the same.
+If rusteron works for you and building with CMake and Java is no trouble, you can stay on it.
+[Compare the two](https://mimran1980.github.io/ergo-aeron/docs/migrating_from_rusteron.html#should-you-move).
 
-[Getting started](#getting-started) · [Examples](#examples) ·
-[Migration to 0.3](docs/migrating_0.2_to_0.3.md) · [Guides](#documentation-and-guides)
+## Install
 
-## Choose a crate
-
-| Crate | Use it for |
-| --- | --- |
-| [rusteron-client](rusteron-client/README.md) | Connect, publish and subscribe over IPC or UDP |
-| [rusteron-archive](rusteron-archive/README.md) | The transport client plus recording, replay, replication and persistent subscriptions |
-| [rusteron-media-driver](rusteron-media-driver/README.md) | Run an embedded or standalone C media driver, and extend it in Rust |
-| [rusteron-code-gen](rusteron-code-gen/README.md) | Generate bindings and wrappers; an internal build dependency |
-
-`rusteron-archive` includes the transport APIs, so applications using it do not
-need a separate `rusteron-client` dependency.
-
-## Getting started
-
-The examples use the 0.3 API. Existing 0.2 applications should
-follow the [migration guide](docs/migrating_0.2_to_0.3.md).
-
-For a static build:
+You need Rust 1.95 or later, on Apple silicon, x86-64 Linux or ARM64 Linux. Cargo downloads Aeron already compiled, so
+you need no CMake, C compiler or Java. For a first try, enable the media driver as well:
 
 ```toml
 [dependencies]
-rusteron-client = { version = "0.3", features = ["static"] }
+ergo-aeron = { version = "0.1", features = ["media-driver"] }
 ```
 
-| Build | Features | Requirements |
-| --- | --- | --- |
-| Dynamic, from source | Default | C build tools; Java for Archive; shared libraries available at runtime |
-| Static, from source | `static` | C build tools; Java for Archive |
-| Precompiled static | `static`, `precompile` | Available for macOS and Linux; no CMake or Java |
-| Precompiled static, rustls download | `static`, `precompile-rustls` | Same bundles, with a rustls downloader |
+[Supported targets](https://mimran1980.github.io/ergo-aeron/BUILD.html#supported-targets) has the exact list.
 
-Linux also needs the native link dependencies listed in [BUILD.md](BUILD.md).
-Replace `rusteron-client` with another crate as needed.
+## Send your first message
 
-This example launches an embedded Media Driver, then publishes and receives one
-message. The embedded driver comes from `rusteron-media-driver`. In production, run
-the driver as its own process and connect with `Aeron::connect_dir(dir)`.
-It also needs `rusteron-media-driver = { version = "0.3", features = ["static"] }`.
+Put this in `src/main.rs` and run `cargo run`. It starts a media driver, sends one message through shared
+memory and prints `received hello`.
 
 ```rust
-use rusteron_client::*;
-use rusteron_media_driver::testing::EmbeddedDriver;
-use std::time::Duration;
+use ergo_aeron::prelude::*;
+use ergo_aeron::testing::EmbeddedDriver;
+use std::time::{Duration, Instant};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let driver = EmbeddedDriver::launch()?;
-let context = AeronContext::new()?;
-context.set_dir(&driver.dir().into_c_string())?;
-context.set_error_handler(Some(AeronErrorHandlerLogger))?;
-let client = Aeron::new(&context)?;
-client.start()?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // A media driver inside this program, for tests and first steps
+    let driver = EmbeddedDriver::launch()?;
+    let client = Aeron::connect_dir(driver.dir())?;
 
-let timeout = Duration::from_secs(5);
-let subscription = client
-    .async_add_subscription(c"aeron:ipc", 123, Handlers::NONE, Handlers::NONE)?
-    .poll_blocking(timeout)?;
-let publication = client
-    .async_add_publication(c"aeron:ipc", 123)?
-    .poll_blocking(timeout)?;
+    let timeout = Duration::from_secs(5);
+    let subscription = client.add_subscription(c"aeron:ipc", 1001, timeout)?;
+    let publication = client.add_publication(c"aeron:ipc", 1001, timeout)?;
 
-let mut idle = BackoffIdleStrategy::new();
-loop {
-    match publication.offer(b"hello") {
-        Ok(position) => break println!("published at {position}"),
-        Err(error) if error.is_retryable() => idle.idle(0), // not connected yet or back pressure
-        Err(error) => return Err(error.into()),
+    let mut idle = BackoffIdleStrategy::new();
+
+    // Aeron can refuse a message, for example while no subscriber is connected. Then try again
+    let start = Instant::now();
+    while let Err(error) = publication.offer(b"hello") {
+        if !error.is_retryable() || start.elapsed() > timeout {
+            return Err(error.into());
+        }
+        idle.idle(0);
     }
-}
 
-let mut received = None;
-while received.is_none() {
-    let fragments = subscription.poll_fn(|message, _header| received = Some(message.to_vec()), 10)?;
-    idle.idle(fragments);
+    let start = Instant::now();
+    let mut received = String::new();
+    while received.is_empty() && start.elapsed() < timeout {
+        let fragments = subscription.poll_fragments(
+            |message, _header| received = String::from_utf8_lossy(message).into_owned(),
+            10,
+        )?;
+        idle.idle(fragments);
+    }
+    if received.is_empty() {
+        return Err("no message arrived".into());
+    }
+    println!("received {received}");
+    Ok(())
 }
-assert_eq!(received.as_deref(), Some(&b"hello"[..]));
-# Ok(()) }
 ```
 
-Without `set_error_handler`, Aeron C's default handler prints an asynchronous
-client error to stderr and exits the process.
+- `offer` and `poll_fragments` never wait. Call them in a loop.
+- `idle` is an **idle strategy**: it decides how the loop waits. This one waits a little longer each time. On a dedicated
+  core, use `BusySpinIdleStrategy`, which never sleeps.
+- In a Docker container, run it with `docker run --shm-size=512m`: the default 64 MB of shared memory is too small.
 
-`poll_blocking` busy-polls the calling thread until the registration completes.
-It keeps setup code and examples short. In an event loop, call the async
-registration's `poll()` yourself. See the
-[non-blocking publisher](rusteron-client/examples/non_blocking_publisher.rs).
+### Longer messages
 
-## Ownership and threading
+A message of up to `publication.max_payload_length()?` bytes (1,376 by default) arrives as one **fragment**. So
+`poll_fragments` gives you whole messages when yours are never longer. For longer ones, poll through an assembler:
 
-| Topic | Rule |
+```rust
+use ergo_aeron::prelude::*;
+use std::time::{Duration, Instant};
+
+/// The next message, or `None` when none arrives within `timeout`.
+fn receive_long(
+    subscription: &AeronSubscription,
+    assembler: &mut AeronFragmentClosureAssembler,
+    timeout: Duration,
+) -> Result<Option<Vec<u8>>, AeronCError> {
+    let mut idle = BackoffIdleStrategy::new();
+    let mut received = None;
+    let start = Instant::now();
+    while received.is_none() && start.elapsed() < timeout {
+        // A limit of 1, so that one call never takes more than one message
+        let fragments = assembler.poll(subscription, |message, _header| received = Some(message.to_vec()), 1)?;
+        idle.idle(fragments);
+    }
+    Ok(received)
+}
+```
+
+Create one assembler with `AeronFragmentClosureAssembler::new()?` per subscription and pass the same one each time,
+because it holds the first part of a message. A short message goes straight to your closure, so the assembler costs
+next to nothing for it.
+
+## Where to go next
+
+| You want to | Read |
 | --- | --- |
-| Owning handles | Clones share native ownership where `Clone` is supported; final cleanup waits for the last owner |
-| Borrowed getters | `Ref<'_, T>` borrows its parent and cannot be cloned or outlive that parent |
-| Buffer claims | `try_claim_owned()` returns a lifetime-bound guard; commit it or let drop abort it |
-| Shared handles | `Aeron`, regular publications, counters and counter readers are `Send + Sync`; share one through `Arc` or a clone ([example](docs/client-guide.md#sharing-across-threads)) |
-| Local handles | Exclusive publications, images, contexts, async pollers, assemblers, Archive and driver handles stay local; create them on the thread that uses them |
-| Subscriptions | `Send` but not `Sync` and not `Clone`; move one to the thread that polls it |
-| Configuration | Configure contexts before `Aeron::new` or `AeronDriver::new` |
+| Send and receive in a real program | [Send and receive](https://mimran1980.github.io/ergo-aeron/docs/client.html) |
+| Record a stream and replay it | [Archive](https://mimran1980.github.io/ergo-aeron/docs/archive.html) |
+| Run the media driver as its own program | [Media driver](https://mimran1980.github.io/ergo-aeron/docs/media-driver.html) |
+| Look up a type or method | [API reference](https://mimran1980.github.io/ergo-aeron/api/) |
+| Move from rusteron | [Migration guide](https://mimran1980.github.io/ergo-aeron/docs/migrating_from_rusteron.html) |
+| Run an example program | [List of examples](https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/README.md) |
+| Report a problem or send a change | [Contributing](https://github.com/mimran1980/ergo-aeron/blob/main/CONTRIBUTING.md) |
 
-There is no `multi-threaded` feature. Storage and thread traits are selected at
-compile time. Publishing and raw polling do not clone an `Arc` or dispatch through
-a Rust trait object.
+## Go to production
 
-See [owning and borrowed handles](docs/migrating_0.2_to_0.3.md#owning-and-borrowed-handles) and
-[thread safety](docs/thread-safety.md) for the full rules.
+1. Run the driver as [its own program](https://mimran1980.github.io/ergo-aeron/docs/media-driver.html#the-aeronmd-and-media_driver-programs),
+   so that it survives a restart of your application.
+2. Decide what your program does when [the driver stops](https://mimran1980.github.io/ergo-aeron/docs/client-guide.html#driver-failure-and-reconnecting).
+   The client closes, and your program must connect again or end.
+3. If you may not lose a message, record the stream and follow the
+   [rules to resume](https://mimran1980.github.io/ergo-aeron/docs/client-guide.html#resume-without-losing-messages).
+4. Give each busy thread its own core, and touch the memory before trading starts. The
+   [tuning page](https://mimran1980.github.io/ergo-aeron/docs/tuning_x86_64_linux.html) has the settings.
+   For Kubernetes, start from the [complete pod](https://mimran1980.github.io/ergo-aeron/docs/kubernetes.html).
+5. [Build Aeron from source](https://mimran1980.github.io/ergo-aeron/BUILD.html#building-from-source) for the CPU you deploy on. On Linux, add
+   [cross-language LTO](https://mimran1980.github.io/ergo-aeron/docs/cross-language-lto.html), which puts Aeron's C functions inside your Rust code.
+6. Watch the driver's counters (such as bytes sent), its errors and its losses with
+   [`aeron-stat`](https://mimran1980.github.io/ergo-aeron/docs/media-driver.html#read-driver-statistics).
 
-## Callbacks
+## Features
 
-| Need | API |
+| Cargo feature | What it adds |
 | --- | --- |
-| Poll fragments with local state | `subscription.poll_fn(closure, limit)` |
-| Receive complete messages | `FragmentAssembler::new(callback)` for a fixed callback, or `AeronFragmentClosureAssembler::new()` for a closure per poll, then `assembler.poll(...)` |
-| Share callback state outside the poll loop | `Handler::new(callback)`. Not used by polls |
-| Register a callback that may run on the conductor | Pass an owned callback to its setter, or use `SharedHandler::new_shared(callback)` |
+| `client` (default) | Publications, subscriptions, counters and channels |
+| `archive` | Recording, replay, replication and persistent subscriptions |
+| `media-driver` | A media driver inside your program, and Rust extensions for it |
+| `vendored` | Aeron compiled from its source, which is in the crate |
+| `test-loss` | Packet loss that you control, for tests. Needs a C compiler |
+| `strict-lifecycle` | For tests: a panic when you forget an explicit close |
+| `backtrace`, `extra-logging`, `log-c-bindings` | Logs of errors, resource lifetimes and native calls. Leave them off in production, because they can log every message |
+| `examples` | What some examples of this repository need |
 
-**The poll path uses no `Rc`, `Arc`, `RefCell` or `Mutex`.** `poll(&mut callback, limit)`,
-`poll_fn` and the owned assemblers pass Aeron C a plain `&mut` to your callback as
-`clientd`. For each fragment, the trampoline casts `clientd` back to `&mut F` and calls
-it. Rusteron adds no lock, borrow check, reference count or allocation per fragment or
-per poll. `Handler` (`Rc<RefCell<T>>`) and `SharedHandler` (`Arc<Mutex<T>>`) exist only for
-callbacks that C keeps after the call returns, such as error, available image,
-unavailable image and close handlers. The conductor calls those on events, not per
-message.
+## Design goals
 
-Registered callbacks remain alive while C can call them. Dropping your handler
-does not unregister it. See the [client callback guide](docs/client-guide.md#handlers-and-callbacks).
+- **As safe and as cheap as Aeron's Java and C++ clients.** Rust's compiler checks what it can. ergo-aeron adds no
+  run-time checks, locks or copies that those clients do not have.
+- **Calls go straight to Aeron's C code.** If that code accepts something invalid, the fix belongs in
+  [Aeron](https://github.com/aeron-io/aeron/issues), so that every client gets it.
+- **Aeron's own rules are written down**, such as not to poll an image from inside a poll of the same image.
+- **Aeron's names are kept**, so Aeron's own documentation applies.
 
-Fragment assemblers allocate a buffer for fragmented messages and grow it when a
-larger message arrives. Create them once and reuse them.
+## History
 
-### Panics in callbacks
+ergo-aeron is an independent fork of [rusteron](https://github.com/gsrxyz/rusteron). I started rusteron in October 2024
+as a personal project. [GSR](https://www.gsr.io) then sponsored and maintained it as open source, and I carried on as its
+main developer while I worked there. [Its README](https://github.com/gsrxyz/rusteron#readme) says that rusteron has run
+in production at GSR since the beginning of 2025.
 
-Synchronous polls return panics to the polling caller. Retained callbacks log
-panics and continue. Media driver extensions abort on panic. Message redelivery
-depends on the callback type. See
-[callback panics](docs/callback-panics.md) before relying on recovery behaviour.
+I now continue that work in ergo-aeron, an independent project that keeps rusteron's full history. It is not affiliated
+with GSR or endorsed by it.
 
-## Examples
+## Thanks
 
-| Example | Shows |
-| --- | --- |
-| [Basic pub/sub](rusteron-client/examples/basic_pub_sub.rs) | Connect, publish and assemble messages |
-| [Non-blocking publisher](rusteron-client/examples/non_blocking_publisher.rs) | Drive setup from an event loop |
-| [Zero-copy claim](rusteron-client/examples/zero_copy_claim.rs) | Claim, write and commit a message |
-| [Record and replay](rusteron-archive/examples/record_and_replay.rs) | Record a stream and replay its history |
-| [Persistent subscription](rusteron-archive/examples/persistent_subscription.rs) | Replay history and join live traffic |
-| [Docker samples](rusteron-docker-samples/README.md) | Run a driver, publisher and subscriber |
-
-## Documentation and guides
-
-- [Migrate from 0.2 to 0.3](docs/migrating_0.2_to_0.3.md)
-- [Client guide](docs/client-guide.md) and [Archive guide](docs/archive-guide.md)
-- [Build requirements](BUILD.md) and [CPU targets and cross-language LTO](docs/cross-language-lto.md)
-- [Media Driver configuration and back pressure](docs/media_driver_configuration_and_backpressure_guide.md)
-- [Media driver extensions in Rust](docs/driver-extensions.md)
-- [Multi-destination subscriptions](docs/mdc_mds_guide.md)
-- [Tuning on x86-64 Linux](docs/tuning_x86_64_linux.md)
-- [How to benchmark and measured results](BENCHMARKS.md)
-- Earlier releases: [What's new in 0.2](docs/whats_new_0.2.md), [0.1-to-0.2 migration](docs/migrating_0.1.168_to_0.2.md)
-
-## Development
-
-Run `just` to list build and test tasks. See [CONTRIBUTING.md](CONTRIBUTING.md)
-for the contribution workflow and required checks.
+- [GSR](https://www.gsr.io), for sponsoring rusteron and keeping it open source, and everyone who contributed to it there
+  and from the community.
+- [@bspeice](https://github.com/bspeice), for the original [libaeron-sys](https://github.com/bspeice/libaeron-sys).
+- The [Aeron](https://github.com/aeron-io/aeron) community.
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0.
-
-## Acknowledgements
-
-- [@mimran1980](https://github.com/mimran1980), Rusteron's original creator at GSR.
-- [@bspeice](https://github.com/bspeice), for the original [libaeron-sys](https://github.com/bspeice/libaeron-sys).
-- The [Aeron](https://github.com/real-logic/aeron) community.
+MIT or Apache-2.0, as you choose.

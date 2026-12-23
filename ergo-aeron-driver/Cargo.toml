@@ -1,0 +1,33 @@
+[package]
+name = "ergo-aeron-driver"
+version = "0.1.0+aeron.1.54.4"
+authors.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mimran1980/ergo-aeron"
+homepage.workspace = true
+readme = "README.md"
+description = "Run the Aeron media driver with aeronmd or media_driver and inspect it with aeron-stat"
+keywords = ["aeron", "media-driver", "low-latency", "messaging"]
+categories = ["network-programming", "command-line-utilities"]
+
+[dependencies]
+ergo-aeron = { workspace = true, features = ["media-driver"] }
+ctrlc = { workspace = true, features = ["termination"] }
+
+# The targets of ergo-aeron-sys: docs.rs's other default targets have no bindings
+[package.metadata.docs.rs]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+]
+
+# `cargo binstall ergo-aeron-driver` downloads the archive that the Release workflow attaches to
+# the GitHub release v<version>, holding all three programs at the top level.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
