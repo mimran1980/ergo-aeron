@@ -414,7 +414,9 @@ fn struct_typedef_target(ty: &syn::Type) -> Option<String> {
 }
 
 fn process_struct(wrappers: &mut BTreeMap<String, CWrapper>, s: &ItemStruct, handler_names: &BTreeSet<String>) {
-    if !matches!(s.fields, syn::Fields::Named(_)) {
+    // The Windows thread handle, which elsewhere is pthread's: with a wrapper type of its own it
+    // would take the `aeron_thread_*` functions from `Aeron`.
+    if !matches!(s.fields, syn::Fields::Named(_)) || s.ident == "aeron_thread_stct" {
         return;
     }
 

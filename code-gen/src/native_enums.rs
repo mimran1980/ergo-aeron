@@ -56,6 +56,13 @@ pub(crate) fn parse(item: &syn::ItemEnum) -> Option<NativeEnum> {
         )
         .then_some(repr)
     })?;
+    // MSVC makes every enum signed, other compilers only one with a negative value. The
+    // conversions take the same integer type on every target.
+    let negative = item
+        .variants
+        .iter()
+        .any(|variant| matches!(variant.discriminant, Some((_, syn::Expr::Unary(_)))));
+    let repr = if repr == "i32" && !negative { "u32".into() } else { repr };
     Some(NativeEnum {
         name: item.ident.to_string(),
         repr,
@@ -255,7 +262,7 @@ mod tests {
     #[test]
     fn conversions_use_the_declared_repr_and_variant_values() {
         for repr in [
-            "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "i128", "u128", "isize", "usize",
+            "i8", "u8", "i16", "u16", "u32", "i64", "u64", "i128", "u128", "isize", "usize",
         ] {
             let item = syn::parse_str(&format!(
                 "#[repr({repr})] pub enum aeron_example {{ First = 3, Next = 9, Future = 123 }}"
@@ -276,6 +283,15 @@ mod tests {
             assert!(code.contains("Err (value)"));
             assert!(!code.contains("unsafe"));
             assert!(!code.contains("transmute"));
+        }
+    }
+
+    #[test]
+    fn a_signed_msvc_enum_converts_as_on_other_targets() {
+        for (first, repr) in [("0", "u32"), ("-1", "i32")] {
+            let code = format!("#[repr(i32)] pub enum aeron_example {{ First = {first}, Next = 9 }}");
+            let metadata = parse(&syn::parse_str(&code).unwrap()).unwrap();
+            assert_eq!(metadata.repr, repr, "{code}");
         }
     }
 

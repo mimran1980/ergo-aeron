@@ -100,7 +100,7 @@ check-generated target:
     x86_64-unknown-linux-gnu) just regen-linux ubuntu linux/amd64 ;;
     aarch64-unknown-linux-gnu) just regen-linux ubuntu linux/arm64 ;;
     x86_64-unknown-linux-musl) just regen-linux alpine linux/amd64 ;;
-    aarch64-apple-darwin) cargo run -p ergo-aeron-regen ;;
+    aarch64-apple-darwin | x86_64-pc-windows-msvc) cargo run -p ergo-aeron-regen ;;
     *) echo "unsupported target: $target" >&2; exit 1 ;;
   esac
   # A no-op or the wrong host would also leave Git clean.

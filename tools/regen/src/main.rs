@@ -234,7 +234,17 @@ fn parsed_component(
 ) -> Result<ergo_aeron_code_gen::CBinding, Box<dyn std::error::Error>> {
     let path = repo.join(COMPONENT_BINDINGS).join(target).join(input.file);
     let mut parsed = ergo_aeron_code_gen::parse_bindings_with_custom(&path, input.custom);
-    let defined = defined_functions(repo, input.sources)?;
+    let mut defined = defined_functions(repo, input.sources)?;
+    if target.contains("-windows-") {
+        // Aeron has functions for Windows alone, such as DLL hooks and look-alikes of pthread's.
+        // They are not part of its API, which is the same on every target.
+        let linux = repo
+            .join(COMPONENT_BINDINGS)
+            .join("x86_64-unknown-linux-gnu")
+            .join(input.file);
+        let linux = fs::read_to_string(linux)?;
+        defined.retain(|name| linux.contains(&format!("pub fn {name}(")));
+    }
     parsed.methods.retain(|m| defined.contains(&m.fn_name));
     for wrapper in parsed.wrappers.values_mut() {
         wrapper.methods.retain(|m| defined.contains(&m.fn_name));
