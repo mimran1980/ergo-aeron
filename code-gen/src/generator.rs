@@ -5394,6 +5394,14 @@ pub(crate) fn generate_wrapper(
             } else {
                 async_registration
             };
+            let connect_limit = handle_is_archive_context(&client_class.type_name).then(|| {
+                quote! {
+                    ///
+                    /// The context's message timeout ends the connect too, after 10 seconds by default. To
+                    /// wait longer for an Archive that is starting, raise it with
+                    /// [`Self::set_message_timeout`].
+                }
+            });
             let blocking_registration = quote! {
                 let mut idle = BackoffIdleStrategy::new();
                 let mut wait = RegistrationWait::new(timeout, &mut idle);
@@ -5433,6 +5441,7 @@ pub(crate) fn generate_wrapper(
                     /// Wait for registration using exponential backoff. Submission,
                     /// retries and polling share one timeout. Invoker clients run
                     /// their conductor on this thread between attempts.
+                    #connect_limit
                     #[inline]
                     pub fn #client_type_method_name_without_async #where_clause_async(
                         &self, #(#async_new_args_for_client,)* timeout: std::time::Duration,

@@ -79,6 +79,8 @@ one. That recording has stopped, so its position never moves, and `get_stop_posi
   were. Do not call the Archive inside the closure. Keep a copy with `descriptor.to_owned()`.
 - `find_recording_for_stream(stream_id)?` returns the newest recording of a stream. It reads the whole list, so save the
   recording ID instead of asking on every start.
+- The Archive refuses a listing while an earlier one, such as one that timed out, still runs. The error then has the
+  wrong `code`. Match on its message.
 - `get_recording_position(id)?` is `Some` only while the recording runs, and `get_stop_position(id)?` only after it
   has stopped. `get_max_recorded_position(id)?` works in both cases.
 
@@ -223,6 +225,8 @@ The loop:
 
 - If a deadline passes, drop the merge. Start a new one when the publisher is back: at your last position if it
   continues the recording, or at the beginning if it makes a new one.
+- If the Archive refuses the replay, for example because the recording does not exist, the error of the poll has the
+  wrong `kind()`. Match on its message.
 - Dropping an unfinished merge waits for the driver. If the driver has died, that takes up to 10.5 seconds by default.
 
 ## Errors
@@ -249,8 +253,10 @@ change one later, keep the `SharedHandler` that the setter returned, and change 
 
 ### When the Archive goes away
 
-After a crash, the client finds the Archive's connection gone, by default within about 10 seconds. The next call returns
-`NotConnected`, and later calls on that connection return `IllegalState`. Call `archive.do_work()` every few seconds
+After a crash, it takes the client some 10 seconds, by default, to find the Archive's connection gone. Until then a
+request can fail with a timeout or a connection error, after waiting up to 10 seconds. Then one call returns
+`NotConnected`, and later calls on that connection return `IllegalState`. If a request times out or fails to connect, take
+the Archive as gone and follow the steps below. Call `archive.do_work()` every few seconds
 on a connection that you keep: the Archive can close one that nobody reads.
 
 1. Drop the connection, its clones and the contexts from `retain_archive_context()`.

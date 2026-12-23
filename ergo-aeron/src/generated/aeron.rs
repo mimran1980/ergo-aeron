@@ -29677,6 +29677,10 @@ impl AeronArchiveContext {
     #[doc = r" Wait for registration using exponential backoff. Submission,"]
     #[doc = r" retries and polling share one timeout. Invoker clients run"]
     #[doc = r" their conductor on this thread between attempts."]
+    #[doc = r""]
+    #[doc = r" The context's message timeout ends the connect too, after 10 seconds by default. To"]
+    #[doc = r" wait longer for an Archive that is starting, raise it with"]
+    #[doc = r" [`Self::set_message_timeout`]."]
     #[inline]
     pub fn connect(&self, timeout: std::time::Duration) -> Result<AeronArchive, AeronCError> {
         let mut idle = BackoffIdleStrategy::new();

@@ -1016,6 +1016,9 @@ impl AeronArchive {
     /// Connect to an Aeron Archive in one call: context wiring, async connect, and a
     /// bounded blocking poll.
     ///
+    /// It gives up after the message timeout, 10 seconds by default, even if `timeout` is longer. To
+    /// wait longer, build the context yourself and call [`AeronArchiveContext::set_message_timeout`].
+    ///
     /// To tune error handlers, credentials, recording-signal consumers or
     /// message timeouts, build the [`AeronArchiveContext`] yourself and use
     /// [`AeronArchiveContext::connect`]. The context used here is retrievable afterwards via
