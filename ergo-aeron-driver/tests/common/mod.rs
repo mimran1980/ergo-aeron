@@ -100,14 +100,17 @@ impl Driver {
 
     /// Starts the killed driver in the same directory, again and again until it stays up, as
     /// Kubernetes does. Returns when it started the one that did. The dead driver's CnC file still
-    /// shows a recent heartbeat, so this waits for the new process id in it.
+    /// shows a recent heartbeat, so this waits for another start time in it. The process id would not
+    /// do: Windows soon gives a dead driver's id to a new process.
     #[allow(dead_code)] // as `kill`
     pub fn start_again(&mut self) -> Result<Instant, Box<dyn Error>> {
         let deadline = Instant::now() + Duration::from_secs(30);
         let dir = self.dir.to_string_lossy().into_c_string();
+        let start_time = || AeronCncMetadata::read_from_file(&dir, |cnc| cnc.start_timestamp());
+        let dead = start_time()?;
         let mut started = Instant::now();
         self.child = spawn(&self.binary, &self.args, Stdio::null())?;
-        while AeronCncMetadata::read_from_file(&dir, |cnc| cnc.pid())? != Some(i64::from(self.child.id())) {
+        while start_time()?.is_none_or(|time| Some(time) == dead) {
             if Instant::now() > deadline {
                 return Err("the driver did not start again".into());
             }
