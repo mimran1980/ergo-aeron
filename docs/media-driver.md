@@ -141,7 +141,8 @@ On Linux, set the threading mode and the CPUs, then call `set_thread_affinity_on
 - **A driver with a CPU that it may not use does not start.** `set_thread_affinity_on_start` returns the error, and
   `media_driver` exits. `aeronmd` only logs it and runs the thread unpinned.
 - In a pod, call `set_thread_affinity_use_cpuset_offsets(true)`. 0 is then the first CPU that the container has.
-- Aeron can pin to CPUs 0 to 255.
+- Aeron can pin to CPUs 0 to 255. `set_thread_affinity_on_start` returns an error for a higher one. The environment
+  variables turn a higher number into 255. For a cpuset with higher CPUs, see [Kubernetes](kubernetes.md#how-many-cpus).
 
 ## Idle strategies
 

@@ -91,6 +91,15 @@ With whole cores, the first half of the container's CPUs are usually on differen
 the node shows neighbours on one core, use 0, 2 and 4. `AERON_THREAD_AFFINITY_USE_CPUSET_OFFSETS` needs cgroup v2.
 Without it, the driver does not start with this setting.
 
+**On a node with more than 256 CPUs, use `media_driver` instead of `aeronmd`.** Copy it into the image too, and start it
+in the pod. Aeron can pin a thread only to CPUs 0 to 255, and your container can get a higher one:
+
+- `media_driver` does not start, and its error names the thread and the CPU.
+- `aeronmd` starts. It keeps the last 8 bits of the number, so 260 becomes 4. The thread runs on CPU 4, or unpinned if
+  the container does not have that CPU.
+
+`grep Cpus_allowed_list /proc/<pid>/task/*/status` shows where the threads of a running driver may run.
+
 If a container uses up its CPU limit, Linux pauses all of it. The file `cpu.stat` in its cgroup counts that.
 
 ## How much memory
