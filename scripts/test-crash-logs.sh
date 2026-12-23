@@ -13,6 +13,7 @@ mkdir -p "$work/bin" "$work/cores" "$work/shm/aeron-ci" "$work/tree/ergo-aeron/t
 printf '#!/usr/bin/env bash\necho "backtrace of $*"\n' > "$work/bin/gdb"
 chmod +x "$work/bin/gdb"
 printf 'core bytes' > "$work/cores/core_edge_cases.4242"
+printf 'core bytes' > "$work/cores/core_client::tests::.77"
 printf 'cnc' > "$work/shm/aeron-ci/cnc.dat"
 printf 'term buffer' > "$work/shm/aeron-ci/dat0.bin"
 printf 'catalog' > "$work/tree/ergo-aeron/target/aeron/7/archive/archive.catalog"
@@ -41,7 +42,8 @@ absent() {
   [ "$found" -eq 0 ] || { echo "FAIL: $1 must not be collected"; failures=$((failures + 1)); }
 }
 for name in cnc.dat archive.catalog archive-mark.dat loss-report.dat 'hs_err_pid99.log' \
-    core_edge_cases.4242.gz core_edge_cases.4242.backtrace.txt; do
+    core_edge_cases.4242.gz core_edge_cases.4242.backtrace.txt \
+    core_client__tests__.77.gz core_client__tests__.77.backtrace.txt; do
   present "$name"
 done
 absent dat0.bin

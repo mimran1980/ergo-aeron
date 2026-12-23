@@ -33,13 +33,16 @@ backtrace() {
 }
 
 collect() {
-    local out=$1 core list
+    local out=$1 core list name
     mkdir -p "$out"
     shopt -s nullglob
     for core in "$core_dir"/core_*; do
         echo "core dump: $core"
-        backtrace "$core" > "$out/$(basename "$core").backtrace.txt"
-        gzip -1 -c "$core" > "$out/$(basename "$core").gz"
+        # A Rust test thread is named like client::tests, and the upload refuses a colon
+        name=$(basename "$core")
+        name=${name//:/_}
+        backtrace "$core" > "$out/$name.backtrace.txt"
+        gzip -1 -c "$core" > "$out/$name.gz"
     done
     # Media driver directories: /dev/shm/aeron-<user> by default, target/aeron/... in the archive tests, and
     # ergo-aeron-* in the temp directory, where the other tests put theirs.
