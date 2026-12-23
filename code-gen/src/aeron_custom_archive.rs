@@ -218,6 +218,10 @@ impl<S: ResourceStorage<aeron_archive_context_t>> AeronArchiveContext<S> {
     ///
     /// The context keeps the client open and lets go of the one it had before. A connection keeps
     /// the client that it was made with. Do not use a [`Self::get_aeron`] view from before this call.
+    // Rust always owns the client, so there is nothing to choose. C reads the directory only to create
+    // a client of its own, and a connection takes yours
+    #[doc(alias = "aeron_archive_context_set_owns_aeron_client")]
+    #[doc(alias = "aeron_archive_context_set_aeron_directory_name")]
     pub fn set_aeron(&self, aeron: &Aeron) -> Result<i32, AeronCError> {
         if self.get_owns_aeron_client() {
             return Err(AeronCError::with_message(
@@ -242,6 +246,25 @@ impl<S: ResourceStorage<aeron_archive_context_t>> AeronArchiveContext<S> {
         Ok(result)
     }
 
+    /// Require a Rust-owned client before C can copy this context. Otherwise C
+    /// can create and later free a client still referenced by the original context.
+    pub(crate) fn retained_aeron(&self) -> Result<Aeron, AeronCError> {
+        // SAFETY: the handle keeps the context live.
+        let pointer = unsafe { aeron_archive_context_get_aeron(self.get_inner()) };
+        let client = self
+            .inner
+            .get_handle_dependency_matching::<Aeron>(pointer)
+            .ok_or_else(|| {
+                AeronCError::with_message(
+                    -1,
+                    "set a Rust-owned Aeron client on the archive context before connecting",
+                )
+            })?;
+        if self.get_owns_aeron_client() {
+            return Err(AeronCError::with_message(-1, "archive context must not own the native client"));
+        }
+        Ok(client)
+    }
 }
 
 impl AeronArchiveContext {
@@ -366,6 +389,35 @@ impl<S: ResourceStorage<aeron_archive_persistent_subscription_context_t>> AeronA
 }
 
 impl AeronArchiveProxy {
+    #[doc(alias = "aeron_archive_proxy_create")]
+    #[inline]
+    pub fn new(
+        ctx: &AeronArchiveContext,
+        exclusive_publication: &AeronExclusivePublication,
+        retry_attempts: std::ffi::c_int,
+    ) -> Result<Self, AeronCError> {
+        #[cfg(feature = "log-c-bindings")]
+        log::info!("aeron_archive_proxy_create(retry_attempts = {retry_attempts})");
+        let (context, publication) = (ctx.get_inner(), exclusive_publication.get_inner());
+        let resource = ManagedCResource::<aeron_archive_proxy_t>::new(
+            // SAFETY: the context and the publication are live, and the proxy keeps them open below.
+            move |proxy| unsafe { aeron_archive_proxy_create(proxy, context, publication, retry_attempts) },
+            // SAFETY: this runs once, for a live proxy.
+            Some(Box::new(|proxy| unsafe {
+                // C also closes a publication that is still attached. Rust owns it separately
+                (**proxy).exclusive_publication = std::ptr::null_mut();
+                aeron_archive_proxy_delete(*proxy)
+            })),
+            false,
+        )?;
+        let proxy = Self { inner: CResource::new(ResourceRef::new(resource)) };
+        proxy
+            .inner
+            .add_handle_dependency(&AeronArchiveContext::from_resource(ctx.resource().clone()));
+        proxy.inner.add_handle_dependency(exclusive_publication);
+        Ok(proxy)
+    }
+
     /// Release this proxy. Other owning clones keep its native allocation alive.
     pub fn delete(self) -> Result<(), AeronCError> {
         let result = self.inner.close_resource_deferred_if_shared();
@@ -375,6 +427,35 @@ impl AeronArchiveProxy {
 }
 
 impl AeronArchiveAsyncConnect {
+    #[doc(alias = "aeron_archive_async_connect")]
+    #[inline]
+    pub(crate) fn new(ctx: &AeronArchiveContext) -> Result<Self, AeronCError> {
+        unsafe extern "C" {
+            // Aeron 1.54.4 declares it only in an internal header. Aeron 1.55 makes
+            // `aeron_archive_async_connect_close` public: use it then.
+            fn aeron_archive_async_connect_delete(
+                async_: *mut aeron_archive_async_connect_t,
+            ) -> std::ffi::c_int;
+        }
+        // Keeps the client open during the call
+        let _client = ctx.retained_aeron()?;
+        #[cfg(feature = "log-c-bindings")]
+        log::info!("aeron_archive_async_connect()");
+        let context = ctx.get_inner();
+        let resource = ManagedCResource::<aeron_archive_async_connect_t>::new(
+            // SAFETY: the context is live, and C copies it.
+            move |connect| unsafe { aeron_archive_async_connect(connect, context) },
+            // SAFETY: this runs once, for a request that no poll has consumed.
+            Some(Box::new(|connect| unsafe { aeron_archive_async_connect_delete(*connect) })),
+            false,
+        )?;
+        let connect = Self { inner: CResource::new(ResourceRef::new(resource)) };
+        connect.inner.add_handle_dependency(ctx);
+        // The connection copies the context's callbacks, so it keeps them alive itself
+        connect.inner.copy_dependencies_from(&ctx.inner);
+        Ok(connect)
+    }
+
     /// Releases this handle. Native cleanup, which frees an unfinished connect, waits for the
     /// last owning clone.
     // Aeron 1.55's public `aeron_archive_async_connect_close` makes the generator emit this
@@ -648,6 +729,7 @@ impl<'a> AeronArchiveReplayMerge<ReplayMergeStorage<'a>> {
     }
 
     /// [`Self::new`] with the clock reading and timeout that Aeron takes, in milliseconds.
+    #[doc(alias = "aeron_archive_replay_merge_init")]
     #[allow(clippy::too_many_arguments)]
     pub fn new_at(
         subscription: &'a mut AeronSubscription,
@@ -659,20 +741,36 @@ impl<'a> AeronArchiveReplayMerge<ReplayMergeStorage<'a>> {
         start_position: i64,
         clock: ReplayMergeClock,
     ) -> Result<Self, AeronCError> {
-        let merge = AeronArchiveReplayMerge::new_native(
-            subscription,
-            &archive,
-            replay_channel,
-            replay_destination,
-            live_destination,
-            recording_id,
-            start_position,
-            clock.now_epoch_ms,
-            clock.progress_timeout_ms,
+        #[cfg(feature = "log-c-bindings")]
+        log::info!("aeron_archive_replay_merge_init(recording_id = {recording_id}, start_position = {start_position})");
+        let (native_subscription, native_archive) = (subscription.get_inner(), archive.get_inner());
+        let resource = ManagedCResource::<aeron_archive_replay_merge_t>::new(
+            // SAFETY: the subscription and the archive are live, and the merge keeps them open below. C
+            // copies the texts.
+            |merge| unsafe {
+                aeron_archive_replay_merge_init(
+                    merge,
+                    native_subscription,
+                    native_archive,
+                    replay_channel.as_ptr(),
+                    replay_destination.as_ptr(),
+                    live_destination.as_ptr(),
+                    recording_id,
+                    start_position,
+                    clock.now_epoch_ms,
+                    clock.progress_timeout_ms,
+                )
+            },
+            // SAFETY: this runs once, for a live merge, while its archive is open.
+            Some(Box::new(move |merge| unsafe { close_replay_merge(*merge, native_archive) })),
+            false,
         )?;
+        let owner = CResource::new(ResourceRef::new(resource));
+        owner.add_handle_dependency(&*subscription);
+        owner.add_handle_dependency(&archive);
         Ok(Self {
             inner: ReplayMergeStorage {
-                owner: merge.inner,
+                owner,
                 subscription: std::marker::PhantomData,
             },
         })
@@ -1016,6 +1114,10 @@ impl AeronArchive {
     /// Connect to an Aeron Archive in one call: context wiring, async connect, and a
     /// bounded blocking poll.
     ///
+    /// Blocks the thread until the Archive answers. Call it at start-up. In a loop, build the
+    /// [`AeronArchiveContext`] yourself, call [`AeronArchiveContext::async_connect`] and poll the
+    /// result on each pass.
+    ///
     /// It gives up after the message timeout, 10 seconds by default, even if `timeout` is longer. To
     /// wait longer, build the context yourself and call [`AeronArchiveContext::set_message_timeout`].
     ///
@@ -1142,6 +1244,10 @@ impl RecordingSignal {
         })
     }
 }
+
+// Short, as it stands beside `AutoStop` in every call that starts a recording
+/// Rust name for [`aeron_archive_source_location_en`]. This is the native enum, with the same representation.
+pub use bindings::aeron_archive_source_location_en as SourceLocation;
 
 /// Whether the Archive stops a recording by itself when its publication goes away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

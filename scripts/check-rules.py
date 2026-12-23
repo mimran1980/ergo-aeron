@@ -2,6 +2,7 @@
 """Fail on mistakes that came back after they were fixed. Each message says what to do instead.
 
 Usage: check-rules.py guards            no new state that catches a caller's misuse
+       check-rules.py names             the generator treats no C function or type by name, outside c_facts.rs
        check-rules.py ci                CI and the Docker images fetch only what is pinned
        check-rules.py docs [BASE]       a change drops no fact from the docs (default BASE: origin/main)
 Every command takes --root DIR to check another checkout.
@@ -23,6 +24,12 @@ GUARDS_TODAY = {
     "ergo-aeron/src/media_driver/mod.rs": 4,
 }
 LIBRARY = ("code-gen/src", "ergo-aeron/src", "ergo-aeron-sys/src", "ergo-aeron-driver/src")
+
+# A string that is exactly one C name, or its getter or setter. A prefix such as "aeron_async_" is a rule, not a name.
+C_NAME = re.compile(r'"((?:aeron|[gs]et)_\w*[a-z0-9]|ifaddrs|iovec|in6?_addr|msghdr|pollfd|sockaddr\w*|timespec)"')
+# c_facts.rs is the place for names. thread_safety.rs lists the reviewed handles, and docs/thread-safety.md links to it.
+# The rest is not generating code: ergo-aeron gets it as it is.
+MAY_NAME = ("c_facts.rs", "thread_safety.rs", "common.rs", "aeron_custom.rs", "aeron_custom_archive.rs")
 
 CI_RULES = [
     (re.compile(r"\b(macos|ubuntu|windows)-latest\b"),
@@ -60,6 +67,26 @@ def guards(root):
             problems.append(f"{name}: {len(lines)} lines keep a flag or per-thread state, {allowed} are allowed "
                             f"(lines {', '.join(map(str, lines))}). Add no check that catches a caller's misuse: "
                             "state the rule in the doc comment")
+    return problems
+
+
+def names(root):
+    problems = []
+    for path in sorted((root / "code-gen/src").glob("*.rs")):
+        if path.name in MAY_NAME:
+            continue
+        in_test = False
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if line == "#[cfg(test)]":
+                in_test = True
+            elif in_test:
+                # rustfmt starts only the end of an item, or an item of one line, in the first column
+                in_test = line[:1].isspace() or not line.endswith((";", "}"))
+            elif (found := C_NAME.search(line)) and not line.lstrip().startswith("//"):
+                problems.append(f"{path.relative_to(root)}:{number}: do not treat {found[1]} by its name here. Find a "
+                                "rule in its signature or docs, write the method by hand in aeron_custom.rs, or add a "
+                                "fact with its reason to code-gen/src/c_facts.rs and ask for that\n"
+                                f"    {line.strip()}")
     return problems
 
 
@@ -107,11 +134,12 @@ def docs(root, base):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("rule", choices=["guards", "ci", "docs"])
+    parser.add_argument("rule", choices=["guards", "names", "ci", "docs"])
     parser.add_argument("base", nargs="?", default="origin/main")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = parser.parse_args()
-    problems = docs(args.root, args.base) if args.rule == "docs" else {"guards": guards, "ci": ci}[args.rule](args.root)
+    rules = {"guards": guards, "names": names, "ci": ci}
+    problems = docs(args.root, args.base) if args.rule == "docs" else rules[args.rule](args.root)
     for problem in problems:
         print(problem, file=sys.stderr)
     sys.exit(1 if problems else 0)

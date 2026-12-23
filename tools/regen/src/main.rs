@@ -216,8 +216,7 @@ const WRAPPER_INPUTS: [WrapperInput; 3] = [
         file: "media_driver.rs",
         // The driver's wrappers also cover the socket types its API takes; pthread internals stay out.
         filter: |t| !t.contains("pthread") && !t.contains("_t_"),
-        // A method written by hand there replaces the generated one of the same name.
-        custom: &[include_str!("../../../ergo-aeron/src/media_driver/mod.rs")],
+        custom: ergo_aeron_code_gen::CUSTOM_DRIVER_CODE,
         sources: &["aeron-driver/src/main/c", CLIENT_C],
     },
 ];
@@ -479,12 +478,9 @@ fn generate(
     for var in component.extra_allowlist_vars {
         builder = builder.allowlist_var(*var);
     }
-    // Only UNWIND_POLL_FNS let a panic through, so only they and their handler types are
+    // Only these functions let a panic through, so only they and their handler types are
     // `C-unwind`. Every other handler catches its panic before returning to C.
-    for name in ergo_aeron_code_gen::UNWIND_HANDLER_TYPES
-        .iter()
-        .chain(ergo_aeron_code_gen::UNWIND_POLL_FNS)
-    {
+    for name in ergo_aeron_code_gen::unwinding_names() {
         builder = builder.override_abi(bindgen::Abi::CUnwind, format!("^{name}$"));
     }
     Ok(builder.generate()?)

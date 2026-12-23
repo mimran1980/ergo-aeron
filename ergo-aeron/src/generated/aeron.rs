@@ -2935,6 +2935,8 @@ impl AeronAsyncAddCounter {
     pub fn cancel(&self) -> Result<(), AeronCError> {
         self.inner.owner().close_shared()
     }
+    #[doc = " Blocks the thread until the operation finishes, at most for `timeout`. Call it at start-up. In a loop, call [`Self::poll`] on each pass."]
+    #[doc = r""]
     #[doc = r" Wait with exponential backoff, driving an invoker conductor"]
     #[doc = r" when needed. It polls at least once, also with a zero timeout."]
     #[doc = r" A local timeout leaves the poller pending."]
@@ -3058,10 +3060,6 @@ impl AeronCounter {
         }
         result
     }
-    #[inline]
-    pub fn addr_atomic(&self) -> &std::sync::atomic::AtomicI64 {
-        unsafe { std::sync::atomic::AtomicI64::from_ptr(self.addr()) }
-    }
 }
 impl Aeron {
     #[doc = r" Start a registration without waiting, and call `poll` on the result until it is"]
@@ -3075,6 +3073,8 @@ impl Aeron {
     ) -> Result<AeronAsyncAddCounter, AeronCError> {
         AeronAsyncAddCounter::new(self, type_id, key_buffer, label_buffer)
     }
+    #[doc = " Blocks the thread until the media driver answers, at most for `timeout`. Call it at start-up. In a loop, call [`Self::async_add_counter`] and poll the result on each pass."]
+    #[doc = r""]
     #[doc = r" Wait for registration using exponential backoff. Submission,"]
     #[doc = r" retries and polling share one timeout. Invoker clients run"]
     #[doc = r" their conductor on this thread between attempts."]
@@ -3104,6 +3104,8 @@ impl Aeron {
     ) -> Result<AeronAsyncAddExclusivePublication, AeronCError> {
         AeronAsyncAddExclusivePublication::new(self, uri, stream_id)
     }
+    #[doc = " Blocks the thread until the media driver answers, at most for `timeout`. Call it at start-up. In a loop, call [`Self::async_add_exclusive_publication`] and poll the result on each pass."]
+    #[doc = r""]
     #[doc = r" Wait for registration using exponential backoff. Submission,"]
     #[doc = r" retries and polling share one timeout. Invoker clients run"]
     #[doc = r" their conductor on this thread between attempts."]
@@ -3132,6 +3134,8 @@ impl Aeron {
     ) -> Result<AeronAsyncAddPublication, AeronCError> {
         AeronAsyncAddPublication::new(self, uri, stream_id)
     }
+    #[doc = " Blocks the thread until the media driver answers, at most for `timeout`. Call it at start-up. In a loop, call [`Self::async_add_publication`] and poll the result on each pass."]
+    #[doc = r""]
     #[doc = r" Wait for registration using exponential backoff. Submission,"]
     #[doc = r" retries and polling share one timeout. Invoker clients run"]
     #[doc = r" their conductor on this thread between attempts."]
@@ -3184,6 +3188,8 @@ impl Aeron {
             on_unavailable_image_handler,
         )
     }
+    #[doc = " Blocks the thread until the media driver answers, at most for `timeout`. Call it at start-up. In a loop, call [`Self::async_add_subscription`] and poll the result on each pass."]
+    #[doc = r""]
     #[doc = r" Wait for registration using exponential backoff, with no image"]
     #[doc = r" callbacks. Submission, retries and polling share one timeout."]
     #[doc = r" Invoker clients run their conductor on this thread between attempts."]
@@ -3197,6 +3203,8 @@ impl Aeron {
     ) -> Result<AeronSubscription, AeronCError> {
         self.add_subscription_with_handlers(uri, stream_id, Handlers::NONE, Handlers::NONE, timeout)
     }
+    #[doc = " Blocks the thread until the media driver answers, at most for `timeout`. Call it at start-up. In a loop, call [`Self::async_add_subscription_with_handlers`] and poll the result on each pass."]
+    #[doc = r""]
     #[doc = " [`Self::add_subscription`] with image callbacks: pass `Handlers::NONE` for one you do not need. They run on the client conductor thread, once per image event."]
     #[inline]
     pub fn add_subscription_with_handlers<
@@ -3511,21 +3519,6 @@ impl Aeron {
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> {:?}", result);
             result.into()
-        }
-    }
-    #[inline]
-    #[doc = "Return the current aeron error message for calling thread."]
-    #[doc = ""]
-    #[doc = " \n# Return\n aeron error message for calling thread."]
-    #[doc = "Copies native text into a String. Nonempty text allocates."]
-    pub fn errmsg_owned() -> String {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("aeron_errmsg()");
-            let result = aeron_errmsg();
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            native_text::decoded_text(result, None).into_owned()
         }
     }
     #[inline]
@@ -3978,45 +3971,6 @@ impl Aeron {
         }
     }
     #[inline]
-    #[doc = "Copies native text into a String. Nonempty text allocates."]
-    pub fn realpath(path: &std::ffi::CStr, resolved_path: &mut [u8]) -> Result<String, AeronCError> {
-        if resolved_path.len() < 4096 {
-            return Err(AeronCError::with_message(
-                -1,
-                "resolved_path must hold at least AERON_MAX_PATH (4096) bytes, as C writes up to PATH_MAX",
-            ));
-        }
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_realpath),
-                [
-                    concat!("path", ": ", stringify!(*const ::std::os::raw::c_char)).to_string(),
-                    format!("{} = {:?}", "resolved_path", resolved_path)
-                ]
-                .join(", ")
-            );
-            let result = aeron_realpath(
-                path.as_ptr(),
-                resolved_path.as_mut_ptr() as *mut _,
-                resolved_path.len() as _,
-            );
-            let __os_error = std::io::Error::last_os_error();
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            Ok({
-                if result.is_null() {
-                    return Err(AeronCError::with_message(-1, __os_error.to_string()));
-                }
-                match std::ffi::CStr::from_ptr(result).to_str() {
-                    Ok(text) => text.to_owned(),
-                    Err(_) => return Err(AeronCError::with_message(-1, "the path is not valid UTF-8")),
-                }
-            })
-        }
-    }
-    #[inline]
     pub fn tmpdir<'text>(path: &'text mut [u8]) -> &'text str {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
@@ -4209,36 +4163,6 @@ impl Aeron {
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> {:?}", result);
             Ok(result.into())
-        }
-    }
-    #[inline]
-    #[doc = "Returns a new temporary directory as a Rust `String`, which Rust frees; the caller removes the directory. It is empty when the directory could not be created or its path is not UTF-8."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `dir_template` to be used to create the temporary directory."]
-    #[doc = " \n# Return\n the new temporary path."]
-    #[doc = "Copies native text into a String. Nonempty text allocates."]
-    pub fn temp_dir(dir_template: &std::ffi::CStr) -> String {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(concat!(
-                "aeron_temp_dir(dir_template: ",
-                stringify!(*const ::std::os::raw::c_char),
-                ")"
-            ));
-            let result = aeron_temp_dir(dir_template.as_ptr());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            {
-                let text = if result.is_null() {
-                    String::new()
-                } else {
-                    unsafe { std::ffi::CStr::from_ptr(result).to_str().unwrap_or("").to_owned() }
-                };
-                if !result.is_null() {
-                    aeron_free(result as *mut _);
-                }
-                text
-            }
         }
     }
     #[inline]
@@ -4695,6 +4619,8 @@ impl AeronAsyncAddExclusivePublication {
     pub fn cancel(&self) -> Result<(), AeronCError> {
         self.inner.owner().close_shared()
     }
+    #[doc = " Blocks the thread until the operation finishes, at most for `timeout`. Call it at start-up. In a loop, call [`Self::poll`] on each pass."]
+    #[doc = r""]
     #[doc = r" Wait with exponential backoff, driving an invoker conductor"]
     #[doc = r" when needed. It polls at least once, also with a zero timeout."]
     #[doc = r" A local timeout leaves the poller pending."]
@@ -4837,6 +4763,8 @@ impl AeronExclusivePublication {
             .ok_or_else(|| AeronCError::with_message(-1, "handle has no owning Aeron client"))?;
         AeronAsyncDestination::aeron_exclusive_publication_async_add_destination(&client, self, uri)
     }
+    #[doc = " Blocks the thread until the media driver answers, at most for `timeout`. In a loop, call [`Self::async_add_destination`] and poll the result on each pass."]
+    #[doc = r""]
     #[doc = r" Wait for a destination change or the timeout. Drives an invoker conductor when needed."]
     #[doc = r" The handle retains its owning client. A timeout does not cancel the native operation."]
     pub fn add_destination(&self, uri: &std::ffi::CStr, timeout: std::time::Duration) -> Result<(), AeronCError> {
@@ -4857,6 +4785,8 @@ impl AeronExclusivePublication {
             .ok_or_else(|| AeronCError::with_message(-1, "handle has no owning Aeron client"))?;
         AeronAsyncDestination::aeron_exclusive_publication_async_remove_destination(&client, self, uri)
     }
+    #[doc = " Blocks the thread until the media driver answers, at most for `timeout`. In a loop, call [`Self::async_remove_destination`] and poll the result on each pass."]
+    #[doc = r""]
     #[doc = r" Wait for a destination change or the timeout. Drives an invoker conductor when needed."]
     #[doc = r" The handle retains its owning client. A timeout does not cancel the native operation."]
     pub fn remove_destination(&self, uri: &std::ffi::CStr, timeout: std::time::Duration) -> Result<(), AeronCError> {
@@ -4888,6 +4818,8 @@ impl AeronExclusivePublication {
             destination_registration_id,
         )
     }
+    #[doc = " Blocks the thread until the media driver answers, at most for `timeout`. In a loop, call [`Self::async_remove_destination_by_id`] and poll the result on each pass."]
+    #[doc = r""]
     #[doc = r" Wait for a destination change or the timeout. Drives an invoker conductor when needed."]
     #[doc = r" The handle retains its owning client. A timeout does not cancel the native operation."]
     pub fn remove_destination_by_id(
@@ -5104,6 +5036,8 @@ impl AeronAsyncAddPublication {
     pub fn cancel(&self) -> Result<(), AeronCError> {
         self.inner.owner().close_shared()
     }
+    #[doc = " Blocks the thread until the operation finishes, at most for `timeout`. Call it at start-up. In a loop, call [`Self::poll`] on each pass."]
+    #[doc = r""]
     #[doc = r" Wait with exponential backoff, driving an invoker conductor"]
     #[doc = r" when needed. It polls at least once, also with a zero timeout."]
     #[doc = r" A local timeout leaves the poller pending."]
@@ -5265,6 +5199,8 @@ impl AeronPublication {
             .ok_or_else(|| AeronCError::with_message(-1, "handle has no owning Aeron client"))?;
         AeronAsyncDestination::aeron_publication_async_add_destination(&client, self, uri)
     }
+    #[doc = " Blocks the thread until the media driver answers, at most for `timeout`. In a loop, call [`Self::async_add_destination`] and poll the result on each pass."]
+    #[doc = r""]
     #[doc = r" Wait for a destination change or the timeout. Drives an invoker conductor when needed."]
     #[doc = r" The handle retains its owning client. A timeout does not cancel the native operation."]
     pub fn add_destination(&self, uri: &std::ffi::CStr, timeout: std::time::Duration) -> Result<(), AeronCError> {
@@ -5285,6 +5221,8 @@ impl AeronPublication {
             .ok_or_else(|| AeronCError::with_message(-1, "handle has no owning Aeron client"))?;
         AeronAsyncDestination::aeron_publication_async_remove_destination(&client, self, uri)
     }
+    #[doc = " Blocks the thread until the media driver answers, at most for `timeout`. In a loop, call [`Self::async_remove_destination`] and poll the result on each pass."]
+    #[doc = r""]
     #[doc = r" Wait for a destination change or the timeout. Drives an invoker conductor when needed."]
     #[doc = r" The handle retains its owning client. A timeout does not cancel the native operation."]
     pub fn remove_destination(&self, uri: &std::ffi::CStr, timeout: std::time::Duration) -> Result<(), AeronCError> {
@@ -5316,6 +5254,8 @@ impl AeronPublication {
             destination_registration_id,
         )
     }
+    #[doc = " Blocks the thread until the media driver answers, at most for `timeout`. In a loop, call [`Self::async_remove_destination_by_id`] and poll the result on each pass."]
+    #[doc = r""]
     #[doc = r" Wait for a destination change or the timeout. Drives an invoker conductor when needed."]
     #[doc = r" The handle retains its owning client. A timeout does not cancel the native operation."]
     pub fn remove_destination_by_id(
@@ -5596,6 +5536,8 @@ impl AeronAsyncAddSubscription {
     pub fn cancel(&self) -> Result<(), AeronCError> {
         self.inner.owner().close_shared()
     }
+    #[doc = " Blocks the thread until the operation finishes, at most for `timeout`. Call it at start-up. In a loop, call [`Self::poll`] on each pass."]
+    #[doc = r""]
     #[doc = r" Wait with exponential backoff, driving an invoker conductor"]
     #[doc = r" when needed. It polls at least once, also with a zero timeout."]
     #[doc = r" A local timeout leaves the poller pending."]
@@ -5732,6 +5674,8 @@ impl AeronSubscription {
             .ok_or_else(|| AeronCError::with_message(-1, "handle has no owning Aeron client"))?;
         AeronAsyncDestination::aeron_subscription_async_add_destination(&client, self, uri)
     }
+    #[doc = " Blocks the thread until the media driver answers, at most for `timeout`. In a loop, call [`Self::async_add_destination`] and poll the result on each pass."]
+    #[doc = r""]
     #[doc = r" Wait for a destination change or the timeout. Drives an invoker conductor when needed."]
     #[doc = r" The handle retains its owning client. A timeout does not cancel the native operation."]
     pub fn add_destination(&self, uri: &std::ffi::CStr, timeout: std::time::Duration) -> Result<(), AeronCError> {
@@ -5752,6 +5696,8 @@ impl AeronSubscription {
             .ok_or_else(|| AeronCError::with_message(-1, "handle has no owning Aeron client"))?;
         AeronAsyncDestination::aeron_subscription_async_remove_destination(&client, self, uri)
     }
+    #[doc = " Blocks the thread until the media driver answers, at most for `timeout`. In a loop, call [`Self::async_remove_destination`] and poll the result on each pass."]
+    #[doc = r""]
     #[doc = r" Wait for a destination change or the timeout. Drives an invoker conductor when needed."]
     #[doc = r" The handle retains its owning client. A timeout does not cancel the native operation."]
     pub fn remove_destination(&self, uri: &std::ffi::CStr, timeout: std::time::Duration) -> Result<(), AeronCError> {
@@ -7834,88 +7780,6 @@ impl<S: ResourceStorage<aeron_context_t>> core::fmt::Debug for AeronContext<S> {
     }
 }
 impl AeronContext<CResource<aeron_context_t>> {
-    #[inline]
-    #[doc = "Create a `AeronContext` struct and initialize with default values."]
-    #[doc = ""]
-    pub fn new() -> Result<Self, AeronCError> {
-        crate::log_build();
-        let resource_constructor = ManagedCResource::<aeron_context_t>::new(
-            move |ctx_field| unsafe {
-                #[cfg(feature = "log-c-bindings")]
-                {
-                    let log_args =
-                        [concat!("context", ": ", stringify!(*mut *mut aeron_context_t)).to_string()].join(", ");
-                    log::info!("{}({})", stringify!(aeron_context_init), log_args);
-                }
-                aeron_context_init(ctx_field)
-            },
-            Some(Box::new(move |ctx_field| unsafe {
-                #[cfg(feature = "log-c-bindings")]
-                {
-                    let log_args = [concat!("context", ": ", stringify!(*mut aeron_context_t)).to_string()].join(", ");
-                    log::info!("{}({})", stringify!(aeron_context_close), log_args);
-                }
-                aeron_context_close(*ctx_field)
-            })),
-            false,
-        )?;
-        let result = Self {
-            inner: CResource::new(ResourceRef::new(resource_constructor)).into(),
-        };
-        result.inner.add_dependency(ResourceRef::new(LatestError::new()));
-        result.set_error_handler::<NoHandler>(None)?;
-        Ok(result)
-    }
-    #[inline]
-    #[doc = ""]
-    #[doc = r" Call this before `Aeron::new`, which copies the handler. That client"]
-    #[doc = r" never calls a handler set later. If a later handler captures a clone of"]
-    #[doc = r" that client, neither is ever freed."]
-    #[doc = r""]
-    #[doc = r" The client records the error first. None restores the recorder alone."]
-    #[doc = r" The conductor skips user dispatch if the returned handler is locked."]
-    #[doc = r" Keep callbacks nonblocking and free of allocations and logging."]
-    #[doc = "This handle keeps the callback alive until C cleanup finishes. Borrowed handles cannot, so they do not have this method."]
-    #[doc = "Dropping the handler does not unregister the callback."]
-    #[doc = "Returns the [`SharedHandler`] so you can access its state. You can pass a closure with a matching signature."]
-    pub fn set_error_handler<AeronErrorHandlerHandlerImpl: AeronErrorHandlerCallback + Send + 'static>(
-        &self,
-        handler: Option<AeronErrorHandlerHandlerImpl>,
-    ) -> Result<Option<SharedHandler<AeronErrorHandlerHandlerImpl>>, AeronCError> {
-        let owner = self.inner.owner();
-        let latest = owner
-            .get_dependency::<ResourceRef<LatestError>>()
-            .ok_or_else(|| AeronCError::with_message(-1, "missing client error storage"))?;
-        let handler = handler.map(SharedHandler::new_shared);
-        let dispatch = ResourceRef::new(ClientErrorHandler {
-            latest,
-            user: handler.clone(),
-        });
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_context_set_error_handler),
-                [
-                    concat!("context", ": ", stringify!(*mut aeron_context_t)).to_string(),
-                    concat!("handler", ": ", stringify!(aeron_error_handler_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_context_set_error_handler(
-                self.get_inner(),
-                Some(aeron_error_handler_t_callback_shared::<AeronErrorHandlerHandlerImpl>),
-                ResourceRef::as_ptr(&dispatch).cast_mut().cast(),
-            );
-            let __outcome = AeronCError::check_status(result);
-            if result >= 0 {
-                owner.add_dependency(dispatch);
-            }
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            __outcome.map(|_| handler)
-        }
-    }
     #[inline]
     #[doc = ""]
     #[doc = "This handle keeps the callback alive until C cleanup finishes. Borrowed handles cannot, so they do not have this method."]
@@ -12020,17 +11884,6 @@ impl<S: ResourceStorage<aeron_header_t>> AeronHeader<S> {
     #[doc = r" what you need straight away."]
     pub fn get_inner_ref(&self) -> &aeron_header_t {
         unsafe { self.inner.get().as_ref() }.expect("native resource was released")
-    }
-}
-impl AeronHeader {
-    #[doc = r" Borrow a native pointer without taking ownership."]
-    #[doc = r" # Safety"]
-    #[doc = "Supply the header that Aeron passed to a fragment handler, and use it only until that handler returns. The getters read its frame without a check."]
-    #[inline]
-    pub unsafe fn from_ptr(ptr: *mut aeron_header_t) -> AeronHeader<Borrowed<aeron_header_t>> {
-        AeronHeader {
-            inner: unsafe { Borrowed::new_unchecked(ptr) },
-        }
     }
 }
 impl<S: ResourceStorage<aeron_header_t>> From<AeronHeader<S>> for *mut aeron_header_t {
@@ -21385,55 +21238,6 @@ impl<S: ResourceStorage<aeron_t>> core::fmt::Debug for Aeron<S> {
 }
 impl Aeron<LiveCResource<aeron_t>> {
     #[inline]
-    #[doc = "Create a `Aeron` client struct and initialize from the `AeronContext` struct."]
-    #[doc = ""]
-    #[doc = " The given `AeronContext` struct will be used exclusively by the client. Do not reuse between clients."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `context` to use for initialization."]
-    #[doc = ""]
-    #[doc = "Set every option on the context first. A later change has no reliable effect: the client copies most settings here, and reads the invoker setting again while it runs."]
-    pub fn new(context: &AeronContext) -> Result<Self, AeronCError> {
-        let __context_use = context
-            .inner
-            .as_owned()
-            .ok_or_else(|| AeronCError::with_message(-1, "client requires an owned context"))?
-            .reserve_context()?;
-        let context_copy = context;
-        let context: *mut aeron_context_t = context.into();
-        let resource_constructor = ManagedCResource::<aeron_t>::new(
-            move |ctx_field| unsafe {
-                #[cfg(feature = "log-c-bindings")]
-                {
-                    let log_args = [
-                        concat!("client", ": ", stringify!(*mut *mut aeron_t)).to_string(),
-                        concat!("context", ": ", stringify!(*mut aeron_context_t)).to_string(),
-                    ]
-                    .join(", ");
-                    log::info!("{}({})", stringify!(aeron_init), log_args);
-                }
-                crate::init_client(ctx_field, context)
-            },
-            Some(Box::new(move |ctx_field| unsafe {
-                #[cfg(feature = "log-c-bindings")]
-                {
-                    let log_args = [concat!("client", ": ", stringify!(*mut aeron_t)).to_string()].join(", ");
-                    log::info!("{}({})", stringify!(aeron_close), log_args);
-                }
-                aeron_close(*ctx_field)
-            })),
-            false,
-        )?;
-        __context_use.commit();
-        let result = Self {
-            inner: CResource::new(ResourceRef::new(resource_constructor)).into(),
-        };
-        if let Some(latest) = context_copy.inner.get_dependency::<ResourceRef<LatestError>>() {
-            result.inner.add_dependency(latest);
-        }
-        result.inner.add_handle_dependency(context_copy);
-        Ok(result)
-    }
-    #[inline]
     #[doc = "Asynchronously remove a publication."]
     #[doc = " If there is an `AeronPublication` object for that publication, it will get closed and freed."]
     #[doc = ""]
@@ -25392,18 +25196,6 @@ unsafe extern "C" fn aeron_error_handler_t_callback<F: AeronErrorHandlerCallback
         closure.handle_aeron_error_handler(errcode.into(), &unsafe { native_text::decoded_text(message, None) })
     })
 }
-#[allow(dead_code)]
-#[doc = "The error handler to be called when an error occurs."]
-#[doc = r""]
-#[doc = "Shared client error recorder retained by the context."]
-unsafe extern "C" fn aeron_error_handler_t_callback_shared<F: AeronErrorHandlerCallback>(
-    clientd: *mut ::std::os::raw::c_void,
-    errcode: ::std::os::raw::c_int,
-    message: *const ::std::os::raw::c_char,
-) -> () {
-    let closure = unsafe { &*(clientd as *mut ClientErrorHandler<F>) };
-    closure.report(errcode.into(), &unsafe { native_text::decoded_text(message, None) })
-}
 #[doc = "The error frame handler to be called when the driver notifies the client about an error frame being received."]
 #[doc = " The data passed to this callback will only be valid for the lifetime of the callback. The user should use"]
 #[doc = " <code>aeron_publication_error_values_copy</code> if they require the data to live longer than that."]
@@ -29282,39 +29074,6 @@ impl AeronArchiveAsyncConnect {
             inner: unsafe { Borrowed::new_unchecked(ptr) },
         }
     }
-    #[inline]
-    pub(crate) fn new(ctx: &AeronArchiveContext) -> Result<Self, AeronCError> {
-        let _client = ctx.retained_aeron()?;
-        let resource_async = ManagedCResource::<aeron_archive_async_connect_t>::new(
-            move |ctx_field| unsafe {
-                #[cfg(feature = "log-c-bindings")]
-                {
-                    let log_args = [
-                        concat!("async_", ": ", stringify!(*mut *mut aeron_archive_async_connect_t)).to_string(),
-                        concat!("ctx", ": ", stringify!(*mut aeron_archive_context_t)).to_string(),
-                    ]
-                    .join(", ");
-                    log::info!("{}({})", stringify!(aeron_archive_async_connect), log_args);
-                }
-                aeron_archive_async_connect(ctx_field, ctx.into())
-            },
-            Some(Box::new(|ptr| unsafe {
-                unsafe extern "C" {
-                    fn aeron_archive_async_connect_delete(
-                        async_: *mut aeron_archive_async_connect_t,
-                    ) -> ::std::os::raw::c_int;
-                }
-                aeron_archive_async_connect_delete(*ptr)
-            })),
-            false,
-        )?;
-        let result = Self {
-            inner: CResource::new(ResourceRef::new(resource_async)).into(),
-        };
-        result.inner.add_handle_dependency(ctx);
-        result.inner.copy_dependencies_from(&ctx.inner);
-        Ok(result)
-    }
     #[doc = r" Check once whether the operation finished: the result, or `None` while it is"]
     #[doc = r" pending. Poll it from one place at a time, because the last poll frees the C"]
     #[doc = r" struct. Do not poll it from a callback that runs inside its own poll, such as"]
@@ -29346,6 +29105,8 @@ impl AeronArchiveAsyncConnect {
             }
         }
     }
+    #[doc = " Blocks the thread until the operation finishes, at most for `timeout`. Call it at start-up. In a loop, call [`Self::poll`] on each pass."]
+    #[doc = r""]
     #[doc = r" Wait with exponential backoff, driving an invoker conductor"]
     #[doc = r" when needed. It polls at least once, also with a zero timeout."]
     #[doc = r" A local timeout leaves the poller pending."]
@@ -29629,12 +29390,18 @@ impl AeronArchiveContext {
     #[doc = r" on the result until it has the archive. After a reconnect, set the new client"]
     #[doc = r" first."]
     #[doc = r""]
+    #[doc = r" Cost: it waits for one round trip to the media driver, at most for the driver"]
+    #[doc = r" timeout. A client from [`AeronContext::with_idle_strategy`] with a shorter sleep"]
+    #[doc = r" makes it faster."]
+    #[doc = r""]
     #[doc = r" Aeron copies this context's handler pointers during this call, so replacing"]
     #[doc = r" a handler afterwards does not affect this connection."]
     #[inline]
     pub fn async_connect(&self) -> Result<AeronArchiveAsyncConnect, AeronCError> {
         AeronArchiveAsyncConnect::new(self)
     }
+    #[doc = " Blocks the thread until the Archive answers, at most for `timeout`. Call it at start-up. In a loop, call [`Self::async_connect`] and poll the result on each pass."]
+    #[doc = r""]
     #[doc = r" Wait for registration using exponential backoff. Submission,"]
     #[doc = r" retries and polling share one timeout. Invoker clients run"]
     #[doc = r" their conductor on this thread between attempts."]
@@ -30740,27 +30507,6 @@ impl<S: ResourceStorage<aeron_archive_context_t>> AeronArchiveContext<S> {
             result.into()
         }
     }
-    #[doc = r" Require a Rust-owned client before C can copy this context. Otherwise C"]
-    #[doc = r" can create and later free a client still referenced by the original context."]
-    pub(crate) fn retained_aeron(&self) -> Result<Aeron, AeronCError> {
-        let pointer = unsafe { aeron_archive_context_get_aeron(self.get_inner()) };
-        let client = self
-            .inner
-            .get_handle_dependency_matching::<Aeron>(pointer)
-            .ok_or_else(|| {
-                AeronCError::with_message(
-                    -1,
-                    "set a Rust-owned Aeron client on the archive context before connecting",
-                )
-            })?;
-        if self.get_owns_aeron_client() {
-            return Err(AeronCError::with_message(
-                -1,
-                "archive context must not own the native client",
-            ));
-        }
-        Ok(client)
-    }
     #[doc = r" Borrow this handle without cloning its owner."]
     #[inline(always)]
     pub fn as_ref(&self) -> Ref<'_, Self> {
@@ -31712,6 +31458,7 @@ impl AeronArchivePersistentSubscriptionContext<CResource<aeron_archive_persisten
     #[doc = "Create and initialize a persistent subscription context."]
     #[doc = ""]
     pub fn new() -> Result<Self, AeronCError> {
+        crate::log_build();
         let resource_constructor = ManagedCResource::<aeron_archive_persistent_subscription_context_t>::new(
             move |ctx_field| unsafe {
                 #[cfg(feature = "log-c-bindings")]
@@ -33197,53 +32944,6 @@ impl<S: ResourceStorage<aeron_archive_proxy_t>> core::fmt::Debug for AeronArchiv
             .field("control_session_id", &self.control_session_id())
             .field("retry_attempts", &self.retry_attempts())
             .finish()
-    }
-}
-#[cfg(feature = "archive")]
-impl AeronArchiveProxy<CResource<aeron_archive_proxy_t>> {
-    #[inline]
-    pub fn new(
-        ctx: &AeronArchiveContext,
-        exclusive_publication: &AeronExclusivePublication,
-        retry_attempts: ::std::os::raw::c_int,
-    ) -> Result<Self, AeronCError> {
-        let ctx_copy = &AeronArchiveContext::from_resource(ctx.resource().clone());
-        let ctx: *mut aeron_archive_context_t = ctx.into();
-        let exclusive_publication_copy = exclusive_publication;
-        let exclusive_publication: *mut aeron_exclusive_publication_t = exclusive_publication.into();
-        let retry_attempts: ::std::os::raw::c_int = retry_attempts.into();
-        let resource_constructor = ManagedCResource::<aeron_archive_proxy_t>::new(
-            move |ctx_field| unsafe {
-                #[cfg(feature = "log-c-bindings")]
-                {
-                    let log_args = [
-                        concat!("archive_proxy", ": ", stringify!(*mut *mut aeron_archive_proxy_t)).to_string(),
-                        concat!("ctx", ": ", stringify!(*mut aeron_archive_context_t)).to_string(),
-                        concat!(
-                            "exclusive_publication",
-                            ": ",
-                            stringify!(*mut aeron_exclusive_publication_t)
-                        )
-                        .to_string(),
-                        format!("{} = {:?}", "retry_attempts", retry_attempts),
-                    ]
-                    .join(", ");
-                    log::info!("{}({})", stringify!(aeron_archive_proxy_create), log_args);
-                }
-                aeron_archive_proxy_create(ctx_field, ctx, exclusive_publication, retry_attempts)
-            },
-            Some(Box::new(|ctx_field| unsafe {
-                (**ctx_field).exclusive_publication = std::ptr::null_mut();
-                aeron_archive_proxy_delete(*ctx_field)
-            })),
-            false,
-        )?;
-        let result = Self {
-            inner: CResource::new(ResourceRef::new(resource_constructor)).into(),
-        };
-        result.inner.add_handle_dependency(ctx_copy);
-        result.inner.add_handle_dependency(exclusive_publication_copy);
-        Ok(result)
     }
 }
 #[cfg(feature = "archive")]
@@ -35830,87 +35530,6 @@ impl<S: ResourceStorage<aeron_archive_replay_merge_t>> core::fmt::Debug for Aero
     }
 }
 #[cfg(feature = "archive")]
-impl AeronArchiveReplayMerge<CResource<aeron_archive_replay_merge_t>> {
-    #[inline]
-    #[doc = "Create an `AeronArchiveReplayMerge` to manage the merging of a replayed stream into a live stream."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `subscription` the subscription to use for the replay and live stream.  Must be a multi-destination subscription"]
-    #[doc = " \n - `aeron_archive` the archive client"]
-    #[doc = " \n - `replay_channel` the channel to use for the replay"]
-    #[doc = " \n - `replay_destination` the replay channel to use for the destination added by the subscription"]
-    #[doc = " \n - `live_destination` the live stream channel to use for the destination added by the subscription"]
-    #[doc = " \n - `recording_id` the recording id of the archive to replay"]
-    #[doc = " \n - `start_position` the start position of the replay"]
-    #[doc = " \n - `epoch_clock` the clock to use for progress checks"]
-    #[doc = " \n - `merge_progress_timeout_ms` the timeout to use for progress checks"]
-    pub(crate) fn new_native(
-        subscription: &AeronSubscription,
-        aeron_archive: &AeronArchive,
-        replay_channel: &std::ffi::CStr,
-        replay_destination: &std::ffi::CStr,
-        live_destination: &std::ffi::CStr,
-        recording_id: i64,
-        start_position: i64,
-        epoch_clock: ::std::os::raw::c_longlong,
-        merge_progress_timeout_ms: i64,
-    ) -> Result<Self, AeronCError> {
-        let subscription_copy = subscription;
-        let subscription: *mut aeron_subscription_t = subscription.into();
-        let aeron_archive_copy = aeron_archive;
-        let aeron_archive: *mut aeron_archive_t = aeron_archive.into();
-        let replay_channel: *const ::std::os::raw::c_char = replay_channel.as_ptr();
-        let replay_destination: *const ::std::os::raw::c_char = replay_destination.as_ptr();
-        let live_destination: *const ::std::os::raw::c_char = live_destination.as_ptr();
-        let recording_id: i64 = recording_id.into();
-        let start_position: i64 = start_position.into();
-        let epoch_clock: ::std::os::raw::c_longlong = epoch_clock.into();
-        let merge_progress_timeout_ms: i64 = merge_progress_timeout_ms.into();
-        let resource_constructor = ManagedCResource::<aeron_archive_replay_merge_t>::new(
-            move |ctx_field| unsafe {
-                #[cfg(feature = "log-c-bindings")]
-                {
-                    let log_args = [
-                        concat!("replay_merge", ": ", stringify!(*mut *mut aeron_archive_replay_merge_t)).to_string(),
-                        concat!("subscription", ": ", stringify!(*mut aeron_subscription_t)).to_string(),
-                        concat!("aeron_archive", ": ", stringify!(*mut aeron_archive_t)).to_string(),
-                        concat!("replay_channel", ": ", stringify!(*const ::std::os::raw::c_char)).to_string(),
-                        concat!("replay_destination", ": ", stringify!(*const ::std::os::raw::c_char)).to_string(),
-                        concat!("live_destination", ": ", stringify!(*const ::std::os::raw::c_char)).to_string(),
-                        format!("{} = {:?}", "recording_id", recording_id),
-                        format!("{} = {:?}", "start_position", start_position),
-                        concat!("epoch_clock", ": ", stringify!(::std::os::raw::c_longlong)).to_string(),
-                        format!("{} = {:?}", "merge_progress_timeout_ms", merge_progress_timeout_ms),
-                    ]
-                    .join(", ");
-                    log::info!("{}({})", stringify!(aeron_archive_replay_merge_init), log_args);
-                }
-                aeron_archive_replay_merge_init(
-                    ctx_field,
-                    subscription,
-                    aeron_archive,
-                    replay_channel,
-                    replay_destination,
-                    live_destination,
-                    recording_id,
-                    start_position,
-                    epoch_clock,
-                    merge_progress_timeout_ms,
-                )
-            },
-            Some(Box::new(move |ctx_field| unsafe {
-                close_replay_merge(*ctx_field, aeron_archive)
-            })),
-            false,
-        )?;
-        let result = Self {
-            inner: CResource::new(ResourceRef::new(resource_constructor)).into(),
-        };
-        result.inner.add_handle_dependency(subscription_copy);
-        result.inner.add_handle_dependency(aeron_archive_copy);
-        Ok(result)
-    }
-}
-#[cfg(feature = "archive")]
 impl<S: ResourceStorage<aeron_archive_replay_merge_t>> AeronArchiveReplayMerge<S> {
     #[inline]
     #[doc = "Process the operation of the merge.  Do not call the processing of fragments on the subscription."]
@@ -37125,6 +36744,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " If a publication matches both a session id specific channel recording and a non session id specific recording,"]
     #[doc = " it will be recorded twice."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "\n \n \n# Return\nthe subscription id of the recording"]
     #[doc = " \n # Parameters
 - `recording_channel` the channel of the publication to be recorded"]
@@ -37132,7 +36754,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " \n - `source_location` the source location of the publication to be recorded"]
     #[doc = " \n - `auto_stop` should the recording be automatically stopped when complete"]
     #[doc = ""]
-    #[doc = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then. Call `wait_for_recording` next, with time to spare. It returns that error, unless the Archive context has an error handler, which then gets it. An error in the last second of the timeout can be lost."]
+    #[doc = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then. Next, call `do_work` and `poll_for_recording` on each pass of your loop, before any other request. `do_work` returns that error, unless the Archive context has an error handler, which then gets it."]
     pub fn start_recording(
         &self,
         recording_channel: &std::ffi::CStr,
@@ -37179,11 +36801,16 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[inline]
     #[doc = "Fetch the position recorded for the specified recording."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "\n \n \n# Return\nthe recording position of the specified recording"]
     #[doc = " \n # Parameters
 - `recording_id` the active recording id"]
     #[doc = ""]
     #[doc = "`None` when the recording is not running. `get_stop_position` then has its end."]
+    #[doc = ""]
+    #[doc = "To follow a recording on the client's own driver without blocking, use [`RecordingProgress::check`]."]
     pub fn get_recording_position(&self, recording_id: i64) -> Result<Option<i64>, AeronArchiveError> {
         unsafe {
             let mut mut_result: i64 = Default::default();
@@ -37212,6 +36839,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     }
     #[inline]
     #[doc = "Fetch the start position for the specified recording."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe start position of the specified recording"]
     #[doc = " \n # Parameters
@@ -37244,6 +36874,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     }
     #[inline]
     #[doc = "Fetch the stop position for the specified recording."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe stop position of the specified recording"]
     #[doc = " \n # Parameters
@@ -37279,9 +36912,14 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[inline]
     #[doc = "Fetch the stop or active position for the specified recording."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "\n \n \n# Return\nthe stop or active position of the specified recording"]
     #[doc = " \n # Parameters
 - `recording_id` the active recording id"]
+    #[doc = ""]
+    #[doc = "To follow a recording on the client's own driver without blocking, use [`RecordingProgress::check`]."]
     pub fn get_max_recorded_position(&self, recording_id: i64) -> Result<i64, AeronArchiveError> {
         unsafe {
             let mut mut_result: i64 = Default::default();
@@ -37312,6 +36950,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[inline]
     #[doc = "Stop recording for the specified subscription id."]
     #[doc = " This is the subscription id returned from aeron_archive_start_recording or aeron_archive_extend_recording."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `subscription_id` the subscription id for the recording in the Aeron Archive"]
     pub fn stop_recording_subscription(
@@ -37344,6 +36985,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[inline]
     #[doc = "Try to stop a recording for the specified subscription id."]
     #[doc = " This is the subscription id returned from aeron_archive_start_recording or aeron_archive_extend_recording."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\ntrue if stopped, or false if the subscription is not currently active"]
     #[doc = " \n # Parameters
@@ -37386,6 +37030,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " Stopping a recording on a channel without a session id parameter will not stop the recording of any"]
     #[doc = " session id specific recordings that use the same channel and stream id."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "# Parameters\n \n - `channel` the channel of the recording to be stopped"]
     #[doc = " \n - `stream_id` the stream id of the recording to be stopped"]
     pub fn stop_recording_channel_and_stream(
@@ -37423,6 +37070,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " Channels that include session id parameters are considered different than channels without session ids."]
     #[doc = " Stopping a recording on a channel without a session id parameter will not stop the recording of any"]
     #[doc = " session id specific recordings that use the same channel and stream id."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\ntrue if stopped, or false if the channel/stream pair is not currently active"]
     #[doc = " \n # Parameters
@@ -37467,6 +37117,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[inline]
     #[doc = "Stop recording for the specified recording id."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "\n \n \n# Return\ntrue if stopped, or false if the recording is not currently active"]
     #[doc = " \n # Parameters
 - `recording_id` the id of the recording to be stopped"]
@@ -37500,6 +37153,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[inline]
     #[doc = "Stop recording a session id specific recording that pertains to the given publication."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "# Parameters\n \n - `publication` the publication to stop recording"]
     pub fn stop_recording_publication(&self, publication: &AeronPublication) -> Result<i32, AeronArchiveError> {
         unsafe {
@@ -37524,6 +37180,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     }
     #[inline]
     #[doc = "Stop recording a session id specific recording that pertains to the given exclusive publication."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `exclusive_publication` the exclusive publication to stop recording"]
     pub fn stop_recording_exclusive_publication(
@@ -37553,6 +37212,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     }
     #[inline]
     #[doc = "Find the last recording that matches the given criteria."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe recording id that matches"]
     #[doc = " \n # Parameters
@@ -37604,6 +37266,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     }
     #[inline]
     #[doc = "List a recording descriptor for a single recording id."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of descriptors found"]
     #[doc = " \n # Parameters
@@ -37679,6 +37344,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[inline]
     #[doc = "List a recording descriptor for a single recording id."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of descriptors found"]
     #[doc = " \n # Parameters
 - `recording_id` the id of the recording"]
@@ -37742,6 +37410,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     }
     #[inline]
     #[doc = "List all recording descriptors starting at a particular recording id, with a limit of total descriptors delivered."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of descriptors found"]
     #[doc = " \n # Parameters
@@ -37821,6 +37492,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[inline]
     #[doc = "List all recording descriptors starting at a particular recording id, with a limit of total descriptors delivered."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of descriptors found"]
     #[doc = " \n # Parameters
 - `from_recording_id` the id at which to begin the listing"]
@@ -37888,6 +37562,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     }
     #[inline]
     #[doc = "List all recording descriptors for a given channel fragment and stream id, starting at a particular recording id, with a limit of total descriptors delivered."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of descriptors found"]
     #[doc = " \n # Parameters
@@ -37975,6 +37652,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[inline]
     #[doc = "List all recording descriptors for a given channel fragment and stream id, starting at a particular recording id, with a limit of total descriptors delivered."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of descriptors found"]
     #[doc = " \n # Parameters
 - `from_recording_id` the id at which to begin the listing"]
@@ -38055,6 +37735,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " which [`ReplaySessionId::image_session_id`] returns."]
     #[doc = " All 64-bits are required to uniquely identify the replay when calling aeron_archive_stop_replay."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "\n \n \n# Return\nthe replay session id"]
     #[doc = " \n # Parameters
 - `recording_id` the id of the recording"]
@@ -38110,6 +37793,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " Truncating a recording to the start position effectively deletes the recording."]
     #[doc = " Truncating a recording will stop any concurrent replays of that recording."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of segments deleted"]
     #[doc = " \n # Parameters
 - `recording_id` the id of the recording"]
@@ -38149,6 +37835,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[inline]
     #[doc = "Stop a replay session."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "# Parameters\n \n - `replay_session_id` the replay session id indicating the replay to stop"]
     pub fn stop_replay(&self, replay_session_id: ReplaySessionId) -> Result<i32, AeronArchiveError> {
         let replay_session_id = i64::from(replay_session_id);
@@ -38178,6 +37867,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "Stop all replays matching a recording id."]
     #[doc = " If recording_id is AERON_NULL_VALUE then match all replays."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "# Parameters\n \n - `recording_id` the id of the recording for which all replays will be stopped"]
     pub fn stop_all_replays(&self, recording_id: i64) -> Result<i32, AeronArchiveError> {
         unsafe {
@@ -38206,6 +37898,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = "List active recording subscriptions in the Aeron Archive."]
     #[doc = " These are the result of calling aeron_archive_start_recording or aeron_archive_extend_recording."]
     #[doc = " The subscription id in the returned descriptor can be used when calling aeron_archive_stop_recording_subscription."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe count of matched subscriptions"]
     #[doc = " \n # Parameters
@@ -38298,6 +37993,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " These are the result of calling aeron_archive_start_recording or aeron_archive_extend_recording."]
     #[doc = " The subscription id in the returned descriptor can be used when calling aeron_archive_stop_recording_subscription."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "\n \n \n# Return\nthe count of matched subscriptions"]
     #[doc = " \n # Parameters
 - `pseudo_index` the index into the active list at which to begin listing"]
@@ -38381,6 +38079,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " i.e. Mark the recording as INVALID at the Archive and delete the corresponding segment files."]
     #[doc = " The space in the Catalog will be reclaimed upon compaction."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of deleted segments"]
     #[doc = " \n # Parameters
 - `recording_id` the id of the stopped recording to be purged"]
@@ -38417,6 +38118,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " This can be done with aeron_uri_string_builder_set_initial_position."]
     #[doc = " The details required to initialize can be found by calling aeron_archive_list_recording."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "\n \n \n# Return\nthe subscription id of the recording"]
     #[doc = " \n # Parameters
 - `recording_id` the id of the existing recording"]
@@ -38425,7 +38129,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " \n - `source_location` the source location of the publication to be recorded"]
     #[doc = " \n - `auto_stop` should the recording be automatically stopped when complete"]
     #[doc = ""]
-    #[doc = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then. Call `wait_for_recording` next, with time to spare. It returns that error, unless the Archive context has an error handler, which then gets it. An error in the last second of the timeout can be lost."]
+    #[doc = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then. Next, call `do_work` and `poll_for_recording` on each pass of your loop, before any other request. `do_work` returns that error, unless the Archive context has an error handler, which then gets it."]
     pub fn extend_recording(
         &self,
         recording_id: i64,
@@ -38483,6 +38187,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " \n"]
     #[doc = " Errors will be reported asynchronously and can be checked for with aeron_archive_check_for_error_response and aeron_archive_poll_for_error_response."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "\n \n \n# Return\nthe replication id that can be used to stop the replication"]
     #[doc = " \n # Parameters
 - `src_recording_id` the recording id that must exist at the source Archive"]
@@ -38534,6 +38241,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[inline]
     #[doc = "Stop a replication by the replication id."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "# Parameters\n \n - `replication_id` the replication id retrieved when calling aeron_archive_replicate"]
     pub fn stop_replication(&self, replication_id: i64) -> Result<i32, AeronArchiveError> {
         unsafe {
@@ -38560,6 +38270,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     }
     #[inline]
     #[doc = "Try to stop a replication by the replication id."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\ntrue if stopped, or false if the recording is not currently active"]
     #[doc = " \n # Parameters
@@ -38597,6 +38310,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " \n"]
     #[doc = " It is not possible to detach segments which are active for recording or being replayed."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "# Parameters\n \n - `recording_id` the id of an existing recording"]
     #[doc = " \n - `new_start_position` the new starting position for the recording after the segments are detached"]
     pub fn detach_segments(&self, recording_id: i64, new_start_position: i64) -> Result<i32, AeronArchiveError> {
@@ -38626,6 +38342,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     }
     #[inline]
     #[doc = "Delete segments which have been previously detached from a recording."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of segments deleted"]
     #[doc = " \n # Parameters
@@ -38662,6 +38381,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " The new start position must be the first byte position of a segment after the existing start position."]
     #[doc = " \n"]
     #[doc = " It is not possible to detach segments which are active for recording or being replayed."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of segments deleted"]
     #[doc = " \n # Parameters
@@ -38704,6 +38426,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " \n"]
     #[doc = " Segment files must match the existing recording and join exactly to the start position of the recording they are being attached to."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
+    #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of segments attached"]
     #[doc = " \n # Parameters
 - `recording_id` the id of an existing recording"]
@@ -38741,6 +38466,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " and be on a segment boundary."]
     #[doc = " \n"]
     #[doc = " The source recording will be effectively truncated back to its start position after the migration."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "\n \n \n# Return\nthe number of segments deleted"]
     #[doc = " \n # Parameters
@@ -38780,6 +38508,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     }
     #[inline]
     #[doc = "Update the channel for a recording, i.e. replace original and stripped channel information in the catalog."]
+    #[doc = ""]
+    #[doc = ""]
+    #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `recording_id` the id of the recording."]
     #[doc = " \n - `new_channel` to use in the catalogue."]
@@ -39237,9 +38968,6 @@ impl AeronArchiveErrorCode {
 #[cfg(feature = "archive")]
 #[doc = "Rust name for [`aeron_archive_client_recording_signal_en`]. This is the native enum, with the same representation."]
 pub use bindings::aeron_archive_client_recording_signal_en as AeronArchiveClientRecordingSignal;
-#[cfg(feature = "archive")]
-#[doc = "Rust name for [`aeron_archive_source_location_en`]. This is the native enum, with the same representation."]
-pub use bindings::aeron_archive_source_location_en as SourceLocation;
 #[cfg(feature = "archive")]
 #[doc = "Callback to return encoded credentials."]
 #[doc = ""]
@@ -52358,27 +52086,6 @@ impl Aeron {
                 ")"
             ));
             let result = aeron_connect(fd.into(), address.get_inner(), address_length.into());
-            let __outcome = AeronCError::check_status(result);
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            __outcome
-        }
-    }
-    #[inline]
-    pub fn socket_bind(fd: aeron_socket_t, address: &Sockaddr) -> Result<i32, AeronCError> {
-        let address_length: socklen_t = std::mem::size_of::<sockaddr>() as socklen_t;
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(concat!(
-                "aeron_bind(fd: ",
-                stringify!(aeron_socket_t),
-                ", address: ",
-                stringify!(*mut sockaddr),
-                ", address_length: ",
-                stringify!(socklen_t),
-                ")"
-            ));
-            let result = aeron_bind(fd.into(), address.get_inner(), address_length);
             let __outcome = AeronCError::check_status(result);
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> {:?}", result);

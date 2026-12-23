@@ -61,6 +61,9 @@ impl ManualAeronDriver {
     /// # Errors
     ///
     /// The duty cycle failed. The driver can go on: `aeronmd` ignores this and keeps looping.
+    // C runs the main loop of any driver, however it started and on any thread. The handle that a
+    // start returns has the main loop only if the caller asked to run it
+    #[doc(alias = "aeron_driver_main_do_work")]
     #[inline]
     pub fn do_work(&self) -> Result<i32, AeronCError> {
         // SAFETY: the driver was started with a manual main loop, and this handle, which stays on
@@ -69,6 +72,7 @@ impl ManualAeronDriver {
     }
 
     /// Waits as the conductor's idle strategy does after a cycle that did `work_count` work.
+    #[doc(alias = "aeron_driver_main_idle_strategy")]
     #[inline]
     pub fn idle(&self, work_count: i32) {
         // SAFETY: as for `do_work`.
@@ -201,6 +205,18 @@ impl Aeron {
         unsafe extern "C" fn ignore(_: *const std::os::raw::c_char) {}
         // SAFETY: C reads the directory name and calls the function only during this call.
         unsafe { aeron_is_driver_active(aeron_dir.as_ptr(), duration_to_millis(timeout) as i64, Some(ignore)) }
+    }
+
+    #[doc(alias = "aeron_bind")]
+    #[inline]
+    pub fn socket_bind(fd: aeron_socket_t, address: &Sockaddr) -> Result<i32, AeronCError> {
+        let length = std::mem::size_of::<sockaddr>() as socklen_t;
+        // SAFETY: C only reads the address, which has this length.
+        let result = unsafe { aeron_bind(fd, address.get_inner(), length) };
+        let outcome = AeronCError::check_status(result);
+        #[cfg(feature = "log-c-bindings")]
+        log::info!("aeron_bind() -> {result}");
+        outcome
     }
 }
 
@@ -435,6 +451,7 @@ impl AeronDriver {
     ///
     /// A thread did not start, or the threading mode is [`AeronThreadingMode::Invoker`], which needs
     /// [`Self::start_manual`]. The driver has closed by the time you get the error.
+    #[doc(alias = "aeron_driver_start")]
     pub fn start(self) -> Result<RunningAeronDriver, AeronCError> {
         self.start_native(false)?;
         Ok(RunningAeronDriver { driver: self })

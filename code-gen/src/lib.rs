@@ -8,6 +8,7 @@
 #![doc = include_str!("../README.md")]
 
 mod arg_classifier;
+mod c_facts;
 mod common;
 mod constant_enums;
 mod convenience;
@@ -17,9 +18,12 @@ mod native_enums;
 mod native_types;
 mod parser;
 mod string_views;
+#[cfg(test)]
+mod test_bindings;
 mod thread_safety;
 
 pub use arg_classifier::*;
+pub use c_facts::unwinding_names;
 pub use common::*;
 pub use generator::*;
 pub use native_types::NativeTypeMetadata;
@@ -43,6 +47,7 @@ impl<T: NativeResource> ManagedCResource<T> {
     }
 }
 
+use c_facts::{TypeFact, family};
 use proc_macro2::TokenStream;
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
@@ -52,41 +57,47 @@ use std::process::{Command, Stdio};
 
 pub const CUSTOM_AERON_CODE: &str = include_str!("./aeron_custom.rs");
 pub const CUSTOM_ARCHIVE_CODE: &str = include_str!("./aeron_custom_archive.rs");
+/// The media driver's hand-written methods. They stay in `ergo-aeron`, which compiles them itself
+pub const CUSTOM_DRIVER_CODE: &[&str] = &[
+    include_str!("../../ergo-aeron/src/media_driver/mod.rs"),
+    include_str!("../../ergo-aeron/src/media_driver/extensions/idle.rs"),
+];
 pub const COMMON_CODE: &str = include_str!("./common.rs");
 
-/// Drops the C types that get no generated wrapper:
-/// - The native assemblers. The owned assemblers in `aeron_custom.rs` (`FragmentAssembler`,
-///   `AeronImageFragmentAssembler` and their controlled forms) drive them directly, and the
-///   generated wrappers would share their names
-/// - Aeron's agent runner and the callbacks only it takes. An application runs its own loop
+/// Drops the C types that get no generated wrapper. For the native assemblers, `aeron_custom.rs` has
+/// owned ones that drive them directly: `FragmentAssembler`, `AeronImageFragmentAssembler` and their
+/// controlled forms
 fn remove_unwrapped_types(bindings: &mut CBinding) {
+    let assemblers = bindings
+        .wrappers
+        .keys()
+        .filter(|name| family::is_fragment_assembler(name));
+    let replaced: Vec<_> = assemblers
+        .map(|native| {
+            let class = snake_to_pascal_case(native);
+            // Those of a subscription are the usual ones, so their names are short
+            let short = class.strip_prefix("Aeron").filter(|name| !name.starts_with("Image"));
+            (native.clone(), short.unwrap_or(&class).to_owned())
+        })
+        .collect();
     bindings
         .wrappers
-        .retain(|name, _| !name.ends_with("fragment_assembler_t") && name != "aeron_agent_runner_t");
-    bindings.handlers.retain(|handler| {
-        !["aeron_agent_do_work_func_t", "aeron_agent_on_close_func_t"].contains(&handler.type_name.as_str())
-    });
-    // Fields pointing at a removed assembler would otherwise get a public raw pointer getter
+        .retain(|name, wrapper| !family::is_fragment_assembler(name) && !wrapper.has(TypeFact::Unwrapped));
+    bindings.handlers.retain(|handler| !handler.has(TypeFact::Unwrapped));
     for wrapper in bindings.wrappers.values_mut() {
+        // Fields pointing at a removed assembler would otherwise get a public raw pointer getter
         wrapper
             .fields
-            .retain(|field| !field.c_type.contains("fragment_assembler_t"));
-    }
-    // Without their wrappers the C docs would name the native assembler types, so point
-    // them at the hand-written replacements instead
-    for wrapper in bindings.wrappers.values_mut() {
+            .retain(|field| !family::is_fragment_assembler(field.base_type()));
+        // Without their wrappers the C docs would name the native assembler types, so point
+        // them at the hand-written replacements instead
         for docs in std::iter::once(&mut wrapper.docs).chain(wrapper.methods.iter_mut().map(|m| &mut m.docs)) {
             *docs = std::mem::take(docs)
                 .into_iter()
                 .map(|doc| {
-                    // Image names first, as the generic names are substrings of them
-                    doc.replace(
-                        "aeron_image_controlled_fragment_assembler_t",
-                        "`AeronImageControlledFragmentAssembler`",
-                    )
-                    .replace("aeron_image_fragment_assembler_t", "`AeronImageFragmentAssembler`")
-                    .replace("aeron_controlled_fragment_assembler_t", "`ControlledFragmentAssembler`")
-                    .replace("aeron_fragment_assembler_t", "`FragmentAssembler`")
+                    replaced
+                        .iter()
+                        .fold(doc, |doc, (native, class)| doc.replace(native, &format!("`{class}`")))
                 })
                 .collect();
         }
@@ -112,7 +123,7 @@ fn public_records(bindings: &CBinding, surface: impl Fn(&str) -> DriverSurface) 
     let mut pending = Vec::new();
     for wrapper in bindings.wrappers.values() {
         if surface(&wrapper.type_name) == DriverSurface::Public
-            && (wrapper.type_name.starts_with("aeron_") || !wrapper.methods.is_empty())
+            && (family::is_aeron(&wrapper.type_name) || !wrapper.methods.is_empty())
         {
             pending.push(wrapper.type_name.as_str());
         }
@@ -162,7 +173,7 @@ fn generate_component(
         .wrappers
         .values()
         .filter(|wrapper| wrapper_type_filter(&wrapper.type_name))
-        .filter(|wrapper| wrapper.type_name.starts_with("aeron_") || used.contains(&wrapper.type_name))
+        .filter(|wrapper| family::is_aeron(&wrapper.type_name) || used.contains(&wrapper.type_name))
         .enumerate()
     {
         stream.extend(generate_wrapper(
@@ -183,7 +194,7 @@ fn generate_component(
     stream
 }
 
-/// Minimal stubs of `AeronArchiveError` and `close_replay_merge` for the `archive` trybuild test
+/// Minimal stubs of `AeronArchiveError` and a hand-written method for the `archive` trybuild test
 /// only. The real ones live in `aeron_custom_archive.rs`, which depends on ergo-aeron's hand-written
 /// archive types, which the isolated trybuild compile cannot see. Generated `aeron_archive_t`
 /// methods only call `from_code` and `with_message`, so a bare struct suffices.
@@ -204,7 +215,10 @@ const TRYBUILD_ARCHIVE_ERROR_STUB: &str = r#"
         impl From<$name> for $raw { fn from(value: $name) -> Self { value.0 } }
     )+ } }
     typed!(AutoStop(bool), RecordingSubscriptionId(i64), ReplaySessionId(i64));
-    unsafe fn close_replay_merge(_: *mut aeron_archive_replay_merge_t, _: *mut aeron_archive_t) -> i32 { 0 }
+    pub use bindings::aeron_archive_source_location_en as SourceLocation;
+    impl<S: ResourceStorage<aeron_archive_context_t>> AeronArchiveContext<S> {
+        fn retained_aeron(&self) -> Result<Aeron, AeronCError> { Err(AeronCError::from_code(-1)) }
+    }
 "#;
 
 pub fn append_to_file(file_path: &str, code: &str) -> std::io::Result<()> {
@@ -270,8 +284,10 @@ pub fn format_token_stream(tokens: TokenStream) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::c_facts::family;
     use crate::generator::MEDIA_DRIVER_BINDINGS;
     use crate::parser::parse_bindings;
+    use crate::test_bindings::{archive, client, driver};
     use crate::{
         ARCHIVE_BINDINGS, CLIENT_BINDINGS, CUSTOM_AERON_CODE, TRYBUILD_ARCHIVE_ERROR_STUB, format_with_rustfmt,
     };
@@ -328,8 +344,7 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     fn compile_fixture(file: &str, raw: &str) -> std::io::Result<std::path::PathBuf> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let path = root.join("tools/regen/bindings/aarch64-apple-darwin").join(file);
-        let mut bindings = parse_bindings(&path);
+        let mut bindings = parse_bindings(&crate::test_bindings::path(file));
         assert_eq!(
             "AeronImageFragmentAssembler",
             bindings.wrappers["aeron_image_fragment_assembler_t"].class_name
@@ -385,17 +400,6 @@ mod tests {
         Ok(path)
     }
 
-    /// Generates wrappers from the workspace bindings, as the regeneration tool does.
-    fn generate_aeron_rs(bindings_file: &str, skip_filter: fn(&str) -> bool, extra_custom_code: &[&str]) -> String {
-        let bindings_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin")
-            .join(bindings_file);
-
-        let mut bindings = crate::parse_bindings_with_custom(&bindings_path, extra_custom_code);
-        format_with_rustfmt(&crate::generate_wrappers(&mut bindings, skip_filter).to_string())
-            .unwrap_or_else(|_| panic!("rustfmt failed on regenerated {bindings_file}"))
-    }
-
     /// Find native text copies by return type so a missing `_owned` suffix fails the test too.
     #[test]
     #[cfg(not(target_os = "windows"))]
@@ -404,14 +408,6 @@ mod tests {
         if running_under_valgrind() {
             return Ok(());
         }
-        let root =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tools/regen/bindings/aarch64-apple-darwin");
-        type Filter = fn(&str) -> bool;
-        let inputs: [(&str, Filter, &[&str]); 3] = [
-            ("client.rs", |t| t.starts_with("aeron_"), &[]),
-            ("archive.rs", |t| t.starts_with("aeron_"), &[crate::CUSTOM_ARCHIVE_CODE]),
-            ("media_driver.rs", |t| !t.contains("pthread") && !t.contains("_t_"), &[]),
-        ];
         let mut files = vec![
             syn::parse_file(CUSTOM_AERON_CODE)?,
             syn::parse_file(crate::CUSTOM_ARCHIVE_CODE)?,
@@ -420,10 +416,14 @@ mod tests {
             syn::parse_file(include_str!("../../ergo-aeron/src/media_driver/mod.rs"))?,
         ];
         let handwritten = files.len();
-        for (file, filter, custom) in inputs {
-            let mut bindings = crate::parse_bindings_with_custom(&root.join(file), custom);
-            files.push(syn::parse2(crate::generate_wrappers(&mut bindings, filter))?);
+        for mut bindings in [client(), archive()] {
+            files.push(syn::parse2(crate::generate_wrappers(&mut bindings, family::is_aeron))?);
         }
+        files.push(syn::parse2(crate::generate_driver_wrappers(
+            &mut driver(),
+            &client(),
+            |name| !name.contains("pthread") && !name.contains("_t_"),
+        ))?);
 
         // type name -> method name -> (is unsafe, returns text)
         let mut types: BTreeMap<String, BTreeMap<String, (bool, bool)>> = BTreeMap::new();
@@ -515,16 +515,14 @@ mod tests {
         if running_under_valgrind() {
             return;
         }
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin")
-            .join("client.rs");
-        let mut bindings = parse_bindings(&path);
-        let stream = crate::render_handlers(&mut bindings);
+        let stream = crate::render_handlers(&mut client());
         let file: syn::File = syn::parse2(stream).expect("generated handlers parse");
-        // (abi, body tokens) of the generated fn with this exact name
+        let custom = syn::parse_file(CUSTOM_AERON_CODE).expect("the custom code parses");
+        // (abi, body tokens) of the fn with this exact name
         let trampoline = |name: &str| {
             file.items
                 .iter()
+                .chain(&custom.items)
                 .find_map(|item| match item {
                     syn::Item::Fn(f) if f.sig.ident == name => {
                         let abi = f.sig.abi.as_ref().and_then(|a| a.name.as_ref()).map(|n| n.value());
@@ -535,7 +533,7 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("missing {name}"))
         };
-        for handler in crate::UNWIND_HANDLER_TYPES {
+        for handler in crate::c_facts::types_with(crate::c_facts::TypeFact::PanicsThrough) {
             for suffix in ["_callback", "_callback_for_once_closure"] {
                 let (abi, body) = trampoline(&format!("{handler}{suffix}_unwind"));
                 assert_eq!(abi.as_deref(), Some("C-unwind"));
@@ -554,6 +552,11 @@ mod tests {
         assert_eq!(abi.as_deref(), Some("C"));
         assert!(body.contains("report"), "{body}");
         assert!(!body.contains("log") && !body.contains("lock_raw"), "{body}");
+        // The conductor writes the snapshot without acquiring a Handler lock.
+        let context = crate::string_views::tests::hand_written_methods("AeronContext");
+        let setter = context.iter().find(|method| method.sig.ident == "set_error_handler");
+        let setter = setter.to_token_stream().to_string();
+        assert!(setter.contains("aeron_error_handler_t_callback_shared"), "{setter}");
         // `offer_with_supplier` and `offerv_fn` pass this one, the only trampoline a supplier has
         let (_, body) = trampoline("aeron_reserved_value_supplier_t_callback_for_once_closure_catch");
         assert!(body.contains("catch_panic (Default :: default ()"), "{body}");
@@ -568,11 +571,8 @@ mod tests {
     /// `link_name` (`\u{1}_aeron_...`) would leave Linux with undefined symbols
     #[test]
     fn snapshots_have_no_platform_link_names() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        for file in ["client.rs", "archive.rs", "media_driver.rs"] {
-            let path = root.join("../tools/regen/bindings/aarch64-apple-darwin").join(file);
-            let bindings = std::fs::read_to_string(&path).unwrap();
-            assert!(!bindings.contains("#[link_name"), "{} has a link_name", path.display());
+        for bindings in [CLIENT_BINDINGS, ARCHIVE_BINDINGS, MEDIA_DRIVER_BINDINGS] {
+            assert!(!bindings.contains("#[link_name"));
         }
     }
 
@@ -581,7 +581,8 @@ mod tests {
     #[test]
     #[cfg(not(target_os = "windows"))]
     fn descriptor_pollers_use_retained_callback_generation() {
-        let generated = generate_aeron_rs("archive.rs", |t| t.starts_with("aeron_"), &[crate::CUSTOM_ARCHIVE_CODE]);
+        let generated = crate::generate_wrappers(&mut archive(), family::is_aeron);
+        let generated = format_with_rustfmt(&generated.to_string()).unwrap();
         let custom = crate::CUSTOM_ARCHIVE_CODE;
         for poller in [
             "recording_descriptor_poller",

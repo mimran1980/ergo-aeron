@@ -9,12 +9,7 @@ fn rust_names(item: &NativeEnum) -> Option<(syn::Ident, Vec<syn::Ident>)> {
         .iter()
         .find_map(|suffix| item.name.strip_suffix(suffix))
         .unwrap_or(&item.name);
-    // Short, as it stands beside `AutoStop` in every call that starts a recording
-    let alias = match name {
-        "aeron_archive_source_location" => "SourceLocation".into(),
-        name => crate::snake_to_pascal_case(name),
-    };
-    let alias = syn::parse_str(&alias).ok()?;
+    let alias = syn::parse_str(&crate::snake_to_pascal_case(name)).ok()?;
     let words: Vec<Vec<_>> = item.variants.iter().map(|name| name.split('_').collect()).collect();
     let first = words.first()?;
     // Keep at least one word, including when the enum has a single variant.
@@ -34,7 +29,7 @@ fn rust_names(item: &NativeEnum) -> Option<(syn::Ident, Vec<syn::Ident>)> {
 }
 
 pub(crate) fn parse(item: &syn::ItemEnum) -> Option<NativeEnum> {
-    if !item.ident.to_string().starts_with("aeron_")
+    if !crate::c_facts::family::is_aeron(&item.ident.to_string())
         || !matches!(item.vis, syn::Visibility::Public(_))
         || !item.generics.params.is_empty()
         || item.variants.is_empty()
@@ -73,8 +68,16 @@ pub(crate) fn parse(item: &syn::ItemEnum) -> Option<NativeEnum> {
 /// The wrappers' Rust names for the native enums: re-exports of the raw types, whose constants
 /// and conversions come with the raw bindings (see [`impls`]).
 pub(crate) fn generate(enums: &[NativeEnum]) -> TokenStream {
+    // Hand-written code can give an enum a shorter name
+    let has_name = |item: &NativeEnum| {
+        let import = format!("pub use bindings::{} as ", item.name);
+        [crate::CUSTOM_AERON_CODE, crate::CUSTOM_ARCHIVE_CODE]
+            .iter()
+            .any(|code| code.contains(&import))
+    };
     enums
         .iter()
+        .filter(|item| !has_name(item))
         .filter_map(|item| {
             let name = format_ident!("{}", item.name);
             let (alias, _) = rust_names(item)?;
@@ -298,9 +301,7 @@ mod tests {
     #[test]
     fn every_native_enum_in_the_committed_bindings_is_discovered() {
         for (file, expected) in [("client.rs", 4), ("archive.rs", 6), ("media_driver.rs", 27)] {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../tools/regen/bindings/aarch64-apple-darwin")
-                .join(file);
+            let path = crate::test_bindings::path(file);
             let bindings = parse_bindings(&path);
             let source = std::fs::read_to_string(path).unwrap();
             let native: Vec<_> = syn::parse_file(&source)

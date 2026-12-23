@@ -1,3 +1,4 @@
+use crate::c_facts::{Failure, FnFact, Need, TypeFact, can_be_null, family, type_has};
 use crate::get_possible_wrappers;
 #[allow(unused_imports)]
 use crate::snake_to_pascal_case;
@@ -48,20 +49,6 @@ pub struct Method {
     pub variadic: bool,
 }
 
-/// C functions with no docs that return -1 for "nothing found" and set no error. The wrapper
-/// returns `Option`, because an error here would carry the message of an earlier failure
-const UNDOCUMENTED_NULLABLE_FNS: &[&str] = &[
-    "aeron_driver_context_bindings_clientd_find",
-    "aeron_driver_context_bindings_clientd_find_first_free_index",
-];
-
-/// Parsers that return -1 for bad text and set no error, for the same reason
-const SILENT_PARSE_FNS: &[&str] = &[
-    "aeron_parse_size64",
-    "aeron_parse_duration_ns",
-    "aeron_uri_parse_decimal",
-];
-
 /// Only a failing status owns the calling thread's diagnostic. Stream positions
 /// have their own sentinel space, and signed values can be negative on success.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,33 +64,37 @@ impl Method {
     // Keep the exact call, error and logging sequence on the message and conductor paths.
     fn is_hot_call(&self) -> bool {
         let name = self.fn_name.as_str();
-        NEVER_FAILING_FNS.contains(&name)
+        self.failure() == Failure::Never
             || name.contains("_poll")
             || name.contains("_offer")
             || name.contains("_claim")
             || name.ends_with("_peek")
             || name.ends_with("_do_work")
-            || name == "aeron_main_idle_strategy"
+    }
+
+    /// Whether C's docs say this about the returned value
+    fn returns(&self, text: &str) -> bool {
+        self.docs
+            .iter()
+            .filter_map(|doc| doc.split_once("@return"))
+            .any(|(_, documented)| documented.contains(text))
+    }
+
+    /// Whether a poll also counts work other than messages, so that it returns `WorkCount`
+    fn counts_other_work(&self) -> bool {
+        self.returns("done other work")
     }
 
     fn native_return(&self) -> NativeReturn {
-        let returns = |text: &str| {
-            self.docs
-                .iter()
-                .filter_map(|doc| doc.split_once("@return"))
-                .any(|(_, documented)| documented.contains(text))
-        };
-        let documented_failure = returns("-1");
-        if returns("AERON_NULL_COUNTER_ID") || UNDOCUMENTED_NULLABLE_FNS.contains(&self.fn_name.as_str()) {
+        let documented_failure = self.returns("-1");
+        // A search without an output returns what it found, or -1 for nothing
+        let searches = self.return_type.is_c_raw_int()
+            && self.fn_name.contains("_find")
+            && !self.arguments.iter().skip(1).any(Arg::is_mut_pointer);
+        if searches || self.returns("AERON_NULL_COUNTER_ID") {
             return NativeReturn::NullableId;
         }
-        if self.return_type.c_type == "i64"
-            && self
-                .arguments
-                .first()
-                .is_some_and(|arg| matches!(arg.base_type(), "aeron_publication_t" | "aeron_exclusive_publication_t"))
-            && self.arguments.len() > 1
-        {
+        if self.return_type.c_type == "i64" && self.returns("a negative error value") && self.arguments.len() > 1 {
             // A publishing operation takes an input to append. Position and
             // channel-status queries only take the publication itself.
             NativeReturn::PublicationPosition
@@ -114,7 +105,7 @@ impl Method {
                 && ((self.arguments.is_empty() && !self.docs.is_empty())
                     || (self.arguments.len() == 1
                         && self.struct_method_name.starts_with("get_")
-                        && self.arguments[0].base_type().ends_with("_context_t")))
+                        && family::is_context(self.arguments[0].base_type())))
             {
                 NativeReturn::Data
             } else {
@@ -136,722 +127,85 @@ pub enum ArgProcessing {
     Default,
 }
 
-/// Callbacks Aeron invokes only during the FFI call (e.g. `poll`'s fragment handler).
-/// The generator emits a `_fn` stack-closure variant for these.
-///
-/// Callbacks NOT listed are retained by Aeron and invoked later (conductor thread);
-/// they need a heap `Handler` registered as a dependency, and get no `_fn` variant.
-const SYNC_HANDLER_TYPES: &[&str] = &[
-    "aeron_fragment_handler_t",
-    "aeron_controlled_fragment_handler_t",
-    "aeron_block_handler_t",
-    "aeron_error_log_reader_func_t",
-    "aeron_loss_reporter_read_entry_func_t",
-    "aeron_uri_parse_callback_t",
-    "aeron_reserved_value_supplier_t",
-    "aeron_counters_reader_foreach_counter_func_t",
-    "aeron_counters_reader_foreach_metadata_func_t",
-    "aeron_str_to_ptr_hash_map_for_each_func_t",
-    "aeron_rb_handler_t",
-    "aeron_rb_controlled_handler_t",
-    "aeron_queue_drain_func_t",
-    "aeron_term_gap_scanner_on_gap_detected_func_t",
-    "aeron_archive_recording_descriptor_consumer_func_t",
-    "aeron_archive_recording_subscription_descriptor_consumer_func_t",
-];
-
-/// Handler types declared `extern "C-unwind"`: the handler types [`UNWIND_POLL_FNS`] take.
-/// Needed before parsing, as bindgen sets the ABI; a test checks it matches the bindings
-pub const UNWIND_HANDLER_TYPES: &[&str] = &[
-    "aeron_fragment_handler_t",
-    "aeron_controlled_fragment_handler_t",
-    "aeron_block_handler_t",
-];
-
-/// C functions a handler panic may pass through, checked by reading the Aeron C source:
-/// they save the position only after the handler returns, so the next poll redelivers from
-/// the last saved position. Not derivable from the headers. Any other C function gets
-/// trampolines that catch the panic. A missing entry is safe but adds a catch
-pub const UNWIND_POLL_FNS: &[&str] = &[
-    "aeron_subscription_poll",
-    "aeron_subscription_controlled_poll",
-    "aeron_subscription_block_poll",
-    "aeron_image_poll",
-    "aeron_image_controlled_poll",
-    "aeron_image_bounded_poll",
-    "aeron_image_bounded_controlled_poll",
-    "aeron_image_block_poll",
-    "aeron_archive_replay_merge_poll",
-];
-
-/// Calls of a busy loop or a message handler that fail only for a null argument, which the wrappers
-/// never pass (a test checks the C source). Their error keeps C's raw status, so the caller holds no
-/// code that copies C's message and frees it. With that code, the compiler stopped inlining the
-/// loop around a poll.
-pub const NEVER_FAILING_FNS: &[&str] = &[
-    "aeron_header_values",
-    "aeron_subscription_image_count",
-    "aeron_subscription_poll",
-    "aeron_subscription_controlled_poll",
-    "aeron_subscription_block_poll",
-    "aeron_image_poll",
-    "aeron_image_controlled_poll",
-    "aeron_image_bounded_poll",
-    "aeron_image_bounded_controlled_poll",
-    "aeron_image_block_poll",
-];
-
-/// Polls whose count is work done, not fragments or messages delivered: a persistent
-/// subscription's poll also counts state moves, so it returns `WorkCount` instead of `i32`
-pub const WORK_COUNT_FNS: &[&str] = &[
-    "aeron_archive_persistent_subscription_poll",
-    "aeron_archive_persistent_subscription_controlled_poll",
-];
-
-/// Calls whose output is a C constant when there is no value, which their docs do not say: `(C
-/// function, constant)`. They return `Option`
-const NULLABLE_OUTPUTS: &[(&str, &str)] = &[
-    ("aeron_archive_find_last_matching_recording", "AERON_NULL_VALUE"),
-    ("aeron_archive_get_recording_position", "AERON_NULL_POSITION"),
-    ("aeron_archive_get_stop_position", "AERON_NULL_POSITION"),
-];
-
 /// The closure form of a poll or peek is named after what the closure receives, read from its C
-/// callback type: `_fragments`, `_messages` (a persistent subscription assembles them) or `_block`.
-/// `None` for any other call
-fn closure_poll_name(owner: &str, method: &Method) -> Option<String> {
+/// callback type and docs: `_fragments`, `_messages` or `_block`. `None` for any other call
+fn closure_poll_name(method: &Method) -> Option<String> {
     let name = &method.struct_method_name;
     method.arguments.iter().find_map(|arg| {
         let ArgProcessing::Handler(parts) = &arg.processing else {
             return None;
         };
-        match parts[0].c_type.as_str() {
-            "aeron_block_handler_t" => Some(format!("{}_block", name.replace("block_", ""))),
-            "aeron_fragment_handler_t" | "aeron_controlled_fragment_handler_t" => {
-                let receives = if owner == "aeron_archive_persistent_subscription_t" {
-                    "messages"
-                } else {
-                    "fragments"
-                };
-                Some(format!("{name}_{receives}"))
-            }
-            _ => None,
+        let handler = &parts[0].c_type;
+        if !type_has(handler, TypeFact::PanicsThrough) {
+            return None;
+        }
+        if !family::is_fragment_handler(handler) {
+            return Some(format!("{}_block", name.replace("block_", "")));
+        }
+        let assembled = method
+            .docs
+            .iter()
+            .any(|doc| doc.contains("Delivers assembled messages"));
+        let receives = if assembled { "messages" } else { "fragments" };
+        Some(format!("{name}_{receives}"))
+    })
+}
+
+/// Suffixes of native lifecycle calls (destroy, free, close, release, cancel). The owning handle
+/// already makes these calls, so a generated raw form bypasses Rust ownership and is `unsafe`
+const RAW_LIFECYCLE_SUFFIXES: &[&str] = &[
+    "_delete", "_destroy", "_free", "_unmap", "_close", "_release", "_cancel",
+];
+
+/// The first line of a call that waits, at most for its `timeout`: until when, and what a loop calls
+/// instead
+fn blocks_doc(until: &str, instead: &str) -> String {
+    format!(
+        " Blocks the thread until {until}, at most for `timeout`. Call it at start-up. In a loop, call {instead} on each pass."
+    )
+}
+
+/// C's docs do not say that a request to the Archive waits
+const ARCHIVE_REQUEST: &str = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. There is no non-blocking form: call it before your loop starts, or on a thread that may wait.";
+
+/// What C's docs leave out, as paragraphs after them
+fn undocumented(method: &Method) -> impl Iterator<Item = TokenStream> {
+    method.undocumented().map(|text| quote! { #[doc = ""] #[doc = #text] })
+}
+
+/// Returns an error when an argument is not as [`FnFact::Needs`] says
+fn argument_check(method: &Method) -> Option<TokenStream> {
+    let (name, need) = method.need()?;
+    let argument = format_ident!("{name}");
+    let (broken, message) = match need {
+        Need::NotEmpty => (quote! { #argument.is_empty() }, "must not be empty"),
+        Need::RoomForPath => (
+            quote! { #argument.len() < 4096 },
+            "must hold at least AERON_MAX_PATH (4096) bytes",
+        ),
+        Need::Aligned => (
+            quote! { !(#argument.as_ptr() as usize).is_multiple_of(4) },
+            "must be 4-byte aligned",
+        ),
+        Need::Callback => (quote! { #argument.is_none() }, "must be set"),
+        Need::AddressWithPrefix => (
+            quote! { !address_split_is_valid(#argument, true) },
+            "has brackets, %, : or / out of order",
+        ),
+    };
+    let message = format!("{name} {message}");
+    Some(quote! {
+        if #broken {
+            return Err(AeronCError::with_message(-1, #message));
         }
     })
 }
 
-/// Suffixes of native lifecycle calls (destroy, free, close, release). The owning handle
-/// already makes these calls, so a generated raw form bypasses Rust ownership and is `unsafe`
-const RAW_LIFECYCLE_SUFFIXES: &[&str] = &["_delete", "_destroy", "_free", "_unmap", "_close", "_release"];
-
-/// Lifecycle calls the suffixes miss. Each has a safe form that tracks ownership, so the raw
-/// form is `unsafe`
-const RAW_LIFECYCLE_FNS: &[(&str, &str)] = &[
-    (
-        "aeron_exclusive_publication_revoke",
-        "Revoke only the last owner and prevent a second close through `Drop`, since revocation frees the publication. Use `revoke_with_handler` to check ownership.",
-    ),
-    (
-        "aeron_archive_persistent_subscription_context_set_listener",
-        "Keep the copied callbacks and state alive through subscription close. Use `PersistentSubscriptionBuilder::listener` to retain the listener.",
-    ),
-];
-
-/// Audited calls that do not release their receiver despite their suffix
-const NOT_RAW_LIFECYCLE_FNS: &[&str] = &[
-    "aeron_exclusive_publication_revoke_on_close",
-    // Reclaims a bounds-checked counter slot, not the manager allocation.
-    "aeron_counters_manager_free",
-];
-
-/// Calls which neither dereference nor retain the pointer. The OS validates the
-/// mapping for msync and reports invalid ranges as errors.
-const IGNORED_NATIVE_POINTERS: &[&str] = &[
-    "aeron_msync",
-    "aeron_idle_strategy_yielding_idle",
-    "aeron_idle_strategy_busy_spinning_idle",
-    "aeron_idle_strategy_noop_idle",
-    "aeron_driver_termination_validator_default_allow",
-    "aeron_driver_termination_validator_default_deny",
-];
-
-/// Calls returning text that C allocates for the caller, which the wrapper copies and then
-/// frees with `aeron_free`
-const C_ALLOCATED_TEXT_FNS: &[&str] = &["aeron_temp_dir"];
-
-/// Calls returning text that is null on failure, with the cause in `errno`: the wrapper returns
-/// that as an error, and invalid UTF-8 as another
-const OS_ERROR_TEXT_FNS: &[&str] = &["aeron_realpath"];
-
-/// Safe calls whose C has a contract the wrapper cannot check, found by reading Aeron C. Misuse
-/// needs a caller working against the documented use, so each is safe and its docs say what
-/// to avoid. A name table, because the signatures match other safe calls
-const CAVEAT_FNS: &[(&str, &str)] = &[
-    (
-        "aeron_exclusive_publication_append_padding",
-        "The record is `length` plus a 32-byte header, rounded up to 32 bytes: a `length` of 64 moves the position by 96.",
-    ),
-    (
-        "aeron_init",
-        "Set every option on the context first. A later change has no reliable effect: the client copies most settings here, and reads the invoker setting again while it runs.",
-    ),
-    (
-        "aeron_driver_init",
-        "Set every option on the context first. A later change has no reliable effect: the driver copies most settings here, and its threads read the rest while they run.",
-    ),
-    (
-        "aeron_start",
-        "Call this once, after `Aeron::new`. `Aeron::connect_dir` and `Aeron::connect_default` call it for you. A second start of the conductor thread returns an error from C.",
-    ),
-    (
-        "aeron_main_idle_strategy",
-        "Call this only in agent-invoker mode, from the thread that calls `main_do_work`. In the default mode the background conductor uses the same idle strategy, so your call can make it wait for the wrong time.",
-    ),
-    (
-        "aeron_subscription_image_retain",
-        "This increments the image reference count. Each extra retain needs one matching release or the image stays allocated. Prefer the owning image returned by `image_at_index` or `image_by_session_id`.",
-    ),
-    (
-        "aeron_image_position",
-        "In an image callback this is the position now. The polling thread may still move it.",
-    ),
-    ("aeron_archive_start_recording", RECORDING_REQUEST_CAVEAT),
-    ("aeron_archive_extend_recording", RECORDING_REQUEST_CAVEAT),
-    (
-        "aeron_archive_get_recording_position",
-        "`None` when the recording is not running. `get_stop_position` then has its end.",
-    ),
-    (
-        "aeron_archive_get_stop_position",
-        "`None` while the recording is running. `get_recording_position` then has its progress.",
-    ),
-    (
-        "aeron_archive_replay_merge_image",
-        "`None` until the merge finds the replay's image, which takes several polls.",
-    ),
-    ("aeron_properties_buffer_load", PROPERTIES_LOAD_CAVEAT),
-    ("aeron_properties_file_load", PROPERTIES_LOAD_CAVEAT),
-    ("aeron_properties_http_load", PROPERTIES_LOAD_CAVEAT),
-    ("aeron_properties_load", PROPERTIES_LOAD_CAVEAT),
-    (
-        "aeron_format_date",
-        "C ignores a `localtime_r` failure, so a timestamp whose year does not fit the C `int` of `struct tm` formats as garbage.",
-    ),
-    (
-        "aeron_format_number_to_locale",
-        "C calls `setlocale`, which races any other thread using the locale; call it while no other thread changes the locale.",
-    ),
-];
-
-/// Calls that are slower than they look, with the `Cost:` line their docs carry. Found by reading
-/// Aeron C and the wrapper
-const COST_FNS: &[(&str, &str)] = &[
-    (
-        "aeron_archive_persistent_subscription_poll",
-        PERSISTENT_SUBSCRIPTION_POLL_COST,
-    ),
-    (
-        "aeron_archive_persistent_subscription_controlled_poll",
-        PERSISTENT_SUBSCRIPTION_POLL_COST,
-    ),
-    (
-        "aeron_archive_poll_for_error_response",
-        "Cost: every call takes a mutex in Aeron C. The `_as_string` and `_into` forms also clear the whole buffer on every call, and `_as_string` allocates it. Use `poll_for_error` in a loop.",
-    ),
-    (
-        "aeron_context_set_pre_touch_mapped_memory",
-        "Touch a new log buffer's memory when the stream is added, so that the first messages do not pay for it. Cost: adding a stream then takes longer.",
-    ),
-];
-
-const PERSISTENT_SUBSCRIPTION_POLL_COST: &str = "Cost: every call polls the subscription's own Archive client before it reads messages, and reads the native pointer with an acquire load. The first message that spans fragments, and a larger one, allocates a buffer that you cannot reserve. When you need neither replay nor the join to live, poll a plain subscription with a reserved assembler.\n\nUse `poll_messages` or `controlled_poll_messages`, never both on one subscription: each has its own buffer for a long message.";
-
-/// The [`CAVEAT_FNS`] or [`COST_FNS`] line of a call. No call is in both
-fn caveat_doc(fn_name: &str) -> Option<TokenStream> {
-    let (_, note) = CAVEAT_FNS.iter().chain(COST_FNS).find(|(name, _)| *name == fn_name)?;
-    Some(quote! { #[doc = ""] #[doc = #note] })
-}
-
-const RECORDING_REQUEST_CAVEAT: &str = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then. Call `wait_for_recording` next, with time to spare. It returns that error, unless the Archive context has an error handler, which then gets it. An error in the last second of the timeout can be lost.";
-
-const PROPERTIES_LOAD_CAVEAT: &str = "C sets each property with `setenv`, which races any other thread reading or writing the environment, so load properties during start-up, before other threads run.";
-
-/// Calls whose C trusts an argument that the wrapper checks before the call, returning an
-/// error instead, found by reading Aeron C: `(C function, Rust condition that is true for a bad
-/// argument, error message)`. Each check covers the whole contract that the argument-shape
-/// rules or [`UNCHECKED_BUFFER_FNS`] would otherwise give the call, so a listed call drops
-/// those reasons and keeps only the others (raw pointers, driver internals). Every check is a
-/// length, alignment or `None` test, or a scan of a buffer that C then walks anyway; none is on
-/// a hot path. A call whose return type is not a `Result` returns one
-const CHECKED_FNS: &[(&str, &str, &str)] = &[
-    ("aeron_parse_get_line", "line.is_empty()", "line must not be empty"),
-    ("aeron_file_resolve", "buffer.is_empty()", "buffer must not be empty"),
-    (
-        "aeron_cnc_resolve_filename",
-        "filename_buffer.is_empty()",
-        "filename_buffer must not be empty",
-    ),
-    (
-        "aeron_loss_reporter_resolve_filename",
-        "filename_buffer.is_empty()",
-        "filename_buffer must not be empty",
-    ),
-    (
-        "aeron_temp_filename",
-        "filename.len() < 4096",
-        "filename must hold at least AERON_MAX_PATH (4096) bytes",
-    ),
-    (
-        "aeron_realpath",
-        "resolved_path.len() < 4096",
-        "resolved_path must hold at least AERON_MAX_PATH (4096) bytes, as C writes up to PATH_MAX",
-    ),
-    (
-        "aeron_error_log_exists",
-        "!(buffer.as_ptr() as usize).is_multiple_of(4)",
-        "buffer must be 4-byte aligned",
-    ),
-    (
-        "aeron_error_log_read",
-        "!(buffer.as_ptr() as usize).is_multiple_of(4)",
-        "buffer must be 4-byte aligned",
-    ),
-    ("aeron_is_driver_active", "log_func.is_none()", "log_func must be set"),
-    ("aeron_lookup_interfaces", "func.is_none()", "func must be set"),
-    (
-        "aeron_lookup_interfaces_from_ifaddrs",
-        "func.is_none()",
-        "func must be set",
-    ),
-    (
-        "aeron_address_split",
-        "!address_split_is_valid(address_str, false)",
-        "address_str has brackets, %, : or / out of order",
-    ),
-    (
-        "aeron_interface_split",
-        "!address_split_is_valid(interface_str, true)",
-        "interface_str has brackets, %, : or / out of order",
-    ),
-    (
-        "aeron_interface_parse_and_resolve",
-        "!address_split_is_valid(interface_str, true)",
-        "interface_str has brackets, %, : or / out of order",
-    ),
-];
-
-/// Arguments with one right value, which follows from the Rust type beside them: `(C function,
-/// argument, value)`. The wrapper fills them in, so they leave the Rust signature. A length
-/// belongs here only as the byte size of the one struct the wrapper passes by reference. A count
-/// of structs never does: C takes an array, and only the caller knows how long it is
-const DERIVED_ARGS: &[(&str, &str, &str)] = &[
-    // C returns the default for a missing parameter, which the wrapper reports as `None`
-    ("aeron_uri_get_int64", "default_val", "0"),
-    (
-        "aeron_bind",
-        "address_length",
-        "std::mem::size_of::<sockaddr>() as socklen_t",
-    ),
-];
-
-pub(crate) fn derived_arg(fn_name: &str, arg_name: &str) -> Option<TokenStream> {
-    DERIVED_ARGS
-        .iter()
-        .find(|(function, argument, _)| (*function, *argument) == (fn_name, arg_name))
-        .map(|(_, _, value)| TokenStream::from_str(value).expect("valid derived argument"))
-}
-
-/// Calls that take a printf format for a diagnostic. The wrapper takes the text as `message` and
-/// passes it as the argument of `%s`, so a `%` in it is only text
-const MESSAGE_FNS: &[&str] = &["aeron_err_set", "aeron_err_append"];
-
-pub(crate) fn is_message_format(fn_name: &str, arg_name: &str) -> bool {
-    arg_name == "format" && MESSAGE_FNS.contains(&fn_name)
-}
-
-/// The check of a [`CHECKED_FNS`] call: an early return of the error when the condition holds
-fn argument_check(fn_name: &str) -> Option<TokenStream> {
-    checked_fn(fn_name, |_| true)
-}
-
 /// The check for a closure variant, whose callback is a closure rather than an `Option`, so a
 /// callback check has nothing to test
-fn closure_argument_check(fn_name: &str) -> Option<TokenStream> {
-    checked_fn(fn_name, |condition| !condition.contains(".is_none()"))
-}
-
-fn checked_fn(fn_name: &str, applies: impl Fn(&str) -> bool) -> Option<TokenStream> {
-    CHECKED_FNS
-        .iter()
-        .find(|(name, condition, _)| *name == fn_name && applies(condition))
-        .map(|(_, condition, message)| {
-            let condition = TokenStream::from_str(condition).expect("valid check condition");
-            quote! {
-                if #condition {
-                    return Err(AeronCError::with_message(-1, #message));
-                }
-            }
-        })
-}
-
-const LOCAL_SOCKADDRS_SAFETY: &str = "C writes each address and a NUL into an iovec's `iov_base`, trusting `iov_len` as its size. Every iovec up to the count must point to `iov_len` writable bytes. `local_addresses` returns the same addresses as text.";
-
-const ERROR_LOG_SAFETY: &str = "C reads the buffer as 4-byte aligned error log entries, so it must be 4-byte aligned. A live mapping of the driver's error log is written while it is read, so it must not come from memory Rust assumes is unchanging, such as a slice of an immutable buffer.";
-
-const ADDRESS_SPLIT_SAFETY: &str =
-    "Supply a well-formed address because out-of-order delimiters can make C copy past the destination.";
-
-const RESOURCE_COMMAND_SAFETY: &str = "C stores the pointer arguments in a command that the native resource agent's thread runs later, so every pointer argument must stay valid, and unused by anything else, until that command has completed.";
-
-const DRIVER_ACTIVE_SAFETY: &str = "C calls `log_func` without checking it is set, so it must not be `None`.";
-
-const LOOKUP_INTERFACES_SAFETY: &str = "C calls the callback without checking it is set, so it must not be `None`.";
-
-/// Whether a member of a client or driver context sets or reads an idle strategy. None gets a
-/// wrapper, whatever its role: a running thread keeps a pointer to its strategy, which C frees
-/// when a setter replaces it, and C's name for a strategy can be wrong. The hand-written API takes
-/// `NativeIdleStrategy` when it creates the context, and reads it back
-fn has_idle_strategy_api(type_name: &str, member: &str) -> bool {
-    matches!(type_name, "aeron_context_t" | "aeron_driver_context_t") && member.contains("idle_strategy")
-}
-
-/// Calls whose C trusts a caller's buffer or input beyond what the wrapper can check, found by
-/// reading Aeron C, with what the caller must ensure. A name table, because the signature is a
-/// plain buffer, string or callback like any other safe call
-const UNCHECKED_BUFFER_FNS: &[(&str, &str)] = &[
-    (
-        "aeron_exclusive_publication_offer_block",
-        "Supply a 4-byte aligned block of complete data frames because C and subscribers trust the frame lengths. Use `offer` for a message payload.",
-    ),
-    ("aeron_error_log_exists", ERROR_LOG_SAFETY),
-    ("aeron_error_log_read", ERROR_LOG_SAFETY),
-    ("aeron_address_split", ADDRESS_SPLIT_SAFETY),
-    ("aeron_interface_split", ADDRESS_SPLIT_SAFETY),
-    ("aeron_interface_parse_and_resolve", ADDRESS_SPLIT_SAFETY),
-    ("aeron_find_interface", ADDRESS_SPLIT_SAFETY),
-    ("aeron_find_unicast_interface", ADDRESS_SPLIT_SAFETY),
-    (
-        "aeron_driver_native_resource_agent_proxy_parse_udp_channel",
-        RESOURCE_COMMAND_SAFETY,
-    ),
-    (
-        "aeron_driver_native_resource_agent_proxy_free_log_buffer",
-        "C hands both pointers to a command that the native resource agent's thread runs later, and that command passes each to `aeron_free`. Both must be allocations C owns, from `aeron_alloc`, and the caller must not use or free them again.",
-    ),
-    (
-        "aeron_driver_native_resource_agent_proxy_resolve_address",
-        RESOURCE_COMMAND_SAFETY,
-    ),
-    (
-        "aeron_driver_native_resource_agent_proxy_map_log_buffer",
-        RESOURCE_COMMAND_SAFETY,
-    ),
-    ("aeron_is_driver_active", DRIVER_ACTIVE_SAFETY),
-    (
-        "aeron_is_driver_active_with_cnc",
-        "Keep a complete CnC file mapped and pass a non-null log function because C reads the mapping and calls the function unchecked. Use `Aeron::is_driver_active` to let Aeron open the file.",
-    ),
-    (
-        "aeron_archive_context_set_credentials_supplier",
-        "Each supplier must accept the registered state and return null or credentials that remain valid until `on_free`, since C reads them after the callback returns. Prefer `set_credentials_supplier_handler`.",
-    ),
-    (
-        "aeron_driver_context_bindings_clientd_get_or_find_first_free_entry",
-        "C stores the `name` pointer in the entry without copying it, so the name must outlive the context. The returned entry array moves when an interceptor is added; do not keep the entry across that.",
-    ),
-    ("aeron_lookup_interfaces", LOOKUP_INTERFACES_SAFETY),
-    ("aeron_lookup_interfaces_from_ifaddrs", LOOKUP_INTERFACES_SAFETY),
-    (
-        "aeron_set_getifaddrs",
-        "Install a matching, non-null allocation and free pair while no lookup is running, since C stores both globally and calls them unchecked. Use `lookup_interfaces` for normal interface discovery.",
-    ),
-    (
-        "aeron_driver_context_set_udp_channel_transport_bindings",
-        "Keep the transport table, its metadata texts, callbacks and state valid until the last clone of this context closes, because the context reads the table after the driver has gone too. Use `set_native_transport_bindings` to retain the table.",
-    ),
-    (
-        "aeron_set_thread_affinity_on_start",
-        "Pass a live driver context as `state` because C reads the agent affinity fields through that pointer.",
-    ),
-    (
-        "aeron_freeifaddrs",
-        "Free a list returned by the matching `getifaddrs` exactly once because all entry pointers dangle afterwards. Use `Aeron::lookup_interfaces` to manage the list.",
-    ),
-    (
-        "aeron_poll",
-        "C passes the array to `poll` with `nfds` as its length, so `nfds` must not exceed the number of `pollfd` entries starting at this one.",
-    ),
-    ("aeron_publication_local_sockaddrs", LOCAL_SOCKADDRS_SAFETY),
-    ("aeron_exclusive_publication_local_sockaddrs", LOCAL_SOCKADDRS_SAFETY),
-    ("aeron_subscription_local_sockaddrs", LOCAL_SOCKADDRS_SAFETY),
-    ("aeron_local_sockaddr_find_addrs", LOCAL_SOCKADDRS_SAFETY),
-    (
-        "aeron_temp_filename",
-        "C copies text into the buffer with `strncpy`, which writes no terminating NUL when the text fills it, and then calls `strlen` on it, which reads past its end. The buffer must be at least `AERON_MAX_PATH` (4096) bytes.",
-    ),
-    (
-        "aeron_loss_reporter_read",
-        "Pass the complete mapping of the driver's `loss-report.dat`, 8-byte aligned. C trusts the lengths in each entry, so any other bytes can make it read past the end of the buffer.",
-    ),
-    (
-        "aeron_counters_reader_foreach_metadata",
-        "Pass the complete mapping of the driver's counters metadata, 8-byte aligned. C trusts the label length in each 512-byte record, so any other bytes can make it read past the end of the buffer.",
-    ),
-    (
-        "aeron_parse_get_line",
-        "C copies up to `line.len() - 1` bytes without checking that `line` is not empty: an empty `line` wraps that count and is written past its end. `line` must not be empty.",
-    ),
-    (
-        "aeron_file_resolve",
-        "C writes a NUL at `buffer[len - 1]` without checking the length, so an empty buffer is written before its start. The buffer must not be empty.",
-    ),
-    (
-        "aeron_cnc_resolve_filename",
-        "C writes a NUL at `buffer[len - 1]` without checking the length, so an empty buffer is written before its start. The buffer must not be empty.",
-    ),
-    (
-        "aeron_loss_reporter_resolve_filename",
-        "C writes a NUL at `buffer[len - 1]` without checking the length, so an empty buffer is written before its start. The buffer must not be empty.",
-    ),
-    (
-        "aeron_tagged_flow_control_strategy_to_string",
-        "C reads the strategy's state as a min or tagged flow control strategy's, unsynchronised with the sender thread that updates it, and writes a NUL at `buffer[len - 1]` and then up to `len - 1` bytes of text without checking the length, so an empty buffer is written outside. The strategy must be a min or tagged flow control strategy, the buffer must not be empty, and the driver must not be running the strategy, because a read concurrent with the sender thread's write is a data race.",
-    ),
-];
-
-/// Output slots, audited by reading Aeron C: plain structs that a caller allocates empty and
-/// another handle's native call fills with views into memory it does not keep alive. Their own
-/// methods then follow stored pointers, so they are `unsafe` (see [`CWrapper::is_output_slot`]).
-/// No structural rule separates them from a struct that fills itself, such as a mapped file, or
-/// from a record to read, so a new slot is added here after review
-const OUTPUT_SLOT_TYPES: &[(&str, &str)] = &[(
-    "aeron_buffer_claim_t",
-    "`try_claim_raw` stores pointers into the term buffer, which the claim neither keeps open nor locks",
-)];
-
-/// The media driver's internal objects: its agents, the proxies that queue commands to them, and
-/// the endpoints, publications, images, buffers and strategies they run. Their C functions free,
-/// store across threads or trust what they are given as the driver's own threads built it (a
-/// proxy keeps borrowed pointers, `on_free_log_buffer` frees its command's,
-/// `on_add_send_destination` reads past its command, a zeroed endpoint has no transport), so
-/// every method that calls one is `unsafe`. `driver_only_types_are_classified` makes each new
-/// driver-only type land here or in the `DRIVER_PUBLIC_TYPES`
-const DRIVER_INTERNAL_TYPES: &[&str] = &[
-    "aeron_broadcast_transmitter_t",
-    "aeron_client_t",
-    "aeron_clock_cache_t",
-    "aeron_congestion_control_strategy_t",
-    "aeron_counters_manager_t",
-    "aeron_data_packet_dispatcher_t",
-    "aeron_deque_t",
-    "aeron_distinct_error_log_t",
-    "aeron_driver_conductor_t",
-    "aeron_driver_conductor_proxy_t",
-    "aeron_driver_native_resource_agent_t",
-    "aeron_driver_native_resource_agent_proxy_t",
-    "aeron_driver_receiver_t",
-    "aeron_driver_receiver_proxy_t",
-    "aeron_driver_sender_t",
-    "aeron_driver_sender_proxy_t",
-    "aeron_driver_uri_publication_params_t",
-    "aeron_feedback_delay_generator_state_t",
-    "aeron_flow_control_strategy_t",
-    "aeron_ipc_publication_t",
-    "aeron_loss_detector_t",
-    "aeron_mpsc_rb_t",
-    "aeron_network_publication_t",
-    "aeron_publication_image_t",
-    "aeron_receive_channel_endpoint_t",
-    "aeron_receive_destination_t",
-    "aeron_retransmit_handler_t",
-    "aeron_send_channel_endpoint_t",
-    "aeron_spsc_concurrent_array_queue_t",
-    "aeron_spsc_rb_t",
-    "aeron_subscribable_t",
-    "aeron_subscription_link_t",
-    "aeron_system_counters_t",
-    "aeron_udp_channel_data_paths_t",
-    "aeron_udp_channel_interceptor_bindings_t",
-    "aeron_udp_channel_t",
-    "aeron_udp_destination_tracker_t",
-    "aeron_wildcard_port_manager_t",
-];
-
-/// Driver-only types whose calls keep the usual rules: the public API in `aeronmd.h`, and
-/// operating-system structs whose helpers act on the one value given (the two that do not,
-/// `aeron_freeifaddrs` and `aeron_poll`, are in [`UNCHECKED_BUFFER_FNS`])
-const DRIVER_PUBLIC_TYPES: &[&str] = &[
-    // Values used directly by Rust extensions and counter readers.
-    "aeron_duty_cycle_tracker_t",
-    "aeron_port_manager_t",
-    "aeron_system_counter_t",
-    "aeron_position_t",
-    "aeron_driver_t",
-    "aeron_driver_context_t",
-    "ifaddrs",
-    "in6_addr",
-    "in_addr",
-    "pollfd",
-    "sockaddr_storage",
-    "timespec",
-];
-
-/// Native objects whose agent threads change their fields while they run, audited by reading
-/// Aeron C: a by-value copy or a pointer follow can race those threads (see
-/// [`CWrapper::runs_native_threads`]). A context is listed with the object that takes it. A name
-/// list, because no structural rule tells them apart from objects with no threads
-const NATIVE_THREAD_TYPES: &[(&str, &str)] = &[
-    ("aeron_t", "`start` runs the client conductor agent thread"),
-    (
-        "aeron_context_t",
-        "the conductor reads and writes the client's context while it runs",
-    ),
-    (
-        "aeron_driver_t",
-        "`start` runs the driver's conductor, sender and receiver agents",
-    ),
-    (
-        "aeron_driver_context_t",
-        "the driver agents read and write its context while they run",
-    ),
-];
-
-/// Safe methods that may run on the client conductor thread while another thread polls. Image
-/// callbacks lend their subscription and image to that thread (see
-/// [`lent_to_conductor_callbacks`]), and any other safe method of a lent type exists only on
-/// the owning handle: polls and `reject` read the subscriber position without
-/// synchronisation, and `is_connected` and `image_count` move the image list on, which lets
-/// the conductor free a list the polling thread may still be reading. Checked by reading Aeron
-/// C: each entry reads only fields fixed at creation, counters or acquire loads. A missing
-/// entry is safe, as the method then needs the owning handle
-const CONDUCTOR_THREAD_SAFE_FNS: &[&str] = &[
-    // Only increments the image's atomic reference count.
-    "aeron_subscription_image_retain",
-    "aeron_image_constants",
-    "aeron_image_is_closed",
-    // An acquire load of the closed flag, then the final position or one aligned 8-byte load of the
-    // position counter. A replay's unavailable handler is the last place that sees its image.
-    "aeron_image_position",
-    "aeron_image_end_of_stream_position",
-    "aeron_image_is_end_of_stream",
-    "aeron_image_active_transport_count",
-    "aeron_image_is_publication_revoked",
-    "aeron_subscription_constants",
-    "aeron_subscription_is_closed",
-    "aeron_subscription_channel_status",
-    "aeron_subscription_local_sockaddrs",
-    "aeron_subscription_resolved_endpoint",
-    "aeron_subscription_try_resolve_channel_endpoint_port",
-];
-
-/// Text getters that get no `_into` or `_as_string` helper: those cut the text at a capacity
-/// the caller guesses. aeron_custom.rs hand-writes a form that grows instead.
-const GROWING_TEXT_FNS: &[&str] = &[
-    "aeron_subscription_resolved_endpoint",
-    "aeron_subscription_try_resolve_channel_endpoint_port",
-];
-
-/// Native output records with a lifetime-bound `get_*` form. Filling a caller's record
-/// needs a contract only if a safe operation can follow a pointer after the owner drops.
-const POINTER_OUTPUT_METHODS: &[&str] = &["constants", "buffers", "values", "get_buffers"];
-
-/// (C function, argument index) where C replaces the record's addresses before using them.
-/// A map may read the requested length, but never follows the previous address.
-const ADDRESS_OUTPUT_ARGS: &[(&str, usize)] = &[
-    ("aeron_map_new_file", 0),
-    ("aeron_map_existing_file", 0),
-    ("aeron_map_readonly_file", 0),
-    ("aeron_cnc_map_existing_file_and_load_metadata", 1),
-    ("aeron_cnc_map_readonly_file_and_load_metadata", 1),
-];
-
-/// C calls that get no wrapper, because a hand-written method with another name does the job
-/// better: `(C function, its replacement)`. A replacement of the same name needs no entry
-const REPLACED_FNS: &[(&str, &str)] = &[
-    // The C name says that a client sends the heartbeat. The driver writes it
-    ("aeron_cnc_to_driver_heartbeat", "driver_heartbeat_ms"),
-    // Rust always owns the client, so there is nothing to choose
-    ("aeron_archive_context_set_owns_aeron_client", "set_aeron"),
-    // C reads the directory only to create a client of its own, and a connection takes yours
-    ("aeron_archive_context_set_aeron_directory_name", "set_aeron"),
-    // This setter frees a value that a driver copied the pointer of when it was created. Every
-    // other context setter with a wrapper frees only what C has finished with
-    ("aeron_driver_context_set_resolver_name", "new_with_resolver_name"),
-    // C runs the main loop of any driver, however it started and on any thread. The handle that a
-    // start returns has the main loop only if the caller asked to run it
-    ("aeron_driver_start", "start and start_manual"),
-    ("aeron_driver_main_do_work", "ManualAeronDriver::do_work"),
-    ("aeron_driver_main_idle_strategy", "ManualAeronDriver::idle"),
-];
-
-/// Fields whose handle can be null in ordinary use: `(struct, field)`. Their getters return `Option`
-const NULLABLE_FIELDS: &[(&str, &str)] = &[
-    // Until something sets them
-    ("aeron_archive_replication_params_t", "encoded_credentials"),
-    // Once the stream has ended (see `add_getter_instead_of_mut_arg_if_applicable`)
-    ("aeron_image_constants_t", "subscription"),
-];
-
-/// Numbers that are `AERON_NULL_VALUE` when there is nothing to say: `(struct, field)`. Their getters
-/// return `Option`. A DELETE signal has no subscription and no position, and the poller has none
-/// until a response brings one
-const NULLABLE_NUMBERS: &[(&str, &str)] = &[
-    ("aeron_archive_recording_signal_t", "subscription_id"),
-    ("aeron_archive_recording_signal_t", "position"),
-    ("aeron_archive_control_response_poller_t", "recording_id"),
-    ("aeron_archive_control_response_poller_t", "subscription_id"),
-    ("aeron_archive_control_response_poller_t", "position"),
-];
-
-/// Handles whose C struct is private to Aeron: its fields are not part of the C API and change
-/// between versions. They get no field getters. `get_inner_ref` still reads any field
-const PRIVATE_STRUCTS: &[&str] = &[
-    "aeron_archive_t",
-    "aeron_archive_context_t",
-    "aeron_driver_t",
-    "aeron_driver_context_t",
-];
-
-/// Records whose native operations accept an empty value. Layout alone cannot
-/// distinguish an optional pointer from one that C follows unconditionally.
-const ZEROED_EMPTY_TYPES: &[&str] = &[
-    // These callback fields are read as options or filled by C. The standalone
-    // idle functions take their own state and never invoke a record's callbacks.
-    "aeron_idle_strategy_t",
-    "aeron_subscription_constants_t",
-    "aeron_flow_control_strategy_supplier_func_table_entry_t",
-    // The archive checks each callback for null before invoking it.
-    "aeron_archive_credentials_supplier_t",
-    "aeron_archive_persistent_subscription_listener_t",
-    // Map calls fill empty destinations. Unmapping and reading a raw CnC
-    // mapping require separate contracts.
-    "aeron_mapped_file_t",
-    "aeron_mapped_raw_log_t",
-    // Only heap storage supports parsing. Printing skips absent fields and
-    // parameter lookups stop at length zero without following the array.
-    "aeron_uri_t",
-    "aeron_uri_params_t",
-    // Interface lookup skips entries with no address. Freeing the list is unsafe.
-    "ifaddrs",
-];
-
-/// Struct-pointer callback arguments that C may pass as null, found by reading Aeron C:
-/// `(callback type, argument)`. The handler gets them as `Option`. `aeron_lookup_interfaces`
-/// passes each `getifaddrs` record's `ifa_netmask`, which is null for some interfaces, and the
-/// archive connect hands a credentials supplier's `on_free` the initial credentials, which are
-/// null when the supplier gave none (`aeron_archive_async_connect.c`)
-const NULLABLE_CALLBACK_ARGS: &[(&str, &str)] = &[
-    ("aeron_ifaddr_func_t", "netmask"),
-    ("aeron_archive_credentials_free_func_t", "credentials"),
-];
-
-/// Getters whose C returns NULL in ordinary use, so they return `Option`. A replay merge has no
-/// image until it finds the replay's (`aeron_archive_replay_merge.c`), and an archive context has no
-/// client until `set_aeron`
-const NULLABLE_GETTERS: &[&str] = &["aeron_archive_replay_merge_image", "aeron_archive_context_get_aeron"];
-
-fn nullable_callback_arg(handler: &CHandler, arg: &Arg) -> bool {
-    NULLABLE_CALLBACK_ARGS.contains(&(handler.type_name.as_str(), arg.name.as_str()))
+fn closure_argument_check(method: &Method) -> Option<TokenStream> {
+    let (_, need) = method.need()?;
+    (need != Need::Callback).then(|| argument_check(method)).flatten()
 }
 
 /// A native operation whose preconditions the Rust signature cannot express.
@@ -860,11 +214,11 @@ enum UnsafeReason {
     /// Driver-context suppliers expose raw callbacks without clientd arguments
     RawCallbackArgs,
     RawPointerArgs,
-    /// A setter passes a value C frees later (see [`crate::arg_classifier::is_c_owned_set_type`])
+    /// A setter passes a value C frees later (see [`TypeFact::FreedByC`])
     CTakesOwnership,
     OutputHasPointers,
     RawLifecycle,
-    /// A method of an output slot (see [`CWrapper::is_output_slot`])
+    /// A method of an output slot (see [`TypeFact::OutputSlot`])
     FollowsSlotPointers,
     /// The C function takes `...`: it reads one argument per conversion in `format`, and the
     /// wrapper passes none
@@ -875,23 +229,21 @@ enum UnsafeReason {
     /// A pointer passed next to a separate `<name>_length`, `_len` or `_size` argument that the
     /// caller sets, such as `update_label(counter_id, label_length, label)`
     TrustedLength,
-    /// A byte buffer passed with a `sockaddr_storage` source address: a frame the driver received
-    /// and its receive path already checked, which the handler reads as protocol headers
-    ReceivedFrame,
-    /// See [`UNCHECKED_BUFFER_FNS`]
-    UncheckedBuffer(&'static str),
-    /// See [`DRIVER_INTERNAL_TYPES`]
+    /// See [`FnFact::Trusts`]
+    TrustsCaller(&'static str),
+    /// See [`mark_driver_internals`]
     DriverInternal,
-    /// Invoker mode runs conductor commands on the caller, including in Drop.
-    ConductorThread,
 }
 
 impl UnsafeReason {
     fn safety_doc(self, method: &Method) -> &'static str {
         let name = method.fn_name.as_str();
-        if self == Self::RawLifecycle
-            && let Some((_, text)) = RAW_LIFECYCLE_FNS.iter().find(|(function, _)| *function == name)
-        {
+        let own_text = match self {
+            Self::RawLifecycle => method.ends_life(),
+            Self::RawPointerArgs => method.raw_pointer(),
+            _ => None,
+        };
+        if let Some(text) = own_text {
             return text;
         }
         match self {
@@ -904,58 +256,12 @@ impl UnsafeReason {
             Self::RawPointerArgs if name.ends_with("_idle") => {
                 "Pass the live, exclusively held state initialised for this strategy because C reads it using the strategy's native layout. Use the Rust idle strategy for owned state."
             }
-            Self::RawPointerArgs if name == "aeron_mutex_destroy" => {
-                "Keep `mutex` in stable, aligned storage until destruction completes."
-            }
-            Self::RawPointerArgs if method.arguments.iter().any(|arg| arg.base_type() == "aeron_mutex_t") => {
+            Self::RawPointerArgs if name.contains("_mutex_") => {
                 "Keep `mutex` in stable, aligned storage. Initialise it once before locking and unlock only from the owning thread."
             }
-            Self::RawPointerArgs | Self::RawLifecycle if name == "aeron_free" => {
-                "Pass null or the base of a live Aeron allocation as `ptr`. Free it exactly once after all users finish."
+            Self::RawPointerArgs => {
+                "Provide aligned storage for the full native count, with readable inputs and exclusively writable outputs."
             }
-            Self::RawPointerArgs => match name {
-                "aeron_uri_parse_decimal" => {
-                    "`value` must point to writable, aligned storage for one `long long`. C writes the result on success."
-                }
-                "aeron_thread_get_affinity" => {
-                    "`cpu_affinity` must point to a writable byte for the selected CPU index."
-                }
-                "aeron_uri_get_ats" => {
-                    "`uri_ats_status` must point to writable, aligned storage for one ATS status, even on a parse error."
-                }
-                "aeron_res_header_entry_length" => {
-                    "`res` must point to `remaining` readable bytes aligned for the resolution header. C reads the type and name length."
-                }
-                "aeron_uri_find_param_value" => {
-                    "Keep `uri_params`, its full parameter array and the NUL-terminated keys and values readable throughout the lookup."
-                }
-                "aeron_driver_context_apply_cpuset_affinity" => {
-                    "`cpus` must point to an aligned array of `cpu_count` readable C integers."
-                }
-                "aeron_getsockopt" => {
-                    "`optlen` must point to a writable `socklen_t` initialised to the capacity of `optval` in bytes. Both outputs must be exclusively writable."
-                }
-                "aeron_setsockopt" => "`optval` must point to `optlen` readable bytes for the selected option.",
-                "aeron_send" => "`buf` must point to `len` readable bytes for the send.",
-                "aeron_find_interface" => {
-                    "C writes the address to `if_addr` and an unsigned integer through `if_index`. Provide exclusive, aligned storage for both."
-                }
-                "aeron_find_unicast_interface" => {
-                    "C writes the address to `interface_addr` and an unsigned integer through `interface_index`. Provide exclusive, aligned storage for both."
-                }
-                "aeron_fprintf" => "`stream` must be an open, writable C stream for the whole call.",
-                "aeron_ftell" => "`stream` must be an open C stream for the whole call.",
-                "aeron_archive_persistent_subscription_context_set_listener" => {
-                    "`listener` must point to a readable, initialised listener while C copies it."
-                }
-                "aeron_driver_context_set_udp_channel_transport_bindings" => {
-                    "`value` must point to an initialised transport table."
-                }
-                "aeron_set_thread_affinity_on_start" => "Exclude concurrent changes to the affinity fields in `state`.",
-                _ => {
-                    "Provide aligned storage for the full native count, with readable inputs and exclusively writable outputs."
-                }
-            },
             Self::CTakesOwnership => {
                 "C closes the counter during cleanup, so transfer it exactly once and keep its client alive to prevent a second close or a dangling pointer. Use the matching counter setter on `PersistentSubscriptionBuilder`."
             }
@@ -974,10 +280,7 @@ impl UnsafeReason {
             Self::RawLifecycle
                 if name.ends_with("_unmap")
                     || name.ends_with("_free")
-                        && method
-                            .arguments
-                            .iter()
-                            .any(|arg| arg.base_type().starts_with("aeron_mapped_")) =>
+                        && method.arguments.iter().any(|arg| family::is_mapping(arg.base_type())) =>
             {
                 "Unmap a live mapping exactly once after all readers and writers finish, since every view into it immediately dangles."
             }
@@ -1005,15 +308,9 @@ impl UnsafeReason {
             Self::TrustedLength => {
                 "Keep the length non-negative and within the supplied storage because C accesses that many elements without checking the allocation."
             }
-            Self::ReceivedFrame => {
-                "Supply complete, aligned frames with valid lengths because C reads the headers without checking the slice bounds. Never pass shared bytes on a channel that writes receive timestamps."
-            }
-            Self::UncheckedBuffer(text) => text,
+            Self::TrustsCaller(text) => text,
             Self::DriverInternal => {
                 "Use driver-initialised objects on their owning thread and keep all command arguments alive until execution. The driver follows queued pointers after the call returns."
-            }
-            Self::ConductorThread => {
-                "Set this before `Aeron::new`, and never change it on this context afterwards, because the running client reads it again. In invoker mode, every client call and every drop or close of a client resource must happen on the thread that calls `main_do_work`."
             }
         }
     }
@@ -1032,27 +329,34 @@ struct GeneratedMethod {
 struct MethodUnsafety(Vec<UnsafeReason>);
 
 impl Method {
-    fn is_raw_lifecycle(&self, type_name: &str) -> bool {
+    /// Fills a caller's record, such as `aeron_image_constants`. The wrapper also has a
+    /// lifetime-bound `get_*` form, which returns the record. Filling a caller's record needs a
+    /// contract only if a safe operation can follow a pointer after the owner drops
+    fn fills_record(&self) -> bool {
+        let name = &*self.struct_method_name;
+        matches!(
+            name.strip_prefix("get_").unwrap_or(name),
+            "constants" | "buffers" | "values"
+        )
+    }
+
+    fn is_raw_lifecycle(&self) -> bool {
         let fn_name = self.fn_name.as_str();
-        RAW_LIFECYCLE_FNS.iter().any(|(name, _)| *name == fn_name)
+        self.ends_life().is_some()
+            // `..._on_close` says what a later close does
             || (RAW_LIFECYCLE_SUFFIXES.iter().any(|suffix| fn_name.ends_with(suffix))
-                && !NOT_RAW_LIFECYCLE_FNS.contains(&fn_name))
-            || fn_name.starts_with("aeron_async_remove_")
-            // `aeron_async_add_*_cancel` on the client; the async handle's own `cancel` is safe
-            || (type_name == "aeron_t" && fn_name.ends_with("_cancel"))
+                && !fn_name.ends_with("_on_close"))
+            || fn_name.contains("_async_remove_")
             // `*_init` with arguments re-initialises live native state; the plain `new` is safe
             || (fn_name.ends_with("_init") && self.arguments.len() > 1)
     }
 
-    fn is_checked(&self) -> bool {
-        CHECKED_FNS.iter().any(|(name, _, _)| *name == self.fn_name)
-    }
-
-    fn unchecked_buffer(&self) -> Option<UnsafeReason> {
-        UNCHECKED_BUFFER_FNS
-            .iter()
-            .find(|(name, _)| *name == self.fn_name && !self.is_checked())
-            .map(|(_, text)| UnsafeReason::UncheckedBuffer(text))
+    /// Whether the call records a diagnostic: a printf format after the place in the source. The
+    /// wrapper takes the text as `message` and passes it as the argument of `%s`, so a `%` in it is
+    /// only text
+    pub(crate) fn records_message(&self) -> bool {
+        let names = self.arguments.windows(2).map(|pair| [&*pair[0].name, &*pair[1].name]);
+        names.into_iter().any(|names| names == ["line_number", "format"])
     }
 }
 
@@ -1065,7 +369,7 @@ impl MethodUnsafety {
         callback_aliases: &BTreeSet<String>,
     ) -> Self {
         let fn_name = method.fn_name.as_str();
-        let output_has_pointers = POINTER_OUTPUT_METHODS.contains(&method.struct_method_name.as_str())
+        let output_has_pointers = method.fills_record()
             && method
                 .arguments
                 .get(1)
@@ -1076,22 +380,23 @@ impl MethodUnsafety {
                 .arguments
                 .iter()
                 .skip(1)
-                .any(|arg| crate::arg_classifier::is_c_owned_set_type(&arg.c_type));
-        let raw_pointer_args = !IGNORED_NATIVE_POINTERS.contains(&fn_name)
+                .any(|arg| type_has(arg.base_type(), TypeFact::FreedByC));
+        let raw_pointer_args = !method.has(FnFact::IgnoresPointer)
             && fn_arguments.iter().any(|arg| {
                 matches!(syn::parse2::<syn::FnArg>(arg.clone()),
                 Ok(syn::FnArg::Typed(arg)) if matches!(*arg.ty, Type::Ptr(_)))
             });
         // Driver-context suppliers expose raw callbacks without clientd arguments
-        let raw_callback_args = type_name == "aeron_driver_context_t"
+        let raw_callback_args = fn_name.ends_with("_supplier")
+            && !method.arguments.iter().any(Arg::is_c_void)
             && fn_arguments.iter().any(|arg| {
                 matches!(syn::parse2::<syn::FnArg>(arg.clone()),
                     Ok(syn::FnArg::Typed(arg)) if matches!(*arg.ty, Type::Path(ref path)
                         if path.path.segments.last().is_some_and(|segment|
                             callback_aliases.contains(&segment.ident.to_string()))))
             });
-        let follows_slot_pointers = wrappers.get(type_name).is_some_and(CWrapper::is_output_slot);
-        let variadic = method.variadic && !MESSAGE_FNS.contains(&fn_name);
+        let follows_slot_pointers = type_has(type_name, TypeFact::OutputSlot);
+        let variadic = method.variadic && !method.records_message();
         let struct_array = method
             .arguments
             .iter()
@@ -1118,44 +423,29 @@ impl MethodUnsafety {
                             .iter()
                             .any(|arg| arg.is_c_string_any() || (arg.is_any_pointer() && arg.base_type() == "u8"))))
         });
-        // The wrapper checks or fills in the argument these rules are about (see `CHECKED_FNS`
-        // and `DERIVED_ARGS`)
-        let handled = method.is_checked()
-            || method
-                .arguments
-                .iter()
-                .any(|arg| derived_arg(fn_name, &arg.name).is_some());
-        let struct_array = struct_array && !handled;
-        let trusted_length = trusted_length && !handled;
-        let received_frame = method
-            .arguments
-            .iter()
-            .any(|arg| arg.c_type.contains("sockaddr_storage"))
-            && method
-                .arguments
-                .iter()
-                .any(|arg| arg.is_any_pointer() && arg.base_type() == "u8");
+        // The wrapper checks the argument these rules are about
+        let checked = method.need().is_some();
+        let struct_array = struct_array && !checked;
+        let trusted_length = trusted_length && !checked;
         Self(
             [
                 (raw_callback_args, UnsafeReason::RawCallbackArgs),
                 (raw_pointer_args, UnsafeReason::RawPointerArgs),
                 (c_takes_ownership, UnsafeReason::CTakesOwnership),
                 (output_has_pointers, UnsafeReason::OutputHasPointers),
-                (method.is_raw_lifecycle(type_name), UnsafeReason::RawLifecycle),
+                (method.is_raw_lifecycle(), UnsafeReason::RawLifecycle),
                 (follows_slot_pointers, UnsafeReason::FollowsSlotPointers),
                 (variadic, UnsafeReason::Variadic),
                 (struct_array, UnsafeReason::StructArray),
                 (trusted_length, UnsafeReason::TrustedLength),
-                (received_frame, UnsafeReason::ReceivedFrame),
-                (DRIVER_INTERNAL_TYPES.contains(&type_name), UnsafeReason::DriverInternal),
                 (
-                    fn_name == "aeron_context_set_use_conductor_agent_invoker",
-                    UnsafeReason::ConductorThread,
+                    wrappers.get(type_name).is_some_and(|wrapper| wrapper.driver_internal),
+                    UnsafeReason::DriverInternal,
                 ),
             ]
             .into_iter()
             .filter_map(|(applies, reason)| applies.then_some(reason))
-            .chain(method.unchecked_buffer())
+            .chain(method.trusts().map(UnsafeReason::TrustsCaller))
             .collect(),
         )
     }
@@ -1175,7 +465,7 @@ impl MethodUnsafety {
 }
 
 pub fn is_sync_handler_type(c_type: &str) -> bool {
-    SYNC_HANDLER_TYPES.iter().any(|t| c_type.contains(t))
+    type_has(c_type, TypeFact::CalledInside)
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -1283,6 +573,21 @@ pub struct CHandler {
     pub return_type: Arg,
     pub docs: BTreeSet<String>,
     pub fn_mut_signature: TokenStream,
+}
+
+impl CHandler {
+    /// C asks it for a value to put in the message. A send does so for each fragment, so it is
+    /// always a closure. A `Handler` would take a lock each time
+    pub(crate) fn supplies_value(&self) -> bool {
+        self.return_type.c_type == "i64"
+    }
+
+    /// It gets the code and the text of an error. The client conductor calls it, and must not wait
+    /// for a lock
+    fn reports_errors(&self) -> bool {
+        let names = self.args.windows(2).map(|pair| [&*pair[0].name, &*pair[1].name]);
+        names.into_iter().any(|names| names == ["errcode", "message"])
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1434,7 +739,7 @@ impl<'a> ReturnType<'a> {
     /// A type that C lends to callbacks on the conductor thread comes in as `Lent` storage
     /// (see `lent_to_conductor_callbacks`)
     ///
-    /// A `nullable` struct argument (see `NULLABLE_CALLBACK_ARGS`) comes in as an `Option`
+    /// A `nullable` struct argument (see `TypeFact::CanBeNull`) comes in as an `Option`
     pub fn get_callback_arg_type(&self, handlers: &[CHandler], nullable: bool) -> TokenStream {
         if let Some(wrapper) = self.callback_wrapper() {
             let class = format_ident!("{}", wrapper.class_name);
@@ -1551,7 +856,7 @@ impl<'a> ReturnType<'a> {
     /// Generic bounds for a handler argument. `force_static` is used by constructors,
     /// where the handler is always cloned into the created resource's dependencies
     /// (requiring `'static` for the `dyn Any` storage). For plain methods, only
-    /// *retained* handlers (see `SYNC_HANDLER_TYPES`) get the `'static` bound.
+    /// *retained* handlers (see `TypeFact::CalledInside`) get the `'static` bound.
     /// Synchronous handlers may borrow local state, and their `_fn` closure variants
     /// rely on that.
     pub fn method_generics_for_where(&self, force_static: bool, shared_owner: bool) -> Option<TokenStream> {
@@ -1597,7 +902,7 @@ impl<'a> ReturnType<'a> {
                 let clientd_name = handler_client.get(1).unwrap().as_ident();
                 // constructors keep the handler: a poll-path handler panic is caught and raised by
                 // the poll above, anything else C fires later is logged (as in arg_classifier)
-                let suffix = if UNWIND_HANDLER_TYPES.contains(&handler.c_type.as_str()) {
+                let suffix = if type_has(&handler.c_type, TypeFact::PanicsThrough) {
                     "_catch"
                 } else {
                     ""
@@ -1727,9 +1032,40 @@ pub struct CWrapper {
     pub docs: BTreeSet<String>,
     /// Rust method names replaced by handwritten code or explicit override metadata.
     pub skipped_methods: BTreeSet<String>,
+    /// C functions that a hand-written method with another name replaces
+    pub replaced_functions: BTreeSet<String>,
+    /// The media driver runs it (see `mark_driver_internals`)
+    pub driver_internal: bool,
     /// The C struct is forward-declared only (bindgen's `_unused: [u8; 0]`), directly or via a
     /// typedef. bindgen derives no `Copy`/`Clone` for it, and copying one by value copies nothing
     pub opaque: bool,
+}
+
+/// The C functions that methods in hand-written code replace. The method names each of them in
+/// `#[doc(alias = "aeron_...")]`, so a search of the docs for the C name finds it too
+pub fn parse_replaced_functions(src: &str) -> BTreeSet<String> {
+    let file = syn::parse_file(src).expect("the hand-written code parses");
+    let methods = file.items.iter().filter_map(|item| match item {
+        Item::Impl(item) => Some(&item.items),
+        _ => None,
+    });
+    let attributes = methods.flatten().filter_map(|item| match item {
+        ImplItem::Fn(method) => Some(&method.attrs),
+        _ => None,
+    });
+    attributes
+        .flatten()
+        .filter(|attribute| attribute.path().is_ident("doc"))
+        .filter_map(|attribute| attribute.parse_args::<syn::MetaNameValue>().ok())
+        .filter(|argument| argument.path.is_ident("alias"))
+        .filter_map(|argument| match argument.value {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(name),
+                ..
+            }) => Some(name.value()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Parse `aeron_custom.rs` source and return a map of `ClassName -> {method_names}`
@@ -1803,12 +1139,11 @@ impl CWrapper {
         // Include this wrapper itself. Static helpers associated by name do
         // not consume a record unless it actually occurs in their arguments.
         !wrappers.values().any(|other| {
-            !DRIVER_INTERNAL_TYPES.contains(&other.type_name.as_str())
+            !other.driver_internal
                 && (other.fields.iter().any(|field| field.base_type() == self.type_name)
                     || other.methods.iter().any(|method| {
                         method.arguments.iter().enumerate().any(|(index, arg)| {
-                            arg.base_type() == self.type_name
-                                && !(index == 1 && POINTER_OUTPUT_METHODS.contains(&method.struct_method_name.as_str()))
+                            arg.base_type() == self.type_name && !(index == 1 && method.fills_record())
                         })
                     }))
         })
@@ -1831,13 +1166,13 @@ impl CWrapper {
         let mut filled = false;
         for owner in wrappers.values() {
             for method in &owner.methods {
-                for (index, arg) in method.arguments.iter().enumerate() {
+                for arg in &method.arguments {
                     if arg.base_type() != self.type_name {
                         continue;
                     }
-                    if ADDRESS_OUTPUT_ARGS.contains(&(method.fn_name.as_str(), index)) {
+                    if method.has(FnFact::SetsAddresses) && family::is_mapping(&self.type_name) {
                         filled = true;
-                    } else if !method.is_raw_lifecycle(&owner.type_name) && method.unchecked_buffer().is_none() {
+                    } else if !method.is_raw_lifecycle() && method.trusts().is_none() {
                         return false;
                     }
                 }
@@ -1863,7 +1198,7 @@ impl CWrapper {
     /// Field constructors and inline imports both copy native pointers without
     /// acquiring their targets.
     fn pointer_contract(&self, wrappers: &BTreeMap<String, CWrapper>) -> &'static str {
-        if self.is_output_slot() {
+        if self.has(TypeFact::OutputSlot) {
             "Use only the header and payload of the same live, unfinished claim because finishing writes directly to the frame. Prefer `try_claim`."
         } else if self.is_native_object() {
             "Supply fully initialised state, keep its dependencies alive and exclude concurrent writes because the copy shares native pointers with the original. Use the owning constructor for independent state."
@@ -1980,13 +1315,6 @@ impl CWrapper {
                 .all(|field| self.native_types.facts(&field.as_type()).zero_valid == Some(true))
     }
 
-    /// A struct that callers allocate empty for another handle's native call to fill: a type in
-    /// [`OUTPUT_SLOT_TYPES`]. Zeroed storage is a valid slot. Its methods act on the pointers
-    /// that call stored, which Rust cannot tie to the filling handle, so they are `unsafe`
-    pub(crate) fn is_output_slot(&self) -> bool {
-        OUTPUT_SLOT_TYPES.iter().any(|(name, _)| *name == self.type_name)
-    }
-
     /// A value that a handle lent to the conductor thread can fill through one of its safe
     /// methods, such as an image's constants
     fn filled_by_lent_handle(&self, wrappers: &BTreeMap<String, CWrapper>, handlers: &[CHandler]) -> bool {
@@ -1994,7 +1322,7 @@ impl CWrapper {
             .values()
             .filter(|wrapper| lent_to_conductor_callbacks(wrapper, handlers))
             .flat_map(|wrapper| &wrapper.methods)
-            .filter(|method| CONDUCTOR_THREAD_SAFE_FNS.contains(&method.fn_name.as_str()))
+            .filter(|method| method.has(FnFact::ConductorSafe))
             .any(|method| {
                 method
                     .arguments
@@ -2016,10 +1344,12 @@ impl CWrapper {
         })
     }
 
-    /// A native object whose agent threads change its fields while it runs: a type in
-    /// [`NATIVE_THREAD_TYPES`]
-    pub(crate) fn runs_native_threads(&self) -> bool {
-        NATIVE_THREAD_TYPES.iter().any(|(name, _)| *name == self.type_name)
+    /// Whether a member of a client or driver context sets or reads an idle strategy. None gets a
+    /// wrapper, whatever its role: a running thread keeps a pointer to its strategy, which C frees
+    /// when a setter replaces it, and C's name for a strategy can be wrong. The hand-written API takes
+    /// `NativeIdleStrategy` when it creates the context, and reads it back
+    fn is_idle_strategy_api(&self, member: &str) -> bool {
+        family::is_context(&self.type_name) && self.has(TypeFact::RunsThreads) && member.contains("idle_strategy")
     }
 
     fn has_invalid_zero(&self) -> bool {
@@ -2134,6 +1464,38 @@ impl CWrapper {
         }
     }
 
+    /// Turns C's status, `result`, into `__outcome`, the `Result` that the wrapper returns
+    fn status_outcome(&self, method: &Method) -> TokenStream {
+        let failure = method.failure();
+        let error = match failure {
+            Failure::SetsError if self.has(TypeFact::ArchiveRequests) => quote! { AeronCError::from_code },
+            Failure::SetsError if method.return_type.is_c_raw_int() && !method.is_hot_call() => {
+                return quote! { let __outcome = AeronCError::check_status(result); };
+            }
+            Failure::SetsError => quote! { AeronCError::from_status },
+            Failure::Silent => {
+                quote! { (|status| AeronCError::with_message(status, "Aeron cannot parse this text")) }
+            }
+            Failure::Never => quote! { AeronCError::from_code },
+        };
+        // Without it, LLVM takes a loop that leaves on an error for a short one, and
+        // cross-language LTO does not inline the poll into it.
+        let unlikely = (failure == Failure::Never).then(|| quote! { std::hint::cold_path(); });
+        let success = if method.counts_other_work() {
+            quote! { WorkCount::new(result) }
+        } else {
+            quote! { result }
+        };
+        quote! {
+            let __outcome = if result < 0 {
+                #unlikely
+                Err(#error(result as i32))
+            } else {
+                Ok(#success)
+            };
+        }
+    }
+
     /// Generate methods for the struct
     fn generate_methods(
         &self,
@@ -2146,8 +1508,8 @@ impl CWrapper {
             .iter()
             .filter(|m| !m.arguments.iter().any(|arg| arg.is_double_mut_pointer()))
             .filter(|m| !self.skipped_methods.contains(&m.struct_method_name))
-            .filter(|m| !REPLACED_FNS.iter().any(|(replaced, _)| *replaced == m.fn_name))
-            .filter(|m| !has_idle_strategy_api(&self.type_name, &m.struct_method_name))
+            .filter(|m| !self.replaced_functions.contains(&m.fn_name))
+            .filter(|m| !self.is_idle_strategy_api(&m.struct_method_name))
             .filter(|m| !crate::convenience::replaces_method(self, m))
             .filter(|m| m.struct_method_name != "close")
             // These change C's cleanup owner. Returning a borrowed wrapper cannot
@@ -2174,14 +1536,12 @@ impl CWrapper {
                 // emitters below consume the plan, so there are no parallel loops to keep in sync.
                 let classified = crate::arg_classifier::classify_method_args(method, &self.type_name, wrappers, closure_handlers);
                 let exclusive_poll = classified.exclusive_poll(method);
-                let fn_name = Ident::new(if method.struct_method_name == "get_buffers" {
-                    "get_buffers_into"
-                } else if method.struct_method_name == "copy" && method.fn_name.ends_with("_copy") {
-                    "copy_from"
-                } else if method.fn_name == "aeron_uri_string_builder_get" {
-                    // `with_get` would not say what it reads
-                    "param"
-                } else { &method.struct_method_name }, proc_macro2::Span::call_site());
+                let fn_name = match &*method.struct_method_name {
+                    // The form that returns the record has this name
+                    name if method.fills_record() && name.starts_with("get_") => format_ident!("{name}_into"),
+                    "copy" if method.fn_name.ends_with("_copy") => format_ident!("copy_from"),
+                    name => format_ident!("{name}"),
+                };
                 // Text looked up by a key is null when there is no such key
                 let keyed_text = owned_text && method.arguments.iter().any(|arg| arg.name == "key" && arg.is_c_string());
                 let uses_self = classified.uses_self;
@@ -2214,7 +1574,7 @@ impl CWrapper {
                 let mut arg_names: Vec<TokenStream> = classified.calls();
                 let retained_handler_registrations: Vec<TokenStream> = classified.registrations();
                 let preludes: Vec<TokenStream> = classified.preludes();
-                let mut resumes: Vec<TokenStream> = classified.resumes();
+                let resumes: Vec<TokenStream> = classified.resumes();
 
                 let mut converter = return_type_helper.handle_c_to_rs_return(quote! { result }, false);
                 // Snapshot before dependency drops or logging hooks can call C and
@@ -2242,7 +1602,7 @@ impl CWrapper {
                         converter = quote! { __outcome };
                         // A message given as an array of buffers and their count
                         if let [_, vectors, count, ..] = &method.arguments[..]
-                            && vectors.base_type() == "aeron_iovec_t"
+                            && crate::arg_classifier::starts_struct_array(method, vectors, wrappers)
                         {
                             let [vectors, count] = [vectors.as_ident(), count.as_ident()];
                             quote! {
@@ -2260,44 +1620,14 @@ impl CWrapper {
                             quote! { let __outcome = AeronOfferError::from_native_position(result); }
                         }
                     }
-                    NativeReturn::Status if method.return_type.is_c_raw_int()
-                        && !method.is_hot_call()
-                        && self.type_name != "aeron_archive_t"
-                        && !SILENT_PARSE_FNS.contains(&method.fn_name.as_str())
-                        && !WORK_COUNT_FNS.contains(&method.fn_name.as_str()) =>
-                    {
-                        converter = quote! { __outcome };
-                        quote! { let __outcome = AeronCError::check_status(result); }
-                    }
                     NativeReturn::Status => {
                         converter = quote! { __outcome };
-                        let work_count = WORK_COUNT_FNS.contains(&method.fn_name.as_str());
-                        if work_count {
+                        if method.counts_other_work() {
                             return_type = quote! { Result<WorkCount, AeronCError> };
                         } else if !method.return_type.is_c_raw_int() {
                             return_type = quote! { Result<#return_type, AeronCError> };
                         }
-                        let success = if work_count { quote! { WorkCount::new(result) } } else { quote! { result } };
-                        let never_fails = NEVER_FAILING_FNS.contains(&method.fn_name.as_str());
-                        // Without it, LLVM takes a loop that leaves on an error for a short one, and
-                        // cross-language LTO does not inline the poll into it.
-                        let unlikely = never_fails.then(|| quote! { std::hint::cold_path(); });
-                        // Archive control owns its error translation
-                        let failure = if never_fails || self.type_name == "aeron_archive_t" {
-                            quote! { AeronCError::from_code }
-                        } else if SILENT_PARSE_FNS.contains(&method.fn_name.as_str()) {
-                            quote! { (|status| AeronCError::with_message(status, "Aeron cannot parse this text")) }
-                        } else {
-                            quote! { AeronCError::from_status }
-                        };
-                        quote! {
-                            let __outcome = if result < 0 {
-                                #unlikely
-                                Err(#failure(result as i32))
-                            } else {
-                                Ok(#success)
-                            };
-                        }
+                        self.status_outcome(method)
                     }
                 };
                 if owned_text {
@@ -2306,36 +1636,11 @@ impl CWrapper {
                         .with_owned_strings()
                         .handle_c_to_rs_return(quote! { result }, false);
                 }
-                if method.fn_name == "aeron_errmsg" {
-                    converter = quote! { native_text::decoded_text(result, None).into_owned() };
-                }
                 if keyed_text {
                     return_type = quote! { Option<String> };
                     converter = quote! { if result.is_null() { None } else { Some(#converter) } };
                 }
-                if C_ALLOCATED_TEXT_FNS.contains(&method.fn_name.as_str()) {
-                    converter = quote! {{
-                        let text = #converter;
-                        if !result.is_null() {
-                            aeron_free(result as *mut _);
-                        }
-                        text
-                    }};
-                }
-                if OS_ERROR_TEXT_FNS.contains(&method.fn_name.as_str()) {
-                    // Read `errno` straight after the call, before logging can change it
-                    resumes.push(quote! { let __os_error = std::io::Error::last_os_error(); });
-                    converter = quote! {{
-                        if result.is_null() {
-                            return Err(AeronCError::with_message(-1, __os_error.to_string()));
-                        }
-                        match std::ffi::CStr::from_ptr(result).to_str() {
-                            Ok(text) => text.to_owned(),
-                            Err(_) => return Err(AeronCError::with_message(-1, "the path is not valid UTF-8")),
-                        }
-                    }};
-                }
-                let argument_check = argument_check(&method.fn_name);
+                let argument_check = argument_check(method);
                 // The prefix-length check and the argument checks return an error, so the plain
                 // C value is wrapped
                 if method.arguments.iter().any(|a| crate::arg_classifier::prefix_limit(&method.fn_name, &a.name).is_some())
@@ -2347,15 +1652,7 @@ impl CWrapper {
 
                 // Heap-allocate the owned callback and capture its raw clientd before the
                 // FFI call, so the Handler itself stays available for registration/return.
-                let handler_prelude = if method.fn_name == "aeron_context_set_error_handler" {
-                    quote! {
-                        let owner = self.inner.owner();
-                        let latest = owner.get_dependency::<ResourceRef<LatestError>>()
-                            .ok_or_else(|| AeronCError::with_message(-1, "missing client error storage"))?;
-                        let handler = handler.map(SharedHandler::new_shared);
-                        let dispatch = ResourceRef::new(ClientErrorHandler { latest, user: handler.clone() });
-                    }
-                } else if let Some(arg) = &owned_retained_handler {
+                let handler_prelude = if let Some(arg) = &owned_retained_handler {
                     let name = arg.as_ident();
                     let raw_name = format_ident!("{}_raw", arg.name);
                     quote! {
@@ -2389,8 +1686,8 @@ impl CWrapper {
                 } else {
                     None
                 };
-                let nullable_child = crate::arg_classifier::is_c_owned_set_type(&method.return_type.c_type)
-                    || NULLABLE_GETTERS.contains(&method.fn_name.as_str());
+                let nullable_child = type_has(method.return_type.base_type(), TypeFact::FreedByC)
+                    || method.has(FnFact::NullResult);
                 if let Some(child) = &borrowed_child {
                     if nullable_child {
                         return_type = quote! { Option<Ref<'_, #child>> };
@@ -2401,43 +1698,29 @@ impl CWrapper {
                     }
                 }
 
-                // The wrapper copies and frees C's text, so C's "free it yourself" no longer applies
-                let c_docs: BTreeSet<String> = if C_ALLOCATED_TEXT_FNS.contains(&method.fn_name.as_str()) {
-                    method.docs.iter().map(|doc| doc.replace(
-                        "directory, allocates the string which needs to be freed by the user",
-                        "directory as a Rust `String`, which Rust frees; the caller removes the directory. It is empty when the directory could not be created or its path is not UTF-8",
-                    )).collect()
-                } else {
-                    method.docs.clone()
-                };
                 let mut method_docs: Vec<TokenStream> = get_docs(
-                    &c_docs,
+                    &method.docs,
                     wrappers,
                     Some(&fn_arguments),
                     ["Result <", "Option <"].iter().any(|checked| return_type.to_string().starts_with(checked)),
                 );
+                if self.waits_for_archive(method) {
+                    // After what the call does, and before its parameters
+                    let description = method_docs
+                        .iter()
+                        .take_while(|doc| !["# Return", "# Parameters"].iter().any(|part| doc.to_string().contains(part)))
+                        .count();
+                    method_docs.insert(description, quote! { #[doc = ""] #[doc = #ARCHIVE_REQUEST] #[doc = ""] });
+                }
                 let unsafety = MethodUnsafety::new(&self.type_name, method, wrappers, &fn_arguments, &self.unsafe_callback_aliases);
                 let method_unsafety = if unsafety.any() { quote! { unsafe } } else { quote! {} };
                 if owned_text {
                     method_docs.push(quote! { #[doc = "Copies native text into a String. Nonempty text allocates."] });
                 }
-                if let Some(caveat) = caveat_doc(&method.fn_name) {
-                    method_docs.push(caveat);
-                }
+                method_docs.extend(undocumented(method));
 
                 if owned_retained_handler.is_some() {
                     method_docs.push(quote! { #[doc = ""] });
-                    if method.fn_name == "aeron_context_set_error_handler" {
-                        method_docs.push(quote! {
-                            /// Call this before `Aeron::new`, which copies the handler. That client
-                            /// never calls a handler set later. If a later handler captures a clone of
-                            /// that client, neither is ever freed.
-                            ///
-                            /// The client records the error first. None restores the recorder alone.
-                            /// The conductor skips user dispatch if the returned handler is locked.
-                            /// Keep callbacks nonblocking and free of allocations and logging.
-                        });
-                    }
                     if handle_is_archive_context(&self.type_name) {
                         method_docs.push(quote! { #[doc = "Replaces this context's handler after a successful registration. Existing connections keep the handler they copied when connecting. Do not call this from the handler it replaces, because that frees the running handler."] });
                     } else {
@@ -2473,11 +1756,9 @@ impl CWrapper {
                 };
 
                 let mut additional_methods = vec![];
-                if named_copy && uses_self && !unsafety.any()
-                    && crate::string_views::supports_scoped_method(&self.type_name, method)
-                {
+                if named_copy && uses_self && !unsafety.any() {
                     additional_methods.push(crate::string_views::getter_variants(
-                        &self.type_name,
+                        self,
                         &fn_name,
                         &fn_arguments,
                         if keyed_text {
@@ -2489,7 +1770,7 @@ impl CWrapper {
                     ));
                 }
                 let fn_name = if named_copy { format_ident!("{}_owned", fn_name) } else { fn_name };
-                let closure_argument_check = closure_argument_check(&method.fn_name);
+                let closure_argument_check = closure_argument_check(method);
                 if let Some(direct) = &exclusive_poll {
                     let name = format_ident!("{}", method.struct_method_name);
                     let generics = direct.generics();
@@ -2529,7 +1810,7 @@ impl CWrapper {
                 Self::add_mut_string_methods_if_applicable(method, &fn_name, uses_self, &unsafety, &method_docs, &mut additional_methods);
 
                 // getter methods
-                Self::add_getter_instead_of_mut_arg_if_applicable(wrappers, method, &fn_name, &where_clause, &possible_self, &method_docs, &mut additional_methods);
+                Self::add_getter_instead_of_mut_arg_if_applicable(wrappers, method, &where_clause, &possible_self, &method_docs, &mut additional_methods);
                 self.add_constants_forwarders(wrappers, method, &mut additional_methods);
 
                 let mut_primitivies = method.arguments.iter()
@@ -2541,7 +1822,7 @@ impl CWrapper {
                 // closure handed to a retained callback would dangle). It is `<name>_fn`, or
                 // for a poll the name from `closure_poll_name`. Skipped when aeron_custom.rs
                 // hand-writes a method of that name, so custom code can override it.
-                let poll_name = closure_poll_name(&self.type_name, method);
+                let poll_name = closure_poll_name(method);
                 let skipped_name = poll_name
                     .clone()
                     .unwrap_or_else(|| format!("{}_fn", method.struct_method_name));
@@ -2576,7 +1857,7 @@ impl CWrapper {
                     };
                     let once_resumes = classified.once_resumes();
                     let once_log_expr = Self::generate_arg_logging(&method.arguments, &once_calls);
-                    let panics_doc = if UNWIND_POLL_FNS.contains(&method.fn_name.as_str()) {
+                    let panics_doc = if method.has(FnFact::Unwinds) {
                         quote! {
                             /// # Panics
                             ///
@@ -2639,27 +1920,30 @@ impl CWrapper {
                     // keep the qualified path (`c_int` is only valid qualified), not only its last segment
                     let rt: Type = parse_str(mut_field.c_type.trim_start_matches("* mut").trim()).unwrap();
                     // A URI lookup writes a default for a missing parameter, which looks like a value.
-                    // Not every lookup says so in its result, so ask first
-                    let uri_key = (self.type_name == "aeron_uri_params_t")
-                        .then(|| method.arguments.iter().find(|arg| arg.is_c_string()))
-                        .flatten()
-                        .map(Arg::as_ident);
-                    let missing_key = uri_key.as_ref().map(|key| quote! {
-                        // SAFETY: the handle keeps the parameters alive.
-                        if unsafe { aeron_uri_find_param_value(self.get_inner(), #key.as_ptr()) }.is_null() {
-                            return Ok(None);
+                    // Not every lookup says so in its result, so first ask for the parameter's text
+                    let text_lookup = self.methods.iter().find(|m| {
+                        m.return_type.is_c_string() && matches!(&m.arguments[..], [_, key] if key.is_c_string())
+                    });
+                    let key = method.arguments.iter().find(|arg| arg.is_c_string());
+                    let missing_key = text_lookup.zip(key).map(|(lookup, key)| {
+                        let (lookup, key) = (format_ident!("{}", lookup.fn_name), key.as_ident());
+                        quote! {
+                            // SAFETY: the handle keeps the parameters alive.
+                            if unsafe { #lookup(self.get_inner(), #key.as_ptr()) }.is_null() {
+                                return Ok(None);
+                            }
                         }
                     });
-                    if uri_key.is_some() {
+                    if missing_key.is_some() {
                         method_docs.push(quote! {
                             #[doc = "\nThe value of the parameter, or `None` when the URI does not have it."]
                         });
                     }
                     let (return_type, output) = if finish_async_poll {
                         (quote! { Result<Option<#rt>, AeronCError> }, quote! { (result != 0).then_some(mut_result) })
-                    } else if uri_key.is_some() {
+                    } else if missing_key.is_some() {
                         (quote! { Result<Option<#rt>, AeronCError> }, quote! { Some(mut_result) })
-                    } else if let Some((_, none)) = NULLABLE_OUTPUTS.iter().find(|(function, _)| *function == method.fn_name) {
+                    } else if let Some(none) = method.null_output() {
                         let none = format_ident!("{none}");
                         (quote! { Result<Option<#rt>, AeronCError> }, quote! { (mut_result != #none).then_some(mut_result) })
                     } else if let Some(typed) = crate::arg_classifier::typed_value(
@@ -2681,17 +1965,9 @@ impl CWrapper {
                         .map(|(i, _)| i)
                         .next().unwrap();
 
-                    // These counter functions write their output on every nonnegative
-                    // return (aeron_counters_manager.c). Other APIs can return success
-                    // without writing, for example a missing URI timeout parameter.
-                    let writes_output_on_success = matches!(method.fn_name.as_str(),
-                        "aeron_counters_reader_counter_registration_id"
-                            | "aeron_counters_reader_counter_owner_id"
-                            | "aeron_counters_reader_counter_reference_id"
-                            | "aeron_counters_reader_counter_state"
-                            | "aeron_counters_reader_counter_type_id"
-                            | "aeron_counters_reader_free_for_reuse_deadline_ms"
-                    );
+                    // Other calls can return success without writing, for example a missing URI
+                    // timeout parameter.
+                    let writes_output_on_success = method.has(FnFact::WritesOutput);
                     let output_init = if writes_output_on_success {
                         arg_names[idx] = quote! { mut_result.as_mut_ptr() };
                         quote! { let mut mut_result = std::mem::MaybeUninit::<#rt>::uninit(); }
@@ -2789,12 +2065,10 @@ impl CWrapper {
                     }
                 };
 
-                // Archive control operations return typed errors (AeronArchiveError) so
-                // callers can match on the structured code. Apply uniformly at the token
-                // level to every method on `aeron_archive_t`, covering the main body plus the
-                // `additional_methods` (_fn variants, out-param getters, string getters)
-                // which all live in this same closure scope.
-                let tokens = if self.type_name == "aeron_archive_t" {
+                // Callers can match on the Archive's code. Replaced in the tokens, which hold the
+                // main body and the `additional_methods` (_fn variants, out-param getters,
+                // string getters)
+                let tokens = if self.has(TypeFact::ArchiveRequests) {
                     __method_tokens
                         .to_string()
                         .replace("AeronCError", "AeronArchiveError")
@@ -2808,10 +2082,18 @@ impl CWrapper {
                 let owner_thread_only = lent_to_conductor
                     && uses_self
                     && !unsafety.any()
-                    && !CONDUCTOR_THREAD_SAFE_FNS.contains(&method.fn_name.as_str());
+                    && !method.has(FnFact::ConductorSafe);
                 GeneratedMethod { tokens, owner_thread_only, retains_callback: owned_retained_handler.is_some() }
             })
             .collect()
+    }
+
+    /// Whether the call sends a request to the Archive and waits for the answer. The other calls of
+    /// that type read what has arrived, and either say so in their name or return no plain status
+    fn waits_for_archive(&self, method: &Method) -> bool {
+        self.has(TypeFact::ArchiveRequests)
+            && method.returns("0 for success, -1 for failure")
+            && !method.struct_method_name.starts_with("poll_")
     }
 
     /// C's docs for a call whose output argument the wrapper returns: the output moves from the
@@ -2976,13 +2258,12 @@ impl CWrapper {
     fn add_getter_instead_of_mut_arg_if_applicable(
         wrappers: &BTreeMap<String, CWrapper>,
         method: &Method,
-        fn_name: &Ident,
         where_clause: &TokenStream,
         possible_self: &TokenStream,
         method_docs: &Vec<TokenStream>,
         additional_methods: &mut Vec<TokenStream>,
     ) {
-        if POINTER_OUTPUT_METHODS.contains(&method.struct_method_name.as_str()) && method.arguments.len() == 2 {
+        if method.fills_record() && method.arguments.len() == 2 {
             let rt = ReturnType::new(&method.arguments[1], wrappers);
             let class = format_ident!("{}", rt.pointee_wrapper().expect("native constants output").class_name);
             let native = format_ident!("{}", rt.pointee_wrapper().unwrap().type_name);
@@ -3000,33 +2281,38 @@ impl CWrapper {
                     quote! { Inline::new(unsafe { value.assume_init() }) },
                 )
             };
-            let getter_method = if method.struct_method_name == "get_buffers" {
-                format_ident!("get_buffers")
-            } else {
-                format_ident!("get_{}", fn_name)
-            };
+            let name = &*method.struct_method_name;
+            let getter_method = format_ident!("get_{}", name.strip_prefix("get_").unwrap_or(name));
             let c_fn = format_ident!("{}", method.fn_name);
             let method_docs = method_docs
                 .iter()
                 .cloned()
                 .take_while(|t| !t.to_string().contains(" Parameter"))
                 .collect_vec();
-            let failure = if NEVER_FAILING_FNS.contains(&method.fn_name.as_str()) {
+            let failure = if method.failure() == Failure::Never {
                 quote! { AeronCError::from_code }
             } else {
                 quote! { AeronCError::from_status }
             };
-            // Aeron closes an image when its stream ends, and clears its subscription some time later
-            let ended = (method.fn_name == "aeron_image_constants").then(|| {
-                quote! {
-                    // SAFETY: the image is live, and C has filled the value.
-                    unsafe {
-                        if aeron_image_is_closed(self.get_inner()) {
-                            (*value.as_mut_ptr()).subscription = std::ptr::null_mut();
+            // A handle in the constants that can be null is gone once the object has closed, but C
+            // clears it only some time later
+            let output = rt.pointee_wrapper().unwrap();
+            let closed = output
+                .fields
+                .iter()
+                .filter(|field| field.is_any_pointer() && can_be_null(&output.type_name, &field.name))
+                .map(|field| {
+                    let is_closed = format_ident!("{}", method.fn_name.replace("_constants", "_is_closed"));
+                    let field = field.as_ident();
+                    quote! {
+                        // SAFETY: the object is live, and C has filled the value.
+                        unsafe {
+                            if #is_closed(self.get_inner()) {
+                                (*value.as_mut_ptr()).#field = std::ptr::null_mut();
+                            }
                         }
                     }
-                }
-            });
+                });
             additional_methods.push(quote! {
                 #[inline]
                 #(#method_docs)*
@@ -3038,7 +2324,7 @@ impl CWrapper {
                     if code < 0 {
                         return Err(#failure(code));
                     }
-                    #ended
+                    #(#closed)*
                     Ok(#class::from_resource(#output_storage))
                 }
             });
@@ -3055,7 +2341,7 @@ impl CWrapper {
         method_docs: &Vec<TokenStream>,
         additional_methods: &mut Vec<TokenStream>,
     ) {
-        if method.arguments.len() == 3 && uses_self && !GROWING_TEXT_FNS.contains(&method.fn_name.as_str()) {
+        if method.arguments.len() == 3 && uses_self && !method.has(FnFact::CutsText) {
             let method_docs = method_docs.clone();
             let into_method = format_ident!("{}_into", fn_name);
             if method.arguments[1].is_mut_c_string() && method.arguments[2].is_usize() {
@@ -3135,7 +2421,7 @@ impl CWrapper {
         handlers: &[CHandler],
         ref_getters: &mut Vec<TokenStream>,
     ) -> Vec<TokenStream> {
-        if PRIVATE_STRUCTS.contains(&self.type_name.as_str()) {
+        if self.has(TypeFact::PrivateFields) {
             return vec![];
         }
         self.fields
@@ -3143,7 +2429,7 @@ impl CWrapper {
             .filter(|arg| {
                 !arg.name.starts_with("_")
                     && !self.methods.iter().any(|m| m.struct_method_name.as_str() == arg.name)
-                    && !has_idle_strategy_api(&self.type_name, &arg.name)
+                    && !self.is_idle_strategy_api(&arg.name)
                     // A hand-written method of the same name reads the field better
                     && !self.skipped_methods.contains(&arg.name)
             })
@@ -3207,7 +2493,8 @@ impl CWrapper {
                     return_type = quote! { #ty };
                     converter = quote! { #ty::from(unsafe { self.get_inner_ref() }.#fn_name) };
                 }
-                if NULLABLE_NUMBERS.contains(&(self.type_name.as_str(), field_name.as_str())) {
+                let nullable = can_be_null(&self.type_name, field_name);
+                if nullable && !arg.is_any_pointer() {
                     return_type = quote! { Option<#return_type> };
                     converter = quote! {
                         (unsafe { self.get_inner_ref() }.#fn_name != AERON_NULL_VALUE).then(|| #converter)
@@ -3228,6 +2515,7 @@ impl CWrapper {
                     converter = quote! { self.#with_name(<[u8]>::to_vec) };
                     // C keeps the buffer and the byte count in step and writes a NUL after the bytes.
                     text_variants = crate::string_views::bytes_variants(
+                        self,
                         &fn_name,
                         quote! {{
                             let value = &*self.get_inner();
@@ -3261,7 +2549,7 @@ impl CWrapper {
                             .with_owned_strings()
                             .handle_c_to_rs_return(quote! { unsafe { self.get_inner_ref() }.#fn_name }, true)
                     };
-                    if crate::string_views::has_owned_field(&self.type_name) && (!length_paired || uses_method) {
+                    if !length_paired || uses_method {
                         let text = if uses_method {
                             let getter = format_ident!("{getter}");
                             quote! { self.#getter() }
@@ -3269,12 +2557,9 @@ impl CWrapper {
                             quote! { native_text_from_ptr((*self.get_inner()).#fn_name) }
                         };
                         // A field and get_<field> share the same with_<field> spelling.
-                        let shared_closure = method_getter.is_some_and(|method| {
-                            crate::string_views::supports_scoped_method(&self.type_name, method)
-                                && !self.skipped_methods.contains(&method.struct_method_name)
-                        });
-                        text_variants =
-                            crate::string_views::getter_variants(&self.type_name, &fn_name, &[], text, shared_closure);
+                        let shared_closure = method_getter
+                            .is_some_and(|method| !self.skipped_methods.contains(&method.struct_method_name));
+                        text_variants = crate::string_views::getter_variants(self, &fn_name, &[], text, shared_closure);
                     }
                 }
                 let (field_unsafety, field_safety_docs) = match return_type.to_string().as_str() {
@@ -3296,14 +2581,11 @@ impl CWrapper {
                     ),
                     _ => (quote! {}, quote! {}),
                 };
-                let fn_name = if (unchecked_text_field || bytes_field.is_some())
-                    && crate::string_views::has_owned_field(&self.type_name)
-                {
+                let fn_name = if unchecked_text_field || bytes_field.is_some() {
                     format_ident!("{}_owned", fn_name)
                 } else {
                     fn_name
                 };
-                let nullable = NULLABLE_FIELDS.contains(&(self.type_name.as_str(), field_name.as_str()));
                 if let Some(lent) = rt.pointee_wrapper().filter(|child| {
                     lent_to_conductor_callbacks(child, handlers) && self.filled_by_lent_handle(cwrappers, handlers)
                 }) {
@@ -3358,9 +2640,9 @@ impl CWrapper {
 
     fn zeroed_requires_initialisation(&self, wrappers: &BTreeMap<String, CWrapper>) -> bool {
         !self.zeroed_is_valid(wrappers)
-            && !self.is_output_slot()
+            && !self.has(TypeFact::OutputSlot)
             && !self.zeroed_is_plain_data()
-            && !ZEROED_EMPTY_TYPES.contains(&self.type_name.as_str())
+            && !self.has(TypeFact::EmptyIsValid)
     }
 
     fn zeroed_constructors(&self, wrappers: &BTreeMap<String, CWrapper>, internal: bool) -> TokenStream {
@@ -3429,23 +2711,18 @@ impl CWrapper {
     /// Generate the constructor for the struct
     fn generate_constructor(&self, wrappers: &BTreeMap<String, CWrapper>) -> Vec<TokenStream> {
         let native_type = format_ident!("{}", self.type_name);
-        let constructors = self
+        let methods = self
             .methods
             .iter()
             .filter(|m| m.arguments.iter().any(|arg| arg.is_double_mut_pointer()))
+            .collect_vec();
+        let constructors = methods
+            .iter()
+            .copied()
             .map(|method| {
                 let init_fn = format_ident!("{}", method.fn_name);
-                // A failed `aeron_init` leaves a stale mapping in the context, so the client goes
-                // through the function that clears it
-                let init_call = if method.fn_name == "aeron_init" {
-                    quote! { crate::init_client }
-                } else {
-                    quote! { #init_fn }
-                };
-                let log_build = matches!(
-                    method.fn_name.as_str(),
-                    "aeron_context_init" | "aeron_archive_context_init" | "aeron_driver_context_init"
-                ).then(|| quote! { crate::log_build(); });
+                // A program creates a context before anything else of Aeron
+                let log_build = family::is_context(&self.type_name).then(|| quote! { crate::log_build(); });
 
                 // `_add_destination` and `_remove_destination[_by_id]` are constructor-style
                 // (double-mut-pointer output) with no C close counterpart. Each is a standalone
@@ -3511,24 +2788,12 @@ impl CWrapper {
                         .map(|arg| { let copy = format_ident!("{}_copy", arg.name);
                             quote! { result.inner.add_handle_dependency(#copy); }
                         }).collect();
-                    let freeze_context = if ["aeron_t", "aeron_driver_t"].contains(&self.type_name.as_str()) {
-                        quote! { let __context_use = context.inner.as_owned().ok_or_else(|| AeronCError::with_message(-1, "client requires an owned context"))?.reserve_context()?; }
-                    } else { quote! {} };
-
-
-                    let setup_context = (self.type_name == "aeron_context_t").then(|| quote! {
-                        result.inner.add_dependency(ResourceRef::new(LatestError::new()));
-                        result.set_error_handler::<NoHandler>(None)?;
+                    // A driver keeps its context, so the context serves only one of them
+                    let keeps_context = self.has(TypeFact::RunsThreads) && method.arguments.len() > 1;
+                    let freeze_context = keeps_context.then(|| quote! {
+                        let __context_use = context.inner.as_owned().ok_or_else(|| AeronCError::with_message(-1, "client requires an owned context"))?.reserve_context()?;
                     });
-                    // `Aeron::last_error` reads the recorder here, without going through the context
-                    let share_error = (self.type_name == "aeron_t").then(|| quote! {
-                        if let Some(latest) = context_copy.inner.get_dependency::<ResourceRef<LatestError>>() {
-                            result.inner.add_dependency(latest);
-                        }
-                    });
-                    let commit_context = if self.type_name == "aeron_t" { quote! {
-                        __context_use.commit();
-                    } } else if self.type_name == "aeron_driver_t" { quote! { __context_use.commit(); } } else { quote! {} };
+                    let commit_context = keeps_context.then(|| quote! { __context_use.commit(); });
                     // Parent ownership lives in ManagedCResource's dependencies. Keeping
                     // another parent wrapper here duplicates ownership and enlarges views.
 
@@ -3598,9 +2863,7 @@ impl CWrapper {
                     };
 
                     let mut method_docs: Vec<TokenStream> = get_docs(&method.docs, wrappers, Some(&new_args), true);
-                    if let Some(caveat) = caveat_doc(&method.fn_name) {
-                        method_docs.push(caveat);
-                    }
+                    method_docs.extend(undocumented(method));
 
                     // The C struct created here stores every callback/clientd pair it is
                     // given, so clone each
@@ -3641,18 +2904,6 @@ impl CWrapper {
                     // client frees the async struct itself once its poll completes
                     let cleanup_tokens = if method.fn_name.contains("_destination") {
                         quote! { None }
-                    } else if method.fn_name == "aeron_archive_proxy_create" {
-                        quote! { Some(Box::new(|ctx_field| unsafe {
-                            // Rust owns the publication separately. Native delete also
-                            // closes it unless we detach it before deleting the proxy.
-                            (**ctx_field).exclusive_publication = std::ptr::null_mut();
-                            aeron_archive_proxy_delete(*ctx_field)
-                        })) }
-                    } else if method.fn_name == "aeron_archive_replay_merge_init" {
-                        // `close_replay_merge` is in `aeron_custom_archive.rs`
-                        quote! { Some(Box::new(move |ctx_field| unsafe {
-                            close_replay_merge(*ctx_field, aeron_archive)
-                        })) }
                     } else {
                         quote! {
                             Some(Box::new(move |ctx_field| unsafe {
@@ -3682,7 +2933,7 @@ impl CWrapper {
                                         let log_args = #init_log_expr_tokens;
                                         log::info!("{}({})", stringify!(#init_fn), log_args);
                                     }
-                                    #init_call(#(#init_args),*)
+                                    #init_fn(#(#init_args),*)
                                 },
                                 #cleanup_tokens,
                                 false,
@@ -3692,10 +2943,8 @@ impl CWrapper {
                             let result = Self {
                                 inner: CResource::new(ResourceRef::new(resource_constructor)).into(),
                             };
-                            #share_error
                             #(#parent_deps)*
                             #(#handler_deps)*
-                            #setup_context
                             Ok(result)
                         }
                     }
@@ -3828,7 +3077,12 @@ impl CWrapper {
                 vec![zeroed_impl]
             }
         } else {
-            constructors
+            let hand_written = |method: &Method| self.replaced_functions.contains(&method.fn_name);
+            let generated = constructors.into_iter().zip(methods);
+            generated
+                .filter(|(_, method)| !hand_written(method))
+                .map(|(tokens, _)| tokens)
+                .collect()
         }
     }
 
@@ -3966,7 +3220,7 @@ impl CWrapper {
             });
         }
 
-        if self.has_default_method() && (self.zeroed_is_valid(wrappers) || self.is_output_slot()) {
+        if self.has_default_method() && (self.zeroed_is_valid(wrappers) || self.has(TypeFact::OutputSlot)) {
             tests.push(quote! {
                 #[test]
                 #[file_serial(global)]
@@ -3994,14 +3248,15 @@ impl CWrapper {
 }
 
 #[cfg(test)]
+mod safety_tests;
+
+#[cfg(test)]
 mod pointer_storage_tests {
     use super::*;
 
     #[test]
     fn only_rust_owned_values_cache_their_pointer() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
-        let bindings = crate::parse_bindings(&path);
+        let bindings = crate::test_bindings::client();
         assert!(bindings.wrappers["aeron_buffer_claim_t"].caches_owned_value_pointer());
         for name in [
             "aeron_context_t",
@@ -4430,9 +3685,9 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
         })
         .collect();
 
-    let unwind = UNWIND_HANDLER_TYPES.contains(&handler.type_name.as_str());
+    let unwind = handler.has(TypeFact::PanicsThrough);
     // A send takes its supplier as a closure only, so it gets one trampoline and no `Handler` form
-    let supplier = handler.type_name == "aeron_reserved_value_supplier_t";
+    let supplier = handler.supplies_value();
     let per_message = unwind || supplier;
     let converted_args: Vec<TokenStream> = handler
         .args
@@ -4459,7 +3714,7 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
                 Some(return_type.handle_c_to_rs_callback_arg(
                     quote! {#arg_name},
                     &bindings.handlers,
-                    nullable_callback_arg(handler, arg),
+                    can_be_null(&handler.type_name, &arg.name),
                 ))
             }
         })
@@ -4472,7 +3727,8 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
         .filter(|arg| arg.name != closure.name)
         .filter_map(|arg| {
             let return_type = ReturnType::new(arg, &bindings.wrappers);
-            let type_name = return_type.get_callback_arg_type(&bindings.handlers, nullable_callback_arg(handler, arg));
+            let nullable = can_be_null(&handler.type_name, &arg.name);
+            let type_name = return_type.get_callback_arg_type(&bindings.handlers, nullable);
             (!type_name.is_empty()).then(|| (arg.as_ident(), type_name))
         })
         .unzip();
@@ -4511,7 +3767,7 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
     // Trampolines per handler, picked by arg_classifier:
     // - plain name: logs a panic and carries on (callbacks retained by C, e.g. on the conductor thread)
     // - `_catch`: stores the panic for the Rust wrapper to raise once C returns
-    // - `_unwind` (UNWIND_HANDLER_TYPES only): a plain call that lets the panic through at no cost
+    // - `_unwind` (`TypeFact::PanicsThrough` only): a plain call that lets the panic through at no cost
     // Both catching kinds return `fallback` to C after a panic
     let abi = if unwind {
         quote! { "C-unwind" }
@@ -4519,12 +3775,17 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
         quote! { "C" }
     };
     let return_type_str = closure_return_type.to_token_stream().to_string();
+    // An action enum has a value that makes C deliver the message again
+    let abort = bindings
+        .enums
+        .iter()
+        .filter(|item| item.name.rsplit_once('_').map(|(name, _)| name) == return_type_str.strip_suffix("_t"))
+        .flat_map(|item| &item.variants)
+        .find(|variant| variant.ends_with("_ABORT"))
+        .map(|variant| format_ident!("{variant}"));
     let fallback = match return_type_str.as_str() {
+        _ if abort.is_some() => quote! { #closure_return_type::#abort },
         "()" => quote! { () },
-        "aeron_controlled_fragment_handler_action_t" => {
-            quote! { aeron_controlled_fragment_handler_action_t::AERON_ACTION_ABORT }
-        }
-        "aeron_rb_read_action_t" => quote! { aeron_rb_read_action_t::AERON_RB_ABORT },
         s if s.starts_with("* mut") => quote! { std::ptr::null_mut() },
         s if s.starts_with("* const") => quote! { std::ptr::null() },
         // ints and bools; a new enum return type fails to compile here and needs its own arm
@@ -4535,34 +3796,21 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
         Log,
         Catch,
         Unwind,
-        Record,
     }
     let trampoline = |name: &Ident, bound: TokenStream, call: TokenStream, on_panic: OnPanic| {
         let once = name.to_string().contains("for_once_closure") || name.to_string().contains("for_borrowed_handler");
-        let shared = matches!(on_panic, OnPanic::Record);
-        let policy_generic = if once || shared {
+        let policy_generic = if once {
             quote! {}
         } else {
             quote! { , P: CallbackPolicy }
         };
-        let (callback_access, access_doc) = if once || shared {
-            // The context retains its Arc through aeron_close. Unlike a stack
-            // callback, this address is only ever borrowed through a shared reference.
-            let (mutable, target) = if shared {
-                (quote! {}, quote! { ClientErrorHandler<F> })
-            } else {
-                (quote! { mut }, quote! { F })
-            };
+        let (callback_access, access_doc) = if once {
             (
-                quote! { let closure = unsafe { & #mutable *(#closure_name as *mut #target) }; },
-                if shared {
-                    quote! { #[doc = "Shared client error recorder retained by the context."] }
-                } else {
-                    quote! {
-                        /// Borrowed callback: `clientd` is the caller's `&mut F` for this call only.
-                        /// No `lock()`, `RefCell`, mutex or reference count. `poll`, `poll_fragments`
-                        /// and other `_fn` methods use this form
-                    }
+                quote! { let closure = unsafe { &mut *(#closure_name as *mut F) }; },
+                quote! {
+                    /// Borrowed callback: `clientd` is the caller's `&mut F` for this call only.
+                    /// No `lock()`, `RefCell`, mutex or reference count. `poll`, `poll_fragments`
+                    /// and other `_fn` methods use this form
                 },
             )
         } else {
@@ -4576,36 +3824,18 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
             )
         };
         // Inside the catch body, so a null `clientd` is logged instead of aborting the process
-        let callback_access = if shared {
-            callback_access
-        } else {
-            quote! {
-                #[cfg(debug_assertions)]
-                if #closure_name.is_null() {
-                    panic!("closure should not be null")
-                }
-                #callback_access
+        let callback_access = quote! {
+            #[cfg(debug_assertions)]
+            if #closure_name.is_null() {
+                panic!("closure should not be null")
             }
+            #callback_access
         };
         let body = match on_panic {
             OnPanic::Log => quote! { log_panic(stringify!(#name), #fallback, || { #callback_access #call }) },
             OnPanic::Catch => quote! { catch_panic(#fallback, || { #callback_access #call }) },
-            OnPanic::Unwind | OnPanic::Record => quote! { #callback_access #call },
+            OnPanic::Unwind => quote! { #callback_access #call },
         };
-        let trace = (!shared).then(|| {
-            quote! {
-                    #[cfg(feature = "extra-logging")]
-                    {
-                        log::debug!("calling {}", stringify!(#name));
-                    }
-                    #[cfg(feature = "log-c-bindings")]
-                    log::debug!(
-                        "{}({}\n)",
-                        stringify!(#name),
-                        [#(#arg_names_for_logging),*].join(", ")
-                    );
-            }
-        });
         quote! {
             #[allow(dead_code)]
             #(#doc_comments)*
@@ -4615,7 +3845,16 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
                 #(#args),*
             ) -> #closure_return_type
             {
-                #trace
+                #[cfg(feature = "extra-logging")]
+                {
+                    log::debug!("calling {}", stringify!(#name));
+                }
+                #[cfg(feature = "log-c-bindings")]
+                log::debug!(
+                    "{}({}\n)",
+                    stringify!(#name),
+                    [#(#arg_names_for_logging),*].join(", ")
+                );
                 #body
             }
         }
@@ -4631,14 +3870,6 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
             handle_bound.clone(),
             handle_call.clone(),
             OnPanic::Log,
-        ));
-    }
-    if handler.type_name == "aeron_error_handler_t" {
-        trampolines.push(trampoline(
-            &format_ident!("{}_shared", fn_name),
-            handle_bound.clone(),
-            quote! { closure.report(#(#converted_args),*) },
-            OnPanic::Record,
         ));
     }
     let mut kinds = Vec::new();
@@ -4669,10 +3900,7 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
 
     // Lets a poll wrapper raise a panic its handler caught one level down (the fragment
     // assemblers catch their delegate's panic), at no cost to handlers that leave it false
-    let native_poll_callback = if matches!(
-        handler.type_name.as_str(),
-        "aeron_fragment_handler_t" | "aeron_controlled_fragment_handler_t"
-    ) {
+    let native_poll_callback = if family::is_fragment_handler(&handler.type_name) {
         let native_type = format_ident!("{}", handler.type_name);
         quote! {
             #[doc(hidden)]
@@ -4697,12 +3925,12 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
 
     // The same callback trait serves the Archive. Only the client conductor
     // needs nonblocking dispatch through shared handlers.
-    let client_error = handler.type_name == "aeron_error_handler_t";
+    let client_error = handler.reports_errors();
     let client_dispatch = client_error.then(|| {
         quote! {
             #[doc(hidden)]
             fn on_client_error(&mut self, code: i32, message: &str) {
-                self.handle_aeron_error_handler(code, message);
+                self.#handle_method_name(code, message);
             }
         }
     });
@@ -4805,7 +4033,7 @@ fn is_callback_only(type_name: &str, wrappers: &BTreeMap<String, CWrapper>, hand
 /// An opaque native object, reachable only through handles, that C passes to a retained
 /// callback, which runs later on the conductor thread while the object's owning handle may be
 /// in use on another thread. Shared handles are safe there; any other such handle may only use
-/// [`CONDUCTOR_THREAD_SAFE_FNS`] when borrowed. Plain structs passed to callbacks are data
+/// [`FnFact::ConductorSafe`] functions when borrowed. Plain structs passed to callbacks are data
 /// for the call, with no owning handle elsewhere
 fn lent_to_conductor_callbacks(wrapper: &CWrapper, handlers: &[CHandler]) -> bool {
     let type_name = wrapper.type_name.as_str();
@@ -4951,6 +4179,8 @@ fn generate_debug_fields(
             .iter()
             .any(|word| wrapper.type_name.contains(word) || name.contains(word))
     };
+    // The text is that of the last response, which any other call can replace
+    let polls = wrapper.methods.iter().any(|method| method.struct_method_name == "poll");
     for field in &wrapper.fields {
         let text = field.is_c_string_any();
         let value = !field.is_any_pointer()
@@ -4962,8 +4192,8 @@ fn generate_debug_fields(
             && let Some(getter) = getters.get(name)
         {
             result.push(quote! { .field(#name, &#getter) });
-        } else if wrapper.type_name == "ifaddrs"
-            // The interface name keeps its place in Debug now that `ifa_name` is the unsafe getter.
+        } else if text
+            && !polls
             && let Some(getter) = getters.get(&format!("{name}_owned"))
         {
             result.push(quote! { .field(#name, &#getter) });
@@ -4996,13 +4226,27 @@ fn generate_debug_fields(
     result
 }
 
+fn is_driver_public(name: &str, client: &CBinding) -> bool {
+    !family::is_aeron(name) || client.wrappers.contains_key(name) || type_has(name, TypeFact::DriverPublic)
+}
+
+/// Marks the types that the media driver runs: its agents, the proxies that queue commands to them,
+/// and the endpoints, publications, images, buffers and strategies. Their C functions free, store
+/// across threads or trust what they are given as the driver's own threads built it (a proxy keeps
+/// borrowed pointers, `on_free_log_buffer` frees its command's, `on_add_send_destination` reads past
+/// its command, a zeroed endpoint has no transport), so every method that calls one is `unsafe`
+pub(crate) fn mark_driver_internals(driver: &mut CBinding, client: &CBinding) {
+    for wrapper in driver.wrappers.values_mut() {
+        wrapper.driver_internal = !is_driver_public(&wrapper.type_name, client);
+    }
+}
+
 /// Generate the driver against the same target's client. The driver headers also include the
 /// implementation of the agents, their queues and their callbacks. Only the public surface
 /// and the client need callable wrappers. Keep the full type graph for ownership analysis.
 pub fn generate_driver_wrappers(driver: &mut CBinding, client: &CBinding, filter: fn(&str) -> bool) -> TokenStream {
-    let public = |name: &str| {
-        !name.starts_with("aeron_") || client.wrappers.contains_key(name) || DRIVER_PUBLIC_TYPES.contains(&name)
-    };
+    let public = |name: &str| is_driver_public(name, client);
+    mark_driver_internals(driver, client);
     // Some internal calls attach to a client type by their first argument. They
     // still require e.g. a live conductor and must not become client methods.
     let internal: BTreeSet<_> = driver.wrappers.keys().filter(|name| !public(name)).cloned().collect();
@@ -5015,7 +4259,7 @@ pub fn generate_driver_wrappers(driver: &mut CBinding, client: &CBinding, filter
                 .chain([&m.return_type])
                 .any(|arg| internal.contains(arg.base_type()))
         });
-        let private = PRIVATE_STRUCTS.contains(&wrapper.type_name.as_str());
+        let private = wrapper.has(TypeFact::PrivateFields);
         for arg in wrapper
             .fields
             .iter()
@@ -5136,8 +4380,6 @@ pub(crate) fn generate_wrapper(
             "The pointer must be non-null for storage in `NonNull`. This opaque view never dereferences it."
         } else if handle_is_consumed_by_poll(&wrapper.type_name) {
             "Supply a non-null, aligned pointer to a live request and stop using every alias when polling consumes it. Prefer the owning request returned by the asynchronous operation."
-        } else if wrapper.type_name == "aeron_header_t" {
-            "Supply the header that Aeron passed to a fragment handler, and use it only until that handler returns. The getters read its frame without a check."
         } else {
             "Supply a non-null, aligned pointer to a live object and keep it and its parents alive for every use, since the wrapper borrows the allocation. Prefer the owning handle's `as_ref` for a bounded borrow."
         };
@@ -5233,9 +4475,7 @@ pub(crate) fn generate_wrapper(
     };
     let convenience_methods = crate::convenience::generate(wrapper, wrappers, constants);
 
-    let async_impls = if wrapper.type_name.starts_with("aeron_async_")
-        || wrapper.type_name.starts_with("aeron_archive_async_")
-    {
+    let async_impls = if family::is_async_request(&wrapper.type_name) {
         let new_method = wrapper.methods.iter().find(|m| m.fn_name == wrapper.without_name);
 
         if let Some(new_method) = new_method {
@@ -5321,15 +4561,6 @@ pub(crate) fn generate_wrapper(
             let (async_init_args, async_new_args, where_clause_async, inputs) = arguments(new_method);
             let async_log_expr_tokens = CWrapper::generate_arg_logging(&new_method.arguments, &async_init_args);
             let client_var = client_arg.as_ident();
-            let callback_snapshot = handle_is_archive_context(&client_class.type_name).then(|| {
-                quote! { result.inner.copy_dependencies_from(&#client_var.inner); }
-            });
-
-            let archive_context_check = if handle_is_archive_context(&client_class.type_name) {
-                quote! { let _client = ctx.retained_aeron()?; }
-            } else {
-                quote! {}
-            };
             let registration_client = if handle_is_archive_context(&client_class.type_name) {
                 quote! { &self.retained_aeron()? }
             } else {
@@ -5366,6 +4597,10 @@ pub(crate) fn generate_wrapper(
                     /// Start an archive connection on the client set with `set_aeron`, and call `poll`
                     /// on the result until it has the archive. After a reconnect, set the new client
                     /// first.
+                    ///
+                    /// Cost: it waits for one round trip to the media driver, at most for the driver
+                    /// timeout. A client from [`AeronContext::with_idle_strategy`] with a shorter sleep
+                    /// makes it faster.
                     ///
                     /// Aeron copies this context's handler pointers during this call, so replacing
                     /// a handler afterwards does not affect this connection.
@@ -5425,12 +4660,23 @@ pub(crate) fn generate_wrapper(
                     #async_class_name::poll,
                 )
             };
+            let answers = if handle_is_archive_context(&client_class.type_name) {
+                "the Archive answers"
+            } else {
+                "the media driver answers"
+            };
+            let blocks =
+                |asynchronous: &str| blocks_doc(answers, &format!("[`Self::{asynchronous}`] and poll the result"));
+            let plain_blocks = blocks(&client_type_method_name.to_string());
             let plain_blocking_registration = if has_handlers {
                 let with_handlers = format_ident!("{}_with_handlers", client_type_method_name_without_async);
+                let handlers_block = blocks(&format!("{client_type_method_name}_with_handlers"));
                 let with_handlers_doc = format!(
                     " [`Self::{client_type_method_name_without_async}`] with image callbacks: pass `Handlers::NONE` for one you do not need. They run on the client conductor thread, once per image event."
                 );
                 quote! {
+                    #[doc = #plain_blocks]
+                    ///
                     /// Wait for registration using exponential backoff, with no image
                     /// callbacks. Submission, retries and polling share one timeout.
                     /// Invoker clients run their conductor on this thread between attempts.
@@ -5442,6 +4688,8 @@ pub(crate) fn generate_wrapper(
                         self.#with_handlers(#(#plain_calls,)* timeout)
                     }
 
+                    #[doc = #handlers_block]
+                    ///
                     #[doc = #with_handlers_doc]
                     #[inline]
                     pub fn #with_handlers #where_clause_async(
@@ -5452,6 +4700,8 @@ pub(crate) fn generate_wrapper(
                 }
             } else {
                 quote! {
+                    #[doc = #plain_blocks]
+                    ///
                     /// Wait for registration using exponential backoff. Submission,
                     /// retries and polling share one timeout. Invoker clients run
                     /// their conductor on this thread between attempts.
@@ -5498,23 +4748,7 @@ pub(crate) fn generate_wrapper(
                 .iter()
                 .find(|m| m.fn_name == cancel_method_name)
                 .map(|method| (method, &client_var));
-            // An unpolled `aeron_archive_async_connect_t` is freed by `aeron_archive_async_connect_delete`,
-            // which Aeron 1.54.4 declares only in an internal header, so it is declared here (the
-            // cleanup never passes null). The `_cancel` lookup above does not find it: it needs an
-            // `Aeron` client argument and calls `cancel(client, async)`, while archive connect takes
-            // a context. Aeron 1.55 makes `aeron_archive_async_connect_close` public: use it then.
-            let async_new_cleanup_tokens = if type_name.to_string() == "aeron_archive_async_connect_t" {
-                quote! {
-                    Some(Box::new(|ptr| unsafe {
-                        unsafe extern "C" {
-                            fn aeron_archive_async_connect_delete(
-                                async_: *mut aeron_archive_async_connect_t,
-                            ) -> ::std::os::raw::c_int;
-                        }
-                        aeron_archive_async_connect_delete(*ptr)
-                    }))
-                }
-            } else if let Some((_, client)) = &cancel {
+            let async_new_cleanup_tokens = if let Some((_, client)) = &cancel {
                 quote! { Some(Self::cancel_cleanup(#client)) }
             } else {
                 quote! { None }
@@ -5522,7 +4756,7 @@ pub(crate) fn generate_wrapper(
             // Only poll() may consume a registration. It also transfers parents
             // and invalidates every alias of the native async allocation.
             let main_constructor_visibility = quote! { pub(crate) };
-            let transfer_dependencies = if main.type_name == "aeron_archive_t" {
+            let transfer_dependencies = if handle_is_archive_context(&client_class.type_name) {
                 quote! { result.inner.take_dependencies_from(&self.inner); }
             } else {
                 quote! { result.inner.copy_dependencies_from(&self.inner); }
@@ -5560,6 +4794,37 @@ pub(crate) fn generate_wrapper(
                 quote! {}
             };
 
+            let async_constructor = (!wrapper.replaced_functions.contains(&new_method.fn_name)).then(|| {
+                quote! {
+                    #[inline]
+                    pub(crate) fn new #where_clause_async (#(#async_new_args),*) -> Result<Self, AeronCError> {
+                        let resource_async = ManagedCResource::<#type_name>::new(
+                            move |ctx_field| unsafe {
+                                #[cfg(feature = "log-c-bindings")]
+                                {
+                                    let log_args = #async_log_expr_tokens;
+                                    log::info!("{}({})", stringify!(#new_method_name), log_args);
+                                }
+                                #new_method_name(#(#async_init_args),*)
+                            },
+                            #async_new_cleanup_tokens,
+                            false,
+                        )?;
+                        let result = Self {
+                            inner: CResource::new(ResourceRef::new(resource_async)).into(),
+                        };
+                        result.inner.add_handle_dependency(#client_var);
+                        // Retained callbacks (e.g. image lifecycle handlers) are stored by
+                        // the C client; the dependency clones below are propagated to the
+                        // final resource when poll() succeeds, keeping them alive until it
+                        // closes.
+                        #(#async_handler_deps)*
+                        Ok(result)
+                    }
+                }
+            });
+
+            let poll_blocks = blocks_doc("the operation finishes", "[`Self::poll`]");
             quote! {
             impl #main_class_name {
                 #[inline]
@@ -5588,33 +4853,7 @@ pub(crate) fn generate_wrapper(
             }
 
             impl #async_class_name {
-                #[inline]
-                pub(crate) fn new #where_clause_async (#(#async_new_args),*) -> Result<Self, AeronCError> {
-                    #archive_context_check
-                    let resource_async = ManagedCResource::<#type_name>::new(
-                        move |ctx_field| unsafe {
-                            #[cfg(feature = "log-c-bindings")]
-                            {
-                                let log_args = #async_log_expr_tokens;
-                                log::info!("{}({})", stringify!(#new_method_name), log_args);
-                            }
-                            #new_method_name(#(#async_init_args),*)
-                        },
-                        #async_new_cleanup_tokens,
-                        false,
-                    )?;
-                    let result = Self {
-                        inner: CResource::new(ResourceRef::new(resource_async)).into(),
-                    };
-                    result.inner.add_handle_dependency(#client_var);
-                    #callback_snapshot
-                    // Retained callbacks (e.g. image lifecycle handlers) are stored by
-                    // the C client; the dependency clones below are propagated to the
-                    // final resource when poll() succeeds, keeping them alive until it
-                    // closes.
-                    #(#async_handler_deps)*
-                    Ok(result)
-                }
+                #async_constructor
 
                 /// Check once whether the operation finished: the result, or `None` while it is
                 /// pending. Poll it from one place at a time, because the last poll frees the C
@@ -5654,6 +4893,8 @@ pub(crate) fn generate_wrapper(
 
                 #cancel_method_impl
 
+                #[doc = #poll_blocks]
+                ///
                 /// Wait with exponential backoff, driving an invoker conductor
                 /// when needed. It polls at least once, also with a zero timeout.
                 /// A local timeout leaves the poller pending.
@@ -5685,7 +4926,7 @@ pub(crate) fn generate_wrapper(
     let mut additional_impls = vec![];
 
     if let Some(close_method) = wrapper.get_close_method() {
-        let close_deferred_if_shared = wrapper.type_name == "aeron_t" || wrapper.type_name == "aeron_archive_t";
+        let close_deferred_if_shared = wrapper.has(TypeFact::OwnsChildren);
         let skip_generated_close =
             wrapper.methods.iter().any(|m| m.fn_name.contains("_init")) && !close_deferred_if_shared;
         if !skip_generated_close {
@@ -5802,18 +5043,6 @@ pub(crate) fn generate_wrapper(
                     }
                 });
             }
-
-            // Generate additional methods for specific types
-            if wrapper.type_name == "aeron_counter_t" {
-                additional_impls.push(quote! {
-                    impl #class_name {
-                        #[inline]
-                        pub fn addr_atomic(&self) -> &std::sync::atomic::AtomicI64 {
-                            unsafe { std::sync::atomic::AtomicI64::from_ptr(self.addr()) }
-                        }
-                    }
-                });
-            }
         }
     }
 
@@ -5907,7 +5136,7 @@ pub(crate) fn generate_wrapper(
             }
         };
 
-        let default_value = if wrapper.zeroed_is_valid(wrappers) || wrapper.is_output_slot() {
+        let default_value = if wrapper.zeroed_is_valid(wrappers) || wrapper.has(TypeFact::OutputSlot) {
             quote! {
                 impl Default for #class_name<CResource<#type_name>> {
                     fn default() -> Self {
@@ -5971,7 +5200,7 @@ pub(crate) fn generate_wrapper(
     };
 
     // A live object's native threads may be writing it while a by-value copy reads it
-    let copy_out_impl = if wrapper.opaque || wrapper.runs_native_threads() {
+    let copy_out_impl = if wrapper.opaque || wrapper.has(TypeFact::RunsThreads) {
         quote! {}
     } else {
         quote! {
@@ -6002,35 +5231,6 @@ pub(crate) fn generate_wrapper(
             /// reading (a use-after-free in Aeron C), so this form omits them
             pub type #lent_name<'a> = #class_name<Lent<'a, #type_name>>;
         }
-    } else {
-        quote! {}
-    };
-
-    let lifecycle_helpers = if handle_is_archive_context(&wrapper.type_name) {
-        quote! {
-        /// Require a Rust-owned client before C can copy this context. Otherwise C
-        /// can create and later free a client still referenced by the original context.
-        pub(crate) fn retained_aeron(&self) -> Result<Aeron, AeronCError> {
-            let pointer = unsafe { aeron_archive_context_get_aeron(self.get_inner()) };
-            let client = self
-                .inner
-                .get_handle_dependency_matching::<Aeron>(pointer)
-                .ok_or_else(|| {
-                    AeronCError::with_message(
-                        -1,
-                        "set a Rust-owned Aeron client on the archive context before connecting",
-                    )
-                })?;
-            if self.get_owns_aeron_client() {
-                return Err(AeronCError::with_message(
-                    -1,
-                    "archive context must not own the native client",
-                ));
-            }
-            Ok(client)
-        }
-
-            }
     } else {
         quote! {}
     };
@@ -6130,7 +5330,6 @@ pub(crate) fn generate_wrapper(
         impl<S: ResourceStorage<#type_name>> #class_name<S> {
             #(#fields)*
             #(#methods)*
-            #lifecycle_helpers
 
             #borrow_method
 
@@ -6195,46 +5394,13 @@ pub(crate) fn generate_wrapper(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn api_methods(bindings: &CBinding, native: &str) -> BTreeMap<String, syn::ImplItemFn> {
-        let generated = generate_rust_code(
-            &bindings.wrappers[native],
-            &bindings.wrappers,
-            false,
-            false,
-            true,
-            &bindings.handlers,
-            &bindings.constants,
-        );
-        syn::parse2::<syn::File>(generated)
-            .unwrap()
-            .items
-            .into_iter()
-            .filter_map(|item| match item {
-                Item::Impl(item) => Some(item.items),
-                _ => None,
-            })
-            .flatten()
-            .filter_map(|item| match item {
-                ImplItem::Fn(item) => Some((item.sig.ident.to_string(), item)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn assert_safe(methods: &BTreeMap<String, syn::ImplItemFn>, name: &str, safe: bool) {
-        let method = methods
-            .get(name)
-            .unwrap_or_else(|| panic!("missing {name}; generated {:?}", methods.keys().collect_vec()));
-        assert_eq!(matches!(method.sig.safety, syn::Safety::Default), safe, "{name}");
-    }
+    use crate::c_facts::types_with;
+    use crate::test_bindings::{all, archive, client, declared, directory, driver, methods, wrapper};
 
     #[test]
     fn client_return_contracts_distinguish_signed_data_from_failures() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
-        let bindings = crate::parse_bindings(&path);
-        let contracts = bindings
+        let client = client();
+        let contracts = client
             .wrappers
             .values()
             .flat_map(|wrapper| &wrapper.methods)
@@ -6258,156 +5424,27 @@ mod tests {
         ] {
             assert_eq!(contracts.get(name), Some(&contract), "{name}");
         }
-    }
-
-    #[test]
-    fn native_value_apis_resolve_scalar_aliases_and_enums() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/media_driver.rs");
-        let bindings = crate::parse_bindings(&path);
-        for native in [
-            "in_addr",
-            "sockaddr",
-            "timespec",
-            "aeron_frame_header_t",
-            "aeron_status_message_header_t",
-            "aeron_driver_uri_subscription_params_t",
-            "aeron_retransmit_action_t",
+        for (arguments, contract) in [
+            ("name: *const c_char", NativeReturn::NullableId),
+            ("name: *const c_char, address: *mut i64", NativeReturn::Status),
         ] {
-            let methods = api_methods(&bindings, native);
-            for name in [
-                "new",
-                "clone_struct",
-                "from_native",
-                "new_zeroed_on_heap",
-                "new_zeroed_on_stack",
-            ] {
-                assert_safe(&methods, name, true);
-            }
-            assert_safe(&methods, "from_ptr", false);
-        }
-        for native in ["aeron_clock_cache_t", "aeron_cnc_metadata_t"] {
-            let methods = api_methods(&bindings, native);
-            assert_safe(&methods, "new_zeroed_on_stack", true);
-            assert_safe(&methods, "from_native", true);
-        }
-        let methods = api_methods(&bindings, "aeron_uri_t");
-        assert_safe(&methods, "from_native", false);
-        assert_safe(&methods, "new_zeroed_on_stack", true);
-    }
-
-    #[test]
-    fn empty_records_are_distinct_from_live_native_state() {
-        let [client, archive, driver] = all_bindings();
-        for (bindings, native, empty) in [
-            (&client, "aeron_uri_t", true),
-            (&client, "aeron_uri_params_t", true),
-            (&client, "aeron_mapped_file_t", true),
-            (&client, "aeron_mapped_raw_log_t", true),
-            (&client, "aeron_idle_strategy_t", true),
-            (&driver, "ifaddrs", true),
-            (&client, "aeron_uri_string_builder_t", false),
-            (&client, "aeron_header_t", false),
-            (&archive, "aeron_archive_replication_params_t", false),
-            (&driver, "aeron_duty_cycle_tracker_t", false),
-        ] {
-            let methods = api_methods(bindings, native);
-            assert_safe(&methods, "new_zeroed_on_heap", empty);
-            assert_safe(&methods, "new_zeroed_on_stack", empty);
-        }
-        assert_safe(&api_methods(&client, "aeron_idle_strategy_t"), "from_native", true);
-    }
-
-    /// C null-checks every callback of these records before calling it
-    #[test]
-    fn zeroed_archive_callback_records_are_safe() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/archive.rs");
-        let bindings = crate::parse_bindings(&path);
-        for native in [
-            "aeron_archive_credentials_supplier_t",
-            "aeron_archive_persistent_subscription_listener_t",
-        ] {
-            let methods = api_methods(&bindings, native);
-            assert_safe(&methods, "new_zeroed_on_heap", true);
-            assert_safe(&methods, "new_zeroed_on_stack", true);
+            let bindings = declared(&format!(
+                "pub struct aeron_thing_stct {{ _unused: [u8; 0usize] }}
+                pub type aeron_thing_t = aeron_thing_stct;
+                extern \"C\" {{ pub fn aeron_thing_find(thing: *mut aeron_thing_t, {arguments}) -> c_int; }}"
+            ));
+            let method = &bindings.wrappers["aeron_thing_t"].methods[0];
+            assert_eq!(method.native_return(), contract, "{arguments}");
         }
     }
 
     #[test]
     fn temp_dir_docs_say_rust_frees_the_text() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
-        let bindings = crate::parse_bindings(&path);
-        let wrapper = bindings
-            .wrappers
-            .values()
-            .find(|wrapper| wrapper.methods.iter().any(|method| method.fn_name == "aeron_temp_dir"))
-            .expect("a wrapper owns aeron_temp_dir");
-        let docs = api_methods(&bindings, &wrapper.type_name)["temp_dir"]
-            .to_token_stream()
-            .to_string();
+        let methods = crate::string_views::tests::hand_written_methods("Aeron");
+        let temp_dir = methods.iter().find(|method| method.sig.ident == "temp_dir");
+        let docs = temp_dir.to_token_stream().to_string();
         assert!(!docs.contains("freed by the user"), "{docs}");
         assert!(docs.contains("Rust frees"), "{docs}");
-    }
-
-    #[test]
-    fn invalid_enum_zero_has_no_zeroed_constructor() {
-        let source = syn::parse_file("enum E { A = 1 } type Alias = E; struct value_t { tag: Alias }").unwrap();
-        let wrapper = CWrapper {
-            class_name: "Value".into(),
-            type_name: "value_t".into(),
-            native_type: "value_t".into(),
-            fields: vec![arg("tag", "Alias")],
-            native_types: std::sync::Arc::new(crate::NativeTypeMetadata::from_items(&source.items)),
-            ..Default::default()
-        };
-        let bindings = CBinding {
-            wrappers: BTreeMap::from([("value_t".into(), wrapper)]),
-            ..Default::default()
-        };
-        let methods = api_methods(&bindings, "value_t");
-        assert_safe(&methods, "new", true);
-        assert_safe(&methods, "from_native", true);
-        assert!(!methods.contains_key("new_zeroed_on_heap"));
-        assert!(!methods.contains_key("new_zeroed_on_stack"));
-    }
-
-    #[test]
-    fn native_pointer_contracts_distinguish_ignored_inputs_and_live_resources() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/media_driver.rs");
-        let bindings = crate::parse_bindings(&path);
-        let idle = api_methods(&bindings, "aeron_idle_strategy_t");
-        for name in ["yielding_idle", "busy_spinning_idle", "noop_idle"] {
-            assert_safe(&idle, name, true);
-        }
-        for name in ["sleeping_idle", "backoff_idle"] {
-            assert_safe(&idle, name, false);
-        }
-        let driver = api_methods(&bindings, "aeron_driver_t");
-        for name in [
-            "termination_validator_default_allow",
-            "termination_validator_default_deny",
-        ] {
-            assert_safe(&driver, name, true);
-        }
-        let manager = api_methods(&bindings, "aeron_counters_manager_t");
-        // Not a raw lifecycle call, but the manager is a driver internal: `free` reallocates the
-        // free list the conductor owns
-        assert_safe(&manager, "free", false);
-        assert_safe(&manager, "init", false);
-        assert_safe(&manager, "aeron_network_publication_close", false);
-        let conductor = api_methods(&bindings, "aeron_driver_conductor_t");
-        assert_safe(&conductor, "on_client_close", false);
-        let context = api_methods(
-            &crate::parse_bindings(
-                &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../tools/regen/bindings/aarch64-apple-darwin/archive.rs"),
-            ),
-            "aeron_archive_persistent_subscription_context_t",
-        );
-        assert_safe(&context, "set_state_counter", false);
     }
 
     #[test]
@@ -6464,209 +5501,89 @@ mod tests {
         assert!(!wrapper.borrows_native_storage(&wrappers));
     }
 
+    /// `Debug` ends up in logs, so it has no secrets. It does not call what can fail or copy, and
+    /// reads nothing that can be gone
     #[test]
-    fn uri_union_constructor_and_copy_require_unsafe() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
-        let bindings = crate::parse_bindings(&path);
-        let methods = api_methods(&bindings, "aeron_uri_t");
-        for name in ["new", "clone_struct"] {
-            assert_safe(&methods, name, false);
-            assert!(matches!(methods[name].vis, syn::Visibility::Public(_)));
-            assert!(methods[name].sig.generics.params.is_empty());
-        }
-    }
-
-    fn debug_impl(bindings: &CBinding, native: &str) -> Result<String, syn::Error> {
-        let generated = generate_rust_code(
-            &bindings.wrappers[native],
-            &bindings.wrappers,
-            false,
-            false,
-            true,
-            &bindings.handlers,
-            &bindings.constants,
+    fn debug_shows_what_is_safe_to_read() {
+        let secrets = declared(
+            "pub struct aeron_login_stct { pub user: *const c_char, pub password: *const c_char }
+            pub type aeron_login_t = aeron_login_stct;",
         );
-        let file = syn::parse2::<syn::File>(generated)?;
-        file.items
-            .iter()
-            .find_map(|item| {
-                let Item::Impl(item) = item else { return None };
-                let (path, _) = item.trait_.as_ref()?;
-                (path.segments.last()?.ident == "Debug").then(|| item.to_token_stream().to_string())
-            })
-            .ok_or_else(|| syn::Error::new(proc_macro2::Span::call_site(), format!("missing Debug for {native}")))
-    }
-
-    #[test]
-    fn debug_avoids_expired_storage_and_reads_text_within_the_call() -> syn::Result<()> {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
-        let bindings = crate::parse_bindings(&path);
-        for (name, present, absent) in [
-            ("aeron_async_add_publication_t", None, "self . get_"),
-            ("aeron_uri_param_t", Some("self . key ()"), "unsafe"),
+        let (client, archive) = (client(), archive());
+        let redacted: &[&str] = &["<redacted>"];
+        let cases: &[(&CBinding, &str, &[&str], &[&str])] = &[
+            (&secrets, "aeron_login_t", redacted, &["self . password"]),
             (
-                "aeron_context_t",
-                Some("aeron_context_get_dir (self . get_inner ())"),
-                "get_dir_owned",
+                &archive,
+                "aeron_archive_encoded_credentials_t",
+                redacted,
+                &["self . data ()"],
             ),
-        ] {
-            let debug = debug_impl(&bindings, name)?;
-            if let Some(present) = present {
-                assert!(debug.contains(present), "{name}: {debug}");
-            }
-            assert!(!debug.contains(absent), "{name}: {debug}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn debug_redacts_secret_text() -> syn::Result<()> {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/archive.rs");
-        let bindings = crate::parse_bindings(&path);
-        for (native, secret) in [
-            ("aeron_archive_encoded_credentials_t", "data"),
-            ("aeron_archive_control_response_poller_t", "encoded_challenge_buffer"),
-        ] {
-            let debug = debug_impl(&bindings, native)?;
-            assert!(!debug.contains(&format!("self . {secret} ()")), "{native}: {debug}");
-            assert!(debug.contains("<redacted>"), "{native}: {debug}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn debug_preserves_safe_fields_and_immutable_queries() -> syn::Result<()> {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
-        let bindings = crate::parse_bindings(&path);
-        for (native, expected) in [
-            ("aeron_frame_header_t", vec!["frame_length", "type_"]),
-            ("aeron_publication_t", vec!["get_constants", "channel"]),
-            ("aeron_subscription_t", vec!["get_constants"]),
-        ] {
-            let debug = debug_impl(&bindings, native)?;
-            for name in expected {
-                assert!(debug.contains(&format!("self . {name} ()")), "{native}: {debug}");
-            }
-            assert!(!debug.contains("_owned"), "{native}: {debug}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn driver_suppliers_require_unsafe() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/media_driver.rs");
-        let bindings = crate::parse_bindings(&path);
-        let generate = |native: &str| {
-            generate_rust_code(
-                &bindings.wrappers[native],
-                &bindings.wrappers,
-                false,
-                false,
-                true,
-                &bindings.handlers,
-                &bindings.constants,
-            )
-            .to_string()
-        };
-        let context = generate("aeron_driver_context_t");
-        for name in [
-            "set_unicast_flowcontrol_supplier",
-            "set_multicast_flowcontrol_supplier",
-            "set_congestioncontrol_supplier",
-            "set_name_resolver_supplier",
-        ] {
-            assert!(context.contains(&format!("pub unsafe fn {name}")), "{name}");
-        }
-        let driver = generate("aeron_driver_t");
-        assert!(!driver.contains("# [derive (Clone)] pub struct AeronDriver"));
-    }
-
-    /// The driver supplier rule leaves client and archive callback setters alone. C calls
-    /// `is_driver_active`'s `log_func` unchecked, so the wrapper refuses `None`; the one listed
-    /// unsafe is a table entry: C trusts the pointer a raw credentials supplier returns, which a
-    /// safe `extern "C" fn` can make up
-    #[test]
-    fn driver_supplier_safety_preserves_client_and_archive_callback_signatures() {
-        let cases: &[(&str, &str, &[&str])] = &[
-            ("client.rs", "aeron_t", &["set_fprintf_handler", "is_driver_active"]),
-            ("archive.rs", "aeron_t", &["set_fprintf_handler", "is_driver_active"]),
             (
-                "archive.rs",
-                "aeron_archive_context_t",
-                &["unsafe fn set_credentials_supplier"],
+                &archive,
+                "aeron_archive_control_response_poller_t",
+                redacted,
+                &["self . encoded_challenge_buffer ()"],
+            ),
+            // C frees a request once it completes
+            (&client, "aeron_async_add_publication_t", &[], &["self . get_"]),
+            (&client, "aeron_uri_param_t", &["self . key ()"], &["unsafe"]),
+            (
+                &client,
+                "aeron_context_t",
+                &["aeron_context_get_dir (self . get_inner ())"],
+                &["get_dir_owned"],
+            ),
+            (
+                &client,
+                "aeron_frame_header_t",
+                &["self . frame_length ()", "self . type_ ()"],
+                &["_owned"],
+            ),
+            (
+                &client,
+                "aeron_publication_t",
+                &["self . get_constants ()", "self . channel ()"],
+                &["_owned"],
+            ),
+            (
+                &client,
+                "aeron_subscription_t",
+                &["self . get_constants ()"],
+                &["_owned"],
             ),
         ];
-        for (file, native, methods) in cases {
-            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../tools/regen/bindings/aarch64-apple-darwin")
-                .join(file);
-            let bindings = crate::parse_bindings(&path);
-            let generated = generate_rust_code(
-                &bindings.wrappers[*native],
-                &bindings.wrappers,
-                false,
-                false,
-                true,
-                &bindings.handlers,
-                &bindings.constants,
-            )
-            .to_string();
-            for name in *methods {
-                let name = name
-                    .strip_prefix("unsafe fn ")
-                    .map_or(format!("pub fn {name}"), |n| format!("pub unsafe fn {n}"));
-                assert!(generated.contains(&name), "{file}: {name}");
+        for (bindings, native, present, absent) in cases {
+            let file = wrapper(bindings, native);
+            let debug = file.items.iter().find(|item| {
+                matches!(item, Item::Impl(item) if item.trait_.as_ref().is_some_and(|(path, _)| {
+                    path.segments.last().is_some_and(|segment| segment.ident == "Debug")
+                }))
+            });
+            let debug = debug.expect("a Debug impl").to_token_stream().to_string();
+            for text in *present {
+                assert!(debug.contains(text), "{native} without {text}: {debug}");
+            }
+            for text in *absent {
+                assert!(!debug.contains(text), "{native} with {text}: {debug}");
             }
         }
     }
 
     #[test]
-    fn raw_pointer_methods_and_closure_variants_require_unsafe() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
-        let bindings = crate::parse_bindings(&path);
-        let methods = api_methods(&bindings, "aeron_uri_t");
-        for name in ["parse_params", "parse_params_fn"] {
-            assert_safe(&methods, name, false);
-            assert!(matches!(methods[name].vis, syn::Visibility::Public(_)));
-            assert!(!methods[name].sig.generics.params.is_empty());
-        }
-    }
-
-    #[test]
-    fn claim_finishers_require_unsafe() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
-        let bindings = crate::parse_bindings(&path);
-        let claim = api_methods(&bindings, "aeron_buffer_claim_t");
-        for name in ["commit", "abort"] {
-            assert_safe(&claim, name, false);
-        }
-        for name in ["new_zeroed_on_heap", "new_zeroed_on_stack", "length", "frame_header"] {
-            assert_safe(&claim, name, true);
-        }
-    }
-
-    fn all_bindings() -> [CBinding; 3] {
-        ["client", "archive", "media_driver"].map(|file| {
-            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join(format!("../tools/regen/bindings/aarch64-apple-darwin/{file}.rs"));
-            crate::parse_bindings(&path)
-        })
+    fn the_driver_cannot_be_cloned() {
+        let driver = wrapper(&driver(), "aeron_driver_t").to_token_stream().to_string();
+        assert!(driver.contains("pub struct AeronDriver"));
+        assert!(!driver.contains("# [derive (Clone)] pub struct AeronDriver"));
     }
 
     /// A poll with a closure says what the closure receives: fragments, whole messages or a block
     #[test]
     fn closure_polls_are_named_after_what_the_closure_receives() {
         let mut found = BTreeSet::new();
-        for bindings in &all_bindings() {
+        for bindings in &all() {
             for native in bindings.wrappers.keys() {
-                for (name, method) in api_methods(bindings, native) {
+                for (name, method) in methods(bindings, native) {
                     let polls = name.contains("poll") || name.contains("peek");
                     // A closure form takes its callback by value, a `Handler` form by `&mut`
                     if polls && method.sig.to_token_stream().to_string().contains("mut handler :") {
@@ -6696,12 +5613,12 @@ mod tests {
     /// suppliers, a live buffer
     #[test]
     fn message_handlers_take_the_buffer_without_a_null_check() {
-        let [client, ..] = all_bindings();
+        let [client, ..] = all();
         let trampolines = |name: &str| {
             let mut handler = client.handlers.iter().find(|h| h.type_name == name).unwrap().clone();
             generate_handlers(&mut handler, &client).to_string()
         };
-        for name in UNWIND_HANDLER_TYPES {
+        for name in types_with(TypeFact::PanicsThrough) {
             assert!(!trampolines(name).contains("buffer . is_null ()"), "{name}");
         }
         assert!(!trampolines("aeron_reserved_value_supplier_t").contains("buffer . is_null ()"));
@@ -6717,7 +5634,8 @@ mod tests {
         let source = ["aeron_subscription.c", "aeron_image.c"]
             .map(|file| std::fs::read_to_string(format!("{dir}/{file}")).unwrap())
             .concat();
-        for name in NEVER_FAILING_FNS {
+        let never_failing = crate::c_facts::function_facts().filter(|(_, fact)| *fact == FnFact::NeverFails);
+        for (name, _) in never_failing {
             let start = ["int", "long"]
                 .iter()
                 .find_map(|result| source.find(&format!("\n{result} {name}(")))
@@ -6798,55 +5716,26 @@ mod tests {
             })
     }
 
-    /// The tables name types that exist, so a typo or a C rename cannot silently turn a
-    /// classification off
-    #[test]
-    fn safety_tables_name_real_types() {
-        let types = all_bindings();
-        for (name, reason) in OUTPUT_SLOT_TYPES.iter().chain(NATIVE_THREAD_TYPES) {
-            assert!(!reason.is_empty(), "{name}");
-            assert!(
-                types.iter().any(|bindings| bindings.wrappers.contains_key(*name)),
-                "{name} is in no bindings file"
-            );
-        }
-    }
-
-    /// A row for a C function that Aeron renamed or dropped does nothing, so it must go
-    #[test]
-    fn function_tables_name_real_functions() {
-        let all = all_bindings();
-        let functions: BTreeSet<_> = all
-            .iter()
-            .flat_map(|bindings| bindings.wrappers.values())
-            .flat_map(|wrapper| &wrapper.methods)
-            .map(|method| method.fn_name.as_str())
-            .collect();
-        for (name, _) in REPLACED_FNS {
-            assert!(functions.contains(name), "{name} is in no bindings file");
-        }
-    }
-
     /// A new output slot, a new native object with a `start` (such as `aeron_agent_start`'s
     /// owner), or a new context a starter takes is flagged until it is audited and listed. The
     /// detectors only find candidates, so the tables may list more than they flag
     #[test]
     fn candidates_found_by_the_old_rules_are_in_the_tables() {
         let mut thread_owners = 0;
-        for bindings in &all_bindings() {
+        for bindings in &all() {
             for wrapper in bindings.wrappers.values() {
                 if looks_like_output_slot(wrapper, &bindings.wrappers) {
                     assert!(
-                        wrapper.is_output_slot(),
-                        "{} looks like an output slot: audit it and add it to OUTPUT_SLOT_TYPES",
+                        wrapper.has(TypeFact::OutputSlot),
+                        "{} looks like an output slot: audit it and add it to c_facts.rs as an OutputSlot",
                         wrapper.type_name
                     );
                 }
                 if looks_like_native_thread_owner(wrapper, &bindings.wrappers) {
                     thread_owners += 1;
                     assert!(
-                        wrapper.runs_native_threads(),
-                        "{} starts native threads or is a starter's context: audit it and add it to NATIVE_THREAD_TYPES",
+                        wrapper.has(TypeFact::RunsThreads),
+                        "{} starts native threads or is a starter's context: audit it and add it to c_facts.rs with RunsThreads",
                         wrapper.type_name
                     );
                 }
@@ -6860,7 +5749,7 @@ mod tests {
     /// up as a table change in review
     #[test]
     fn only_the_buffer_claim_is_an_output_slot() {
-        for bindings in &all_bindings() {
+        for bindings in &all() {
             let slots = bindings
                 .wrappers
                 .values()
@@ -6875,7 +5764,7 @@ mod tests {
     /// context is created and read back as an enum. No method takes or returns its name
     #[test]
     fn contexts_have_no_idle_strategy_text() {
-        let [client, archive, driver] = all_bindings();
+        let [client, archive, driver] = all();
         for (bindings, native) in [
             (&client, "aeron_context_t"),
             (&archive, "aeron_context_t"),
@@ -6888,433 +5777,27 @@ mod tests {
                     .any(|method| method.fn_name.ends_with("_idle_strategy_init_args")),
                 "the C functions are in the bindings"
             );
-            let left: Vec<_> = api_methods(bindings, native)
+            let left: Vec<_> = methods(bindings, native)
                 .into_keys()
                 .filter(|name| name.contains("idle_strategy"))
                 .collect();
             assert!(left.is_empty(), "{native}: {left:?}");
         }
         // The Archive context takes a callback that it keeps alive, so its setter is safe
-        assert_safe(
-            &api_methods(&archive, "aeron_archive_context_t"),
-            "set_idle_strategy",
-            true,
-        );
-    }
-
-    /// The invoker setter takes responsibility for all subsequent calls and drops.
-    #[test]
-    fn conductor_thread_opt_in_requires_unsafe() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
-        let bindings = crate::parse_bindings(&path);
-        let context = api_methods(&bindings, "aeron_context_t");
-        assert_safe(&context, "set_use_conductor_agent_invoker", false);
-        let docs = context["set_use_conductor_agent_invoker"].to_token_stream().to_string();
-        assert_eq!(docs.matches("# Safety").count(), 1);
-        assert!(docs.contains("before `Aeron::new`"));
-        assert!(docs.contains("every client call"));
-        assert!(docs.contains("drop or close"));
-        assert!(docs.contains("thread that calls `main_do_work`"));
-        let client = api_methods(&bindings, "aeron_t");
-        // C refuses `main_do_work` outside agent-invoker mode. The worst a misplaced idle call
-        // does is wait for the wrong time, so both are safe and the docs state the rule
-        assert_safe(&client, "main_idle_strategy", true);
-        assert_safe(&client, "main_do_work", true);
-        assert!(
-            client["main_idle_strategy"]
-                .to_token_stream()
-                .to_string()
-                .contains("only in agent-invoker mode")
-        );
-    }
-
-    /// C walks the caller's buffer as counter records or loss report entries and trusts the
-    /// lengths it finds there
-    #[test]
-    fn buffer_walks_require_unsafe() {
-        let [_, _, driver] = all_bindings();
-        for (native, name) in [
-            ("aeron_counters_reader_t", "foreach_metadata"),
-            ("aeron_loss_reporter_t", "read"),
-        ] {
-            let methods = api_methods(&driver, native);
-            for name in [name.to_string(), format!("{name}_fn")] {
-                assert_safe(&methods, &name, false);
-                let docs = methods[&name].to_token_stream().to_string();
-                assert_eq!(docs.matches("# Safety").count(), 1, "{name}");
-                assert!(docs.contains("complete mapping"), "{name}");
-            }
-        }
-    }
-
-    /// A count beside a struct pointer means an array, and only the caller knows its length. The
-    /// one length that follows from a Rust type is the byte size of a single struct
-    #[test]
-    fn only_a_byte_size_is_derived_beside_a_struct_pointer() {
-        let mut counts = BTreeSet::new();
-        let mut sizes = 0;
-        for bindings in &all_bindings() {
-            for wrapper in bindings.wrappers.values() {
-                for method in &wrapper.methods {
-                    for pair in method.arguments.windows(2) {
-                        if !pair[0].is_any_pointer() || !bindings.wrappers.contains_key(pair[0].base_type()) {
-                            continue;
-                        }
-                        match derived_arg(&method.fn_name, &pair[1].name) {
-                            Some(value) if value.to_string().contains("size_of") => sizes += 1,
-                            Some(_) => {
-                                counts.insert(format!("{}({})", method.fn_name, pair[1].name));
-                            }
-                            None => {}
-                        }
-                    }
-                }
-            }
-        }
-        assert!(
-            counts.is_empty(),
-            "the wrapper fixes the length of an array: {counts:#?}"
-        );
-        assert!(sizes > 0, "no derived size was checked");
-    }
-
-    /// C takes an array of structs and its count, so the caller gives the count
-    #[test]
-    fn struct_array_calls_take_a_count_and_require_unsafe() {
-        let [client, _, driver] = all_bindings();
-        for (bindings, native, name, count, contract) in [
-            (&driver, "pollfd", "aeron_poll", "nfds", "nfds"),
-            (
-                &client,
-                "aeron_publication_t",
-                "local_sockaddrs",
-                "address_vec_len",
-                "iov_len",
-            ),
-            (
-                &client,
-                "aeron_exclusive_publication_t",
-                "local_sockaddrs",
-                "address_vec_len",
-                "iov_len",
-            ),
-            (
-                &client,
-                "aeron_subscription_t",
-                "local_sockaddrs",
-                "address_vec_len",
-                "iov_len",
-            ),
-            (
-                &client,
-                "aeron_counters_reader_t",
-                "aeron_local_sockaddr_find_addrs",
-                "address_vec_len",
-                "iov_len",
-            ),
-        ] {
-            let methods = api_methods(bindings, native);
-            assert_safe(&methods, name, false);
-            let signature = methods[name].sig.inputs.to_token_stream().to_string();
-            assert!(signature.contains(count), "{name}: {signature}");
-            let docs = methods[name].to_token_stream().to_string();
-            assert_eq!(docs.matches("# Safety").count(), 1, "{name}");
-            assert!(docs.contains(contract), "{name}: {docs}");
-        }
-    }
-
-    /// The wrapper fills in an argument whose only valid value follows from the Rust type, and
-    /// passes a diagnostic as text rather than as a printf format
-    #[test]
-    fn derived_arguments_leave_the_signature() {
-        let [client, _, driver] = all_bindings();
-        let arguments = |bindings: &CBinding, native: &str, name: &str| {
-            let methods = api_methods(bindings, native);
-            assert_safe(&methods, name, true);
-            methods[name].sig.inputs.to_token_stream().to_string()
-        };
-        assert_eq!(
-            arguments(&driver, "aeron_t", "socket_bind"),
-            "fd : aeron_socket_t , address : & Sockaddr"
-        );
-        for name in ["err_set", "err_append"] {
-            let signature = arguments(&client, "aeron_t", name);
-            assert!(signature.contains("message : & std :: ffi :: CStr"), "{signature}");
-        }
-    }
-
-    /// Every checked call drops the reasons its check covers, so only other reasons (raw
-    /// pointers, driver internals) can keep it `unsafe`, and each emitted form runs the check
-    #[test]
-    fn checked_calls_drop_the_reasons_they_check() {
-        let dir =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tools/regen/bindings/aarch64-apple-darwin");
-        let all = ["media_driver", "archive"].map(|file| crate::parse_bindings(&dir.join(format!("{file}.rs"))));
-        for (fn_name, condition, _) in CHECKED_FNS {
-            let mut wrapped = 0;
-            for bindings in &all {
-                for (native, wrapper) in &bindings.wrappers {
-                    for method in wrapper.methods.iter().filter(|method| method.fn_name == *fn_name) {
-                        let reasons = MethodUnsafety::new(native, method, &bindings.wrappers, &[], &BTreeSet::new()).0;
-                        assert!(
-                            !reasons.iter().any(|reason| matches!(
-                                reason,
-                                UnsafeReason::Variadic
-                                    | UnsafeReason::StructArray
-                                    | UnsafeReason::TrustedLength
-                                    | UnsafeReason::UncheckedBuffer(_)
-                            )),
-                            "{fn_name} on {native}: {reasons:?}"
-                        );
-                        wrapped += 1;
-                    }
-                }
-            }
-            assert!(wrapped > 0, "{fn_name} has no wrapper");
-            assert!(TokenStream::from_str(condition).is_ok(), "{fn_name}: {condition}");
-        }
-    }
-
-    fn unsafe_reasons(file: &str, native: &str, fn_name: &str) -> Vec<UnsafeReason> {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../tools/regen/bindings/aarch64-apple-darwin/{file}.rs"));
-        let bindings = crate::parse_bindings(&path);
-        let method = bindings.wrappers[native]
-            .methods
+        let archive_context = crate::string_views::tests::hand_written_methods("AeronArchiveContext");
+        let setter = archive_context
             .iter()
-            .find(|method| method.fn_name == fn_name)
-            .unwrap_or_else(|| panic!("missing {fn_name} on {native}"));
-        // No Rust arguments, so the raw pointer rule cannot hide the rule under test
-        MethodUnsafety::new(native, method, &bindings.wrappers, &[], &BTreeSet::new()).0
-    }
-
-    /// Every C call of the driver's internal objects is `unsafe`, such as the sender proxy's
-    /// `on_resolution_change`, the resource agent's `on_free_log_buffer` and the conductor's
-    /// `on_add_send_destination`, and each listed type is real and has calls
-    #[test]
-    fn driver_internal_calls_require_unsafe() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/media_driver.rs");
-        let bindings = crate::parse_bindings(&path);
-        for native in DRIVER_INTERNAL_TYPES {
-            let wrapper = bindings
-                .wrappers
-                .get(*native)
-                .unwrap_or_else(|| panic!("{native} missing"));
-            assert!(!wrapper.methods.is_empty(), "{native} has no calls");
-            for method in &wrapper.methods {
-                let reasons = MethodUnsafety::new(native, method, &bindings.wrappers, &[], &BTreeSet::new()).0;
-                assert!(
-                    reasons.contains(&UnsafeReason::DriverInternal),
-                    "{} on {native}: {reasons:?}",
-                    method.fn_name
-                );
-            }
-        }
-    }
-
-    /// Every type with calls that only the media driver's bindings wrap is classified, as the
-    /// driver's public API or as one of its internals, so a new driver type cannot stay safe
-    /// unreviewed
-    #[test]
-    fn driver_only_types_are_classified() {
-        let dir =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tools/regen/bindings/aarch64-apple-darwin");
-        let client = crate::parse_bindings(&dir.join("client.rs"));
-        let driver = crate::parse_bindings(&dir.join("media_driver.rs"));
-        let unclassified: Vec<_> = driver
-            .wrappers
-            .iter()
-            .filter(|(name, wrapper)| !wrapper.methods.is_empty() && !client.wrappers.contains_key(*name))
-            .map(|(name, _)| name.as_str())
-            .filter(|name| !DRIVER_INTERNAL_TYPES.contains(name) && !DRIVER_PUBLIC_TYPES.contains(name))
-            .collect();
-        assert!(unclassified.is_empty(), "unclassified driver types: {unclassified:?}");
-    }
-
-    /// Every wrapper of a table entry carries that entry's text, wherever the parser put it
-    #[test]
-    fn unchecked_buffer_calls_require_unsafe() {
-        let all: Vec<_> = ["media_driver", "archive"]
-            .map(|file| {
-                crate::parse_bindings(
-                    &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join(format!("../tools/regen/bindings/aarch64-apple-darwin/{file}.rs")),
-                )
-            })
-            .into_iter()
-            .collect();
-        for (fn_name, text) in UNCHECKED_BUFFER_FNS {
-            if CHECKED_FNS.iter().any(|(name, _, _)| name == fn_name) {
-                continue;
-            }
-            let mut wrapped = 0;
-            for bindings in &all {
-                for (native, wrapper) in &bindings.wrappers {
-                    for method in wrapper.methods.iter().filter(|method| method.fn_name == *fn_name) {
-                        let reasons = MethodUnsafety::new(native, method, &bindings.wrappers, &[], &BTreeSet::new()).0;
-                        assert!(
-                            reasons.contains(&UnsafeReason::UncheckedBuffer(text)),
-                            "{fn_name} on {native}: {reasons:?}"
-                        );
-                        wrapped += 1;
-                    }
-                }
-            }
-            assert!(wrapped > 0, "{fn_name} has no wrapper");
-        }
-    }
-
-    /// Rules that look at the C arguments, and the cases each must leave alone
-    #[test]
-    fn argument_shapes_set_their_unsafe_reason() {
-        for (file, native, fn_name, reason, applies) in [
-            ("client", "aeron_t", "aeron_fprintf", UnsafeReason::Variadic, true),
-            // The wrapper passes the message as the argument of `%s`
-            ("client", "aeron_t", "aeron_err_set", UnsafeReason::Variadic, false),
-            (
-                "client",
-                "aeron_publication_t",
-                "aeron_publication_offerv",
-                UnsafeReason::StructArray,
-                true,
-            ),
-            // The count follows the handle, and the claim is not an array
-            (
-                "client",
-                "aeron_publication_t",
-                "aeron_publication_try_claim",
-                UnsafeReason::StructArray,
-                false,
-            ),
-            // A prefix length is a bit count that the wrapper bounds
-            (
-                "media_driver",
-                "in_addr",
-                "aeron_ipv4_does_prefix_match",
-                UnsafeReason::StructArray,
-                false,
-            ),
-            (
-                "media_driver",
-                "aeron_counters_manager_t",
-                "aeron_counters_manager_update_label",
-                UnsafeReason::TrustedLength,
-                true,
-            ),
-            // A bare `length` beside a pointer: C copies `length` bytes from `value`
-            (
-                "media_driver",
-                "aeron_counters_manager_t",
-                "aeron_counters_manager_append_to_label",
-                UnsafeReason::TrustedLength,
-                true,
-            ),
-            // `length` is the NAK's range; the only pointer beside it is the callback's clientd
-            (
-                "media_driver",
-                "aeron_retransmit_handler_t",
-                "aeron_retransmit_handler_on_nak",
-                UnsafeReason::TrustedLength,
-                false,
-            ),
-            // The parser folds `buffer` and `buffer_len` into one slice
-            (
-                "client",
-                "aeron_uri_string_builder_t",
-                "aeron_uri_string_builder_sprint",
-                UnsafeReason::TrustedLength,
-                false,
-            ),
-            // Received frames: C reads their headers unchecked, and may write a timestamp
-            (
-                "media_driver",
-                "aeron_udp_destination_tracker_t",
-                "aeron_udp_destination_tracker_on_status_message",
-                UnsafeReason::ReceivedFrame,
-                true,
-            ),
-            (
-                "media_driver",
-                "aeron_publication_image_t",
-                "aeron_publication_image_insert_packet",
-                UnsafeReason::ReceivedFrame,
-                true,
-            ),
-            (
-                "media_driver",
-                "aeron_data_packet_dispatcher_t",
-                "aeron_data_packet_dispatcher_on_data",
-                UnsafeReason::ReceivedFrame,
-                true,
-            ),
-            // A text buffer beside an address is output, not a frame
-            (
-                "media_driver",
-                "aeron_t",
-                "aeron_format_source_identity",
-                UnsafeReason::ReceivedFrame,
-                false,
-            ),
-        ] {
-            let reasons = unsafe_reasons(file, native, fn_name);
-            assert_eq!(reasons.contains(&reason), applies, "{fn_name}: {reasons:?}");
-        }
-    }
-
-    /// The constants forwarders replace a hand-written `stream_id` and `registration_id`, so a
-    /// hand-written method of that name would silently suppress them again
-    #[test]
-    fn subscription_forwards_its_primitive_constants() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
-        let bindings = crate::parse_bindings(&path);
-        let subscription = api_methods(&bindings, "aeron_subscription_t");
-        for name in ["stream_id", "registration_id"] {
-            assert_safe(&subscription, name, true);
-        }
+            .find(|method| method.sig.ident == "set_idle_strategy");
+        assert!(setter.is_some_and(|method| matches!(method.sig.safety, syn::Safety::Default)));
     }
 
     /// C checks neither how the driver was started nor which thread runs its conductor, so the
     /// plain driver has no way to do either
     #[test]
     fn the_driver_gets_no_generated_start_or_main_loop() {
-        let [_, _, driver] = all_bindings();
-        let driver = api_methods(&driver, "aeron_driver_t");
+        let driver = methods(&driver(), "aeron_driver_t");
         for name in ["start", "main_do_work", "main_idle_strategy"] {
             assert!(!driver.contains_key(name), "{name}");
-        }
-    }
-
-    /// A renamed or removed entry would drop its docs or check without failing anything else
-    #[test]
-    fn conductor_thread_lists_name_real_functions() {
-        let all = ["media_driver", "archive"].map(|file| {
-            crate::parse_bindings(
-                &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join(format!("../tools/regen/bindings/aarch64-apple-darwin/{file}.rs")),
-            )
-        });
-        let functions: BTreeSet<_> = all
-            .iter()
-            .flat_map(|bindings| bindings.wrappers.values())
-            .flat_map(|wrapper| &wrapper.methods)
-            .map(|method| method.fn_name.as_str())
-            .collect();
-        for name in CAVEAT_FNS
-            .iter()
-            .chain(COST_FNS)
-            .map(|(name, _)| name)
-            .chain(IGNORED_NATIVE_POINTERS)
-            .chain(ADDRESS_OUTPUT_ARGS.iter().map(|(name, _)| name))
-            .chain(C_ALLOCATED_TEXT_FNS)
-            .chain(OS_ERROR_TEXT_FNS)
-            .chain(CHECKED_FNS.iter().map(|(name, _, _)| name))
-            .chain(UNCHECKED_BUFFER_FNS.iter().map(|(name, _)| name))
-            .chain(CONDUCTOR_THREAD_SAFE_FNS)
-        {
-            assert!(functions.contains(name), "{name}");
         }
     }
 
@@ -7322,30 +5805,24 @@ mod tests {
     /// setters at all
     #[test]
     fn retaining_callback_setters_need_the_owning_handle() {
-        let [client, archive, driver] = all_bindings();
+        let [client, archive, driver] = all();
         for (bindings, native, setter) in [
             (&client, "aeron_context_t", "set_error_handler"),
             (&client, "aeron_context_t", "set_on_new_publication"),
             (&archive, "aeron_archive_context_t", "set_error_handler"),
             (&driver, "aeron_driver_context_t", "set_driver_termination_hook"),
         ] {
-            let generated = generate_rust_code(
-                &bindings.wrappers[native],
-                &bindings.wrappers,
-                false,
-                false,
-                true,
-                &bindings.handlers,
-                &bindings.constants,
-            );
-            let owners = syn::parse2::<syn::File>(generated)
-                .unwrap()
+            // The client context's error handler setter is hand-written
+            let class = &bindings.wrappers[native].class_name;
+            let owners = wrapper(bindings, native)
                 .items
                 .into_iter()
+                .chain(syn::parse_file(crate::CUSTOM_AERON_CODE).unwrap().items)
                 .filter_map(|item| match item {
                     Item::Impl(item) => Some(item),
                     _ => None,
                 })
+                .filter(|item| matches!(&*item.self_ty, Type::Path(ty) if ty.path.segments[0].ident == class))
                 .filter(|item| {
                     item.items
                         .iter()
@@ -7357,27 +5834,9 @@ mod tests {
         }
     }
 
-    /// Every native `*_release` drops a reference that an owner or the driver took
-    #[test]
-    fn release_calls_require_unsafe() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/media_driver.rs");
-        let bindings = crate::parse_bindings(&path);
-        assert_safe(
-            &api_methods(&bindings, "aeron_publication_image_t"),
-            "receiver_release",
-            false,
-        );
-        assert_safe(&api_methods(&bindings, "aeron_image_t"), "release", false);
-        let subscription = api_methods(&bindings, "aeron_subscription_t");
-        assert_safe(&subscription, "image_retain", true);
-        assert_safe(&subscription, "image_release", false);
-    }
-
     #[test]
     fn driver_keeps_only_reachable_platform_records() -> Result<(), syn::Error> {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/x86_64-unknown-linux-gnu");
+        let dir = directory("x86_64-unknown-linux-gnu");
         let client = crate::parse_bindings(&dir.join("client.rs"));
         let mut driver = crate::parse_bindings(&dir.join("media_driver.rs"));
         let generated = generate_driver_wrappers(&mut driver, &client, |name| {
@@ -7401,122 +5860,15 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn addresses_can_be_copied_but_references_must_keep_their_owner() {
-        let [client, archive, driver] = all_bindings();
-        for (bindings, native) in [
-            (&client, "aeron_counters_reader_buffers_t"),
-            (&client, "aeron_mapped_file_t"),
-            (&archive, "aeron_mapped_file_t"),
-            (&driver, "aeron_mapped_file_t"),
-            (&driver, "aeron_position_t"),
-        ] {
-            let record = api_methods(bindings, native);
-            for name in ["new", "from_native", "clone_struct"] {
-                assert_safe(&record, name, true);
-            }
-            assert_safe(&record, "from_ptr", false);
-            assert_safe(&record, "get_inner_mut", false);
-            if native == "aeron_mapped_file_t" {
-                for name in [
-                    "aeron_map_new_file",
-                    "aeron_map_existing_file",
-                    "aeron_map_readonly_file",
-                ] {
-                    assert_safe(&record, name, true);
-                }
-                assert_safe(&record, "aeron_unmap", false);
-            }
-        }
-        let mapping = api_methods(&driver, "aeron_mapped_file_t");
-        assert_safe(&mapping, "aeron_is_driver_active_with_cnc", false);
-        // A socket iovec also stores a void pointer and a length, but sendmsg reads the data.
-        let iovec = api_methods(&driver, "iovec");
-        for name in ["new", "from_native", "clone_struct"] {
-            assert_safe(&iovec, name, false);
-        }
-        assert_safe(
-            &api_methods(&client, "aeron_counters_reader_t"),
-            "get_buffers_into",
-            true,
-        );
-        assert_safe(&api_methods(&client, "aeron_publication_t"), "constants", false);
-        assert_safe(&api_methods(&client, "aeron_t"), "msync", true);
-        let constants = api_methods(&client, "aeron_subscription_constants_t");
-        assert_safe(&constants, "new", true);
-        assert_safe(&constants, "from_native", false);
-        assert_safe(&constants, "clone_struct", false);
-        for native in ["aeron_iovec_t", "aeron_mapped_buffer_t", "aeron_uri_param_t"] {
-            let record = api_methods(&client, native);
-            assert_safe(&record, "from_native", false);
-            assert_safe(&record, "clone_struct", false);
-        }
-    }
-
-    #[test]
-    fn pointer_contracts_describe_what_c_reads_and_writes() {
-        let [client, archive, driver] = all_bindings();
-        let aeron = api_methods(&client, "aeron_t");
-        let uri = api_methods(&client, "aeron_uri_t");
-        let params = api_methods(&client, "aeron_uri_params_t");
-        let net = api_methods(&driver, "aeron_t");
-        let context = api_methods(&archive, "aeron_archive_persistent_subscription_context_t");
-        for (methods, name, contract) in [
-            (&uri, "parse_decimal", "`value` must point to writable"),
-            (
-                &aeron,
-                "thread_get_affinity",
-                "`cpu_affinity` must point to a writable byte",
-            ),
-            (&aeron, "res_header_entry_length", "`remaining` readable bytes"),
-            (&params, "aeron_uri_get_ats", "`uri_ats_status` must point to writable"),
-            (&params, "aeron_uri_find_param_value", "full parameter array"),
-            (&net, "getsockopt", "`optlen`"),
-            (&net, "find_interface", "`if_index`"),
-            (&net, "find_unicast_interface", "`interface_index`"),
-            (&net, "find_interface", "out-of-order delimiters"),
-            (&aeron, "fprintf", "writable C stream"),
-            (&aeron, "fprintf", "no conversions except"),
-            (&context, "set_listener", "`listener` must point to"),
-            (&context, "set_listener", "through subscription close"),
-            (&aeron, "free", "Free it exactly once"),
-        ] {
-            assert_safe(methods, name, false);
-            let docs = methods[name].to_token_stream().to_string();
-            assert_eq!(docs.matches(contract).count(), 1, "{name}: {docs}");
-        }
-    }
-
-    #[test]
-    fn each_unsafe_method_has_one_safety_section() {
-        let [client, archive, driver] = all_bindings();
-        for (bindings, native, name) in [
-            (&client, "aeron_t", "fprintf"),
-            (&client, "aeron_buffer_claim_t", "abort"),
-            (&client, "aeron_publication_t", "offerv_fn"),
-            (
-                &archive,
-                "aeron_archive_persistent_subscription_context_t",
-                "set_listener",
-            ),
-            (&driver, "aeron_t", "find_interface"),
-        ] {
-            let methods = api_methods(bindings, native);
-            assert_safe(&methods, name, false);
-            let docs = methods[name].to_token_stream().to_string();
-            assert_eq!(docs.matches("# Safety").count(), 1, "{name}");
-        }
-    }
-
     /// The structs that Aeron keeps private get no field getters, and a renamed one fails here
     #[test]
     fn private_structs_have_no_field_getters() {
-        let [_, archive, driver] = all_bindings();
-        for native in PRIVATE_STRUCTS {
+        let (archive, driver) = (archive(), driver());
+        for native in types_with(TypeFact::PrivateFields) {
             let bindings = if native.contains("archive") { &archive } else { &driver };
-            let wrapper = &bindings.wrappers[*native];
+            let wrapper = &bindings.wrappers[native];
             assert!(!wrapper.fields.is_empty(), "{native}");
-            let methods = api_methods(bindings, native);
+            let methods = methods(bindings, native);
             for field in &wrapper.fields {
                 let is_c_function = wrapper.methods.iter().any(|m| m.struct_method_name == field.name);
                 assert!(
@@ -7531,57 +5883,38 @@ mod tests {
     /// Each row names a real function or field, so a rename in Aeron fails here
     #[test]
     fn nullable_and_typed_rows_name_real_items() {
-        let [_, archive, driver] = all_bindings();
-        for function in UNDOCUMENTED_NULLABLE_FNS {
-            let methods = driver.wrappers.values().flat_map(|wrapper| &wrapper.methods);
-            assert!(
-                methods
-                    .into_iter()
-                    .any(|method| method.fn_name == *function && method.docs.is_empty()),
-                "{function}"
-            );
+        let archive = archive();
+        for wrapper in archive.wrappers.values() {
+            for method in wrapper.methods.iter().filter(|method| method.null_output().is_some()) {
+                let output = &methods(&archive, &wrapper.type_name)[&method.struct_method_name]
+                    .sig
+                    .output;
+                assert!(
+                    output.to_token_stream().to_string().contains("Result < Option <"),
+                    "{}",
+                    method.fn_name
+                );
+            }
         }
-        for function in SILENT_PARSE_FNS {
-            let mut methods = driver.wrappers.values().flat_map(|wrapper| &wrapper.methods);
-            assert!(methods.any(|method| method.fn_name == *function), "{function}");
-        }
-        for (native, field) in NULLABLE_NUMBERS {
-            let getter = &api_methods(&archive, native)[*field].sig.output;
-            assert!(
-                getter.to_token_stream().to_string().starts_with("-> Option <"),
-                "{native}.{field}"
-            );
-        }
-        for (native, field) in NULLABLE_FIELDS {
-            let getter = &api_methods(&archive, native)[*field].sig.output;
-            // The conductor thread can hold the image that fills its constants, so they lend the handle
-            let output = if *native == "aeron_image_constants_t" {
-                "-> Option < AeronSubscription < Lent <"
-            } else {
-                "-> Option < Ref <"
+        for (native, fact) in crate::c_facts::type_facts() {
+            let TypeFact::CanBeNull(field) = fact else { continue };
+            // An argument of a callback
+            let Some(wrapper) = archive.wrappers.get(native) else {
+                continue;
             };
+            let Some(member) = wrapper.fields.iter().find(|member| member.name == field) else {
+                panic!("{native} has no {field}");
+            };
+            let output = match member.is_any_pointer() {
+                // The conductor thread can hold the image that fills its constants, so they lend the handle
+                true if native == "aeron_image_constants_t" => "-> Option < AeronSubscription < Lent <",
+                true => "-> Option < Ref <",
+                false => "-> Option <",
+            };
+            let getter = &methods(&archive, native)[field].sig.output;
             assert!(
                 getter.to_token_stream().to_string().starts_with(output),
                 "{native}.{field}"
-            );
-        }
-        for function in NULLABLE_GETTERS {
-            let methods = archive.wrappers.values().flat_map(|wrapper| &wrapper.methods);
-            assert!(
-                methods.into_iter().any(|method| method.fn_name == *function),
-                "{function}"
-            );
-        }
-        for (function, _) in NULLABLE_OUTPUTS {
-            let native = archive.wrappers.values().find_map(|wrapper| {
-                let method = wrapper.methods.iter().find(|method| method.fn_name == *function)?;
-                Some((&wrapper.type_name, &method.struct_method_name))
-            });
-            let (native, name) = native.unwrap_or_else(|| panic!("{function} has no wrapper"));
-            let output = &api_methods(&archive, native)[name.as_str()].sig.output;
-            assert!(
-                output.to_token_stream().to_string().contains("Result < Option <"),
-                "{function}"
             );
         }
         for typed in crate::arg_classifier::TYPED_VALUES {
@@ -7622,17 +5955,14 @@ mod tests {
     /// the owner may consume. A new lent type needs its methods checked against Aeron C
     #[test]
     fn lent_handles_consume_only_through_their_owner() {
-        for file in ["client", "archive", "media_driver"] {
-            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join(format!("../tools/regen/bindings/aarch64-apple-darwin/{file}.rs"));
-            let bindings = crate::parse_bindings(&path);
+        for bindings in all() {
             let lent = bindings
                 .wrappers
                 .values()
                 .filter(|wrapper| lent_to_conductor_callbacks(wrapper, &bindings.handlers))
                 .map(|wrapper| wrapper.type_name.as_str())
                 .collect_vec();
-            assert_eq!(lent, ["aeron_image_t", "aeron_subscription_t"], "{file}");
+            assert_eq!(lent, ["aeron_image_t", "aeron_subscription_t"]);
             assert_eq!(
                 owner_thread_methods(&bindings, "aeron_subscription_t"),
                 [
@@ -7646,13 +5976,12 @@ mod tests {
                     "poll_fragments",
                 ]
                 .map(String::from)
-                .into(),
-                "{file}"
+                .into()
             );
             let image = owner_thread_methods(&bindings, "aeron_image_t");
             // `reject` is hand-written, and the doctest `lent_image_cannot_reject` covers it
             assert!(image.contains("poll"), "{image:?}");
-            let shared = api_methods(&bindings, "aeron_image_t");
+            let shared = methods(&bindings, "aeron_image_t");
             for name in [
                 "get_constants",
                 "position",
@@ -7662,54 +5991,34 @@ mod tests {
             ] {
                 assert!(!image.contains(name) && shared.contains_key(name), "{name}");
             }
-            assert_safe(&shared, "release", false);
         }
     }
 
     /// These objects' threads change them while they run, so nothing copies one out
     #[test]
     fn only_clients_and_drivers_run_native_threads() {
-        for (file, expected) in [
-            ("client.rs", vec!["aeron_context_t", "aeron_t"]),
-            ("archive.rs", vec!["aeron_context_t", "aeron_t"]),
+        for (bindings, expected) in [
+            (client(), vec!["aeron_context_t", "aeron_t"]),
+            (archive(), vec!["aeron_context_t", "aeron_t"]),
             (
-                "media_driver.rs",
+                driver(),
                 vec!["aeron_context_t", "aeron_driver_context_t", "aeron_driver_t", "aeron_t"],
             ),
         ] {
-            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../tools/regen/bindings/aarch64-apple-darwin")
-                .join(file);
-            let bindings = crate::parse_bindings(&path);
             let running = bindings
                 .wrappers
                 .values()
-                .filter(|wrapper| wrapper.runs_native_threads())
+                .filter(|wrapper| wrapper.has(TypeFact::RunsThreads))
                 .map(|wrapper| wrapper.type_name.as_str())
                 .collect_vec();
-            assert_eq!(running, expected, "{file}");
+            assert_eq!(running, expected);
         }
-        // values that C neither allocates nor runs keep their safe copies
-        let [_, _, driver] = all_bindings();
-        assert_safe(&api_methods(&driver, "aeron_header_values_t"), "frame", true);
     }
 
     #[test]
     fn archive_ownership_transfers_are_not_generated_as_borrowed_getters() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/archive.rs");
-        let bindings = crate::parse_bindings(&path);
-        let generated = generate_rust_code(
-            &bindings.wrappers["aeron_archive_t"],
-            &bindings.wrappers,
-            false,
-            false,
-            true,
-            &bindings.handlers,
-            &bindings.constants,
-        )
-        .to_string();
-        assert!(!generated.contains("fn get_and_own_"));
+        let mut generated = methods(&archive(), "aeron_archive_t").into_keys();
+        assert!(!generated.any(|name| name.starts_with("get_and_own_")));
     }
 
     /// Every (buffer, length) slice pair passes `len() as _`, so the call type-checks whether

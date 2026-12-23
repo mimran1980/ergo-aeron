@@ -593,7 +593,84 @@ impl<F: AeronErrorHandlerCallback> ClientErrorHandler<F> {
     }
 }
 
+/// The error handler to be called when an error occurs.
+///
+/// Shared client error recorder retained by the context.
+#[allow(dead_code)]
+unsafe extern "C" fn aeron_error_handler_t_callback_shared<F: AeronErrorHandlerCallback>(
+    clientd: *mut std::ffi::c_void,
+    errcode: std::ffi::c_int,
+    message: *const std::ffi::c_char,
+) {
+    // SAFETY: the context retains the recorder through `aeron_close`, and nothing borrows it mutably.
+    let recorder = unsafe { &*clientd.cast::<ClientErrorHandler<F>>() };
+    // SAFETY: C keeps the message live for this call.
+    recorder.report(errcode, &unsafe { native_text::decoded_text(message, None) });
+}
+
 impl AeronContext {
+    /// Create a `AeronContext` struct and initialize with default values.
+    #[doc(alias = "aeron_context_init")]
+    #[inline]
+    pub fn new() -> Result<Self, AeronCError> {
+        crate::log_build();
+        #[cfg(feature = "log-c-bindings")]
+        log::info!("aeron_context_init()");
+        let resource = ManagedCResource::<aeron_context_t>::new(
+            // SAFETY: C writes the new context to the pointer.
+            |context| unsafe { aeron_context_init(context) },
+            // SAFETY: this runs once, for a live context.
+            Some(Box::new(|context| unsafe { aeron_context_close(*context) })),
+            false,
+        )?;
+        let context = Self { inner: CResource::new(ResourceRef::new(resource)) };
+        // Its client shares this record, for `Aeron::last_error`
+        context.inner.add_dependency(ResourceRef::new(LatestError::new()));
+        context.set_error_handler::<NoHandler>(None)?;
+        Ok(context)
+    }
+
+    /// Call this before `Aeron::new`, which copies the handler. That client
+    /// never calls a handler set later. If a later handler captures a clone of
+    /// that client, neither is ever freed.
+    ///
+    /// The client records the error first. None restores the recorder alone.
+    /// The conductor skips user dispatch if the returned handler is locked.
+    /// Keep callbacks nonblocking and free of allocations and logging.
+    /// This handle keeps the callback alive until C cleanup finishes. Borrowed handles cannot, so
+    /// they do not have this method.
+    /// Dropping the handler does not unregister the callback.
+    /// Returns the [`SharedHandler`] so you can access its state. You can pass a closure with a
+    /// matching signature.
+    #[inline]
+    pub fn set_error_handler<AeronErrorHandlerHandlerImpl: AeronErrorHandlerCallback + Send + 'static>(
+        &self,
+        handler: Option<AeronErrorHandlerHandlerImpl>,
+    ) -> Result<Option<SharedHandler<AeronErrorHandlerHandlerImpl>>, AeronCError> {
+        let owner = self.inner.owner();
+        let latest = owner
+            .get_dependency::<ResourceRef<LatestError>>()
+            .ok_or_else(|| AeronCError::with_message(-1, "missing client error storage"))?;
+        let handler = handler.map(SharedHandler::new_shared);
+        let recorder = ResourceRef::new(ClientErrorHandler { latest, user: handler.clone() });
+        // SAFETY: the context is live and keeps the recorder, whose type matches the callback.
+        let result = unsafe {
+            aeron_context_set_error_handler(
+                self.get_inner(),
+                Some(aeron_error_handler_t_callback_shared::<AeronErrorHandlerHandlerImpl>),
+                ResourceRef::as_ptr(&recorder).cast_mut().cast(),
+            )
+        };
+        // Read C's error before a logger can call C and replace it
+        let outcome = AeronCError::check_status(result);
+        #[cfg(feature = "log-c-bindings")]
+        log::info!("aeron_context_set_error_handler() -> {result}");
+        outcome?;
+        // A client copies the handler when it is created, so a later call must not free the one it uses
+        owner.add_dependency(recorder);
+        Ok(handler)
+    }
+
     /// End the process on a client error, as Aeron's own handler does: it prints
     /// `ERROR: (<code>): <message>` to stderr and exits with status 1. Replaces any handler of yours.
     pub fn exit_on_error(&self) -> Result<(), AeronCError> {
@@ -709,13 +786,63 @@ impl Aeron {
         })
     }
 
+    /// Create a `Aeron` client struct and initialize from the `AeronContext` struct.
+    ///
+    /// Blocks the thread while no media driver runs, at most for the driver timeout, 10 seconds by
+    /// default. In a loop, call `Aeron::is_driver_active` on each pass first, and connect once it
+    /// returns `true`.
+    ///
+    /// The given `AeronContext` struct will be used exclusively by the client. Do not reuse between clients.
+    ///
+    /// # Parameters
+    ///
+    /// - `context` to use for initialization.
+    ///
+    /// Set every option on the context first. A later change has no reliable effect: the client
+    /// copies most settings here, and reads the invoker setting again while it runs.
+    #[doc(alias = "aeron_init")]
+    #[inline]
+    pub fn new(context: &AeronContext) -> Result<Self, AeronCError> {
+        let context_use = context
+            .inner
+            .as_owned()
+            .ok_or_else(|| AeronCError::with_message(-1, "client requires an owned context"))?
+            .reserve_context()?;
+        #[cfg(feature = "log-c-bindings")]
+        log::info!("aeron_init()");
+        let native_context = context.get_inner();
+        let resource = ManagedCResource::<aeron_t>::new(
+            // SAFETY: the context is live, and reserved for this client.
+            move |client| unsafe { crate::init_client(client, native_context) },
+            // SAFETY: this runs once, for a live client.
+            Some(Box::new(|client| unsafe { aeron_close(*client) })),
+            false,
+        )?;
+        context_use.commit();
+        let client = Self { inner: CResource::new(ResourceRef::new(resource)).into() };
+        // `last_error` reads the record here, without going through the context
+        if let Some(latest) = context.inner.get_dependency::<ResourceRef<LatestError>>() {
+            client.inner.add_dependency(latest);
+        }
+        client.inner.add_handle_dependency(context);
+        Ok(client)
+    }
+
     /// Connect to the media driver in Aeron's default directory, with default settings. See
     /// [`Self::connect_dir`].
+    ///
+    /// Blocks the thread while no media driver runs, at most for the driver timeout, 10 seconds by
+    /// default. In a loop, call `Aeron::is_driver_active` on each pass first, and connect once it
+    /// returns `true`.
     pub fn connect_default() -> Result<Aeron, AeronCError> {
         Self::connect_with(&AeronContext::new()?)
     }
 
     /// Connect to the media driver in `dir` in one call: context, client and conductor start.
+    ///
+    /// Blocks the thread while no media driver runs, at most for the driver timeout, 10 seconds by
+    /// default. In a loop, call `Aeron::is_driver_active` on each pass first, and connect once it
+    /// returns `true`.
     ///
     /// To set an error handler, the driver timeout or an idle strategy, build the
     /// [`AeronContext`] yourself and use [`Aeron::new`].
@@ -873,6 +1000,8 @@ impl<S: ResourceStorage<aeron_cnc_t>> AeronCnc<S> {
     /// When the media driver last wrote its heartbeat, in epoch milliseconds, or `None` after the
     /// driver has shut down. A live driver writes it about once a second, so an old time means that
     /// the driver was killed or is stuck. Compare it with [`Aeron::epoch_clock`].
+    // The C name says that a client sends the heartbeat. The driver writes it
+    #[doc(alias = "aeron_cnc_to_driver_heartbeat")]
     #[inline]
     #[must_use]
     pub fn driver_heartbeat_ms(&self) -> Option<i64> {
@@ -937,6 +1066,18 @@ impl<S: ResourceStorage<aeron_uri_params_t>> AeronUriParams<S> {
         param_name: &std::ffi::CStr,
     ) -> Result<Option<std::time::Duration>, AeronCError> {
         Ok(self.aeron_uri_get_timeout_ns(param_name)?.map(std::time::Duration::from_nanos))
+    }
+}
+
+impl AeronHeader {
+    /// Borrow a native pointer without taking ownership.
+    /// # Safety
+    /// Supply the header that Aeron passed to a fragment handler, and use it only until that
+    /// handler returns. The getters read its frame without a check.
+    #[inline]
+    pub unsafe fn from_ptr(ptr: *mut aeron_header_t) -> AeronHeader<Borrowed<aeron_header_t>> {
+        // SAFETY: the caller's contract.
+        AeronHeader { inner: unsafe { Borrowed::new_unchecked(ptr) } }
     }
 }
 
@@ -1715,6 +1856,21 @@ impl Aeron {
         Self::with_native_error(|_, message| callback(message))
     }
 
+    /// Return the current aeron error message for calling thread.
+    ///
+    /// # Return
+    /// aeron error message for calling thread.
+    /// Copies native text into a String. Nonempty text allocates.
+    // The message can name a path, which Windows does not write as UTF-8
+    #[doc(alias = "aeron_errmsg")]
+    #[inline]
+    pub fn errmsg_owned() -> String {
+        #[cfg(feature = "log-c-bindings")]
+        log::info!("aeron_errmsg()");
+        // SAFETY: C returns this thread's live error buffer, and no native call comes before the copy.
+        unsafe { native_text::decoded_text(aeron_errmsg(), None) }.into_owned()
+    }
+
     #[cold]
     #[inline(never)]
     fn with_native_error<R>(callback: impl FnOnce(i32, &str) -> R) -> R {
@@ -1738,6 +1894,64 @@ impl Aeron {
         // only borrows this local copy, not native memory.
         let text = unsafe { native_text::decoded_text(buffer.as_ptr().cast(), Some(length)) };
         callback(code, &text)
+    }
+}
+
+impl Aeron {
+    /// Returns a new temporary directory as a Rust `String`, which Rust frees; the caller removes
+    /// the directory. It is empty when the directory could not be created or its path is not UTF-8.
+    ///
+    /// # Parameters
+    ///
+    /// - `dir_template` to be used to create the temporary directory.
+    ///
+    /// # Return
+    /// the new temporary path.
+    /// Copies native text into a String. Nonempty text allocates.
+    #[inline]
+    pub fn temp_dir(dir_template: &std::ffi::CStr) -> String {
+        // SAFETY: C allocates the text for its caller, and `aeron_free` takes null too.
+        unsafe {
+            let path = aeron_temp_dir(dir_template.as_ptr());
+            #[cfg(feature = "log-c-bindings")]
+            log::info!("aeron_temp_dir({dir_template:?}) -> {path:?}");
+            let text = native_text_from_ptr(path).to_owned();
+            aeron_free(path.cast_mut().cast());
+            text
+        }
+    }
+
+    /// Copies native text into a String. Nonempty text allocates.
+    #[inline]
+    pub fn realpath(path: &std::ffi::CStr, resolved_path: &mut [u8]) -> Result<String, AeronCError> {
+        if resolved_path.len() < 4096 {
+            return Err(AeronCError::with_message(
+                -1,
+                "resolved_path must hold at least AERON_MAX_PATH (4096) bytes, as C writes up to PATH_MAX",
+            ));
+        }
+        // SAFETY: the buffer holds every path that C writes, and stays borrowed until the text is copied.
+        let text = unsafe {
+            let text = aeron_realpath(path.as_ptr(), resolved_path.as_mut_ptr().cast(), resolved_path.len());
+            if text.is_null() {
+                // C sets no error of its own. Read `errno` before anything else can change it
+                return Err(AeronCError::with_message(-1, std::io::Error::last_os_error().to_string()));
+            }
+            std::ffi::CStr::from_ptr(text)
+        };
+        #[cfg(feature = "log-c-bindings")]
+        log::info!("aeron_realpath({path:?}) -> {text:?}");
+        text.to_str()
+            .map(str::to_owned)
+            .map_err(|_| AeronCError::with_message(-1, "the path is not valid UTF-8"))
+    }
+}
+
+impl AeronCounter {
+    #[inline]
+    pub fn addr_atomic(&self) -> &std::sync::atomic::AtomicI64 {
+        // SAFETY: the counter keeps its aligned 8-byte value mapped.
+        unsafe { std::sync::atomic::AtomicI64::from_ptr(self.addr()) }
     }
 }
 

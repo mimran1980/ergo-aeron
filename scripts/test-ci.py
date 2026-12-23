@@ -86,6 +86,15 @@ echo "test result: ok. 1 passed; 0 failed;"
         self.rules("guards", {"ergo-aeron/src/client/new.rs": "// AtomicBool in a comment\nfn offer() {}\n"}, None)
         self.rules("guards", {"ergo-aeron/src/client/new.rs": "struct Context { frozen: AtomicBool }\n"}, "client/new.rs")
 
+    def test_name_rule(self):
+        source = "code-gen/src/generator.rs"
+        tests = '#[cfg(test)]\nmod tests {\n    const NAME: &str = "aeron_errmsg";\n}\n'
+        prefix = 'fn a() {\n    // "aeron_errmsg"\n    name.starts_with("aeron_async_")\n}\n'
+        self.rules("names", {source: tests + prefix, "code-gen/src/c_facts.rs": '("aeron_errmsg", &[]),\n'}, None)
+        for line in ['if method.fn_name == "aeron_errmsg" {', 'method.fn_name == "aeron_image_constants"',
+                     'self.type_name != "aeron_archive_t"', 'matches!(name, "get_dir" | "set_dir")']:
+            self.rules("names", {source: tests + f"fn a() {{\n    {line}\n}}\n"}, "generator.rs:6: do not treat ")
+
     def test_ci_rule(self):
         workflow = ".github/workflows/ci.yml"
         self.rules("ci", {workflow: f"runs-on: macos-26\n- uses: a/b@{'0' * 40} # v1\n- uses: ./local\n"}, None)

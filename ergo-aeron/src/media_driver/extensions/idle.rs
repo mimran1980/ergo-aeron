@@ -251,6 +251,9 @@ impl AeronDriverContext {
     /// # Errors
     ///
     /// As for [`Self::with_idle_strategies`].
+    // C's setter frees a value that a driver copied the pointer of when it was created. Every other
+    // context setter with a wrapper frees only what C has finished with
+    #[doc(alias = "aeron_driver_context_set_resolver_name")]
     pub fn new_with_resolver_name(name: &CStr, strategies: DriverIdleStrategies) -> Result<Self, AeronCError> {
         let context = Self::with_idle_strategies(strategies)?;
         // SAFETY: no driver uses the new context. C copies the name.

@@ -8,13 +8,17 @@ the wrappers and callback traits in `ergo-aeron`. Applications depend on
 
 1. Edit the generator, argument classification or shared helpers.
 2. Review native ownership, callback lifetimes and the thread-safety allowlist.
+   What Aeron's headers do not say about a C function or type goes into `c_facts.rs`, the only
+   file besides `thread_safety.rs` that treats one by its name. `scripts/check-rules.py names` checks this.
 3. Run `cargo run -p ergo-aeron-regen -- --wrappers`. The test
    `committed_wrappers_match_the_generator` compares the result with the checked-in files.
-4. Run generator tests, native integration tests and ownership compile checks.
+4. Test a rule on made-up C declarations (`declared` in `test_bindings.rs`). `METHODS` in
+   `generator/safety_tests.rs` lists Aeron's own methods that must stay safe or `unsafe`.
+5. Run generator tests, native integration tests and ownership compile checks.
 
 The driver bindings include the agents and queues used by Aeron's C threads.
 `generate_driver_wrappers` keeps the client API and the reviewed driver types
-in `DRIVER_PUBLIC_TYPES`. Internal records needed by public fields or callbacks
+(`DriverPublic` in `c_facts.rs`). Internal records needed by public fields or callbacks
 stay opaque. The generator retains the type graph for ownership checks and
 generates allocation tests even for records with no public methods.
 
@@ -25,6 +29,8 @@ and [thread safety](https://github.com/mimran1980/ergo-aeron/blob/main/docs/thre
 
 Handwritten methods with the generated name and owner replace the generated ones.
 `parse_custom_methods` finds them in the common and crate-specific custom code.
+A handwritten method with another name says which C function it replaces, with
+`#[doc(alias = "aeron_...")]`.
 
 Use the generator for repeated wrappers. `convenience.rs` generates Duration
 accessors from native getter and setter pairs, and destination helpers from the

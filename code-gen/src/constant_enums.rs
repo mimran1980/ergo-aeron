@@ -152,7 +152,7 @@ pub(crate) fn generate(constants: &[Arg]) -> TokenStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ArgProcessing, parse_bindings};
+    use crate::ArgProcessing;
 
     fn constant(name: &str, c_type: &str) -> Arg {
         Arg {
@@ -210,10 +210,7 @@ mod tests {
 
     #[test]
     fn native_families_have_all_expected_variants_without_name_collisions() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/archive.rs");
-        let bindings = parse_bindings(&path);
-        let generated = enums(generate(&bindings.constants));
+        let generated = enums(generate(&crate::test_bindings::archive().constants));
         assert_eq!(generated.len(), 4);
         for (item, expected) in generated.iter().zip([184, 3, 16, 20]) {
             let names: std::collections::BTreeSet<_> =

@@ -72,6 +72,7 @@ check-scripts:
   git ls-files -z '*.py' | xargs -0 python3 -I -c 'import pathlib,sys; [compile(pathlib.Path(p).read_bytes(), p, "exec") for p in sys.argv[1:]]'
   rustfmt --edition 2024 --check scripts/lto-probe/src/main.rs scripts/instructions/src/main.rs
   python3 -I scripts/check-rules.py guards
+  python3 -I scripts/check-rules.py names
   python3 -I scripts/check-rules.py ci
   python3 -I scripts/test-ci.py
   bash scripts/test-valgrind-run.sh

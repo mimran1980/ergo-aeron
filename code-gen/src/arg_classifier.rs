@@ -4,12 +4,10 @@
 //! fragments the emitters need (signature, FFI call, generics, retained-handler registration,
 //! and the `_fn` stack-closure variant). `generate_methods` then emits purely from the classification.
 
-use crate::generator::{
-    Arg, ArgProcessing, CHandler, CWrapper, Method, ReturnType, UNWIND_HANDLER_TYPES, UNWIND_POLL_FNS, derived_arg,
-    is_message_format, is_sync_handler_type,
-};
+use crate::c_facts::{FnFact, TypeFact, family, type_has};
+use crate::generator::{Arg, ArgProcessing, CHandler, CWrapper, Method, ReturnType, is_sync_handler_type};
 use crate::snake_to_pascal_case;
-use crate::thread_safety::owner_is_shared;
+use crate::thread_safety::{handle_is_archive_context, owner_is_shared};
 use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote};
 use std::collections::BTreeMap;
@@ -94,14 +92,14 @@ impl ClassifiedMethodArgs {
                 unreachable!()
             };
             let handler = &parts[0];
-            if !UNWIND_HANDLER_TYPES.contains(&handler.c_type.as_str()) {
+            if !type_has(&handler.c_type, TypeFact::PanicsThrough) {
                 return None;
             }
             found = true;
             let name = original.as_ident();
             let ty = format_ident!("{}HandlerImpl", snake_to_pascal_case(&handler.c_type));
             let callback_trait = format_ident!("{}Callback", snake_to_pascal_case(&handler.c_type));
-            let unwinds = UNWIND_POLL_FNS.contains(&method.fn_name.as_str());
+            let unwinds = method.has(FnFact::Unwinds);
             let suffix = if unwinds { "_unwind" } else { "_catch" };
             let shim = format_ident!("{}_callback_for_borrowed_handler{}", handler.c_type, suffix);
             arg.signature = Some(quote! { #name: &mut #ty });
@@ -115,7 +113,7 @@ impl ClassifiedMethodArgs {
                 quote! { resume_caught_panic(); }
             });
             // Native assemblers can bypass the Rust fragment trampoline.
-            if unwinds && NATIVE_ASSEMBLER_HANDLER_TYPES.contains(&handler.c_type.as_str()) {
+            if unwinds && family::is_fragment_handler(&handler.c_type) {
                 let callback = format_ident!("{}_callback", original.name);
                 let clientd = format_ident!("{}_clientd", original.name);
                 let native_type = handler.as_type();
@@ -293,28 +291,10 @@ pub fn classify_method_args(
     }
 }
 
-// exceptions to the general ownership rule
-/// Handlers a native fragment assembler can stand in for. A poll then passes the
-/// assembler's own C callback and skips the Rust trampoline
-const NATIVE_ASSEMBLER_HANDLER_TYPES: &[&str] = &["aeron_fragment_handler_t", "aeron_controlled_fragment_handler_t"];
-
-/// Types a C setter takes ownership of. C frees them, so `self` must not keep them too.
-/// The generator also derives from this list that their setters are `unsafe` and their
-/// getters return `Option`, as C holds NULL until the setter runs
-const C_OWNED_SET_TYPES: &[&str] = &["aeron_counter_t", "aeron_udp_channel_interceptor_bindings_t"];
-
-pub(crate) fn is_c_owned_set_type(c_type: &str) -> bool {
-    C_OWNED_SET_TYPES.iter().any(|t| c_type.ends_with(t))
-}
-
 /// Whether a C setter keeps a pointer to `arg` without owning it (e.g.
 /// aeron_archive_context_set_aeron). If so, `self` must keep `arg` alive
 fn setter_borrows_arg(method: &Method, arg: &Arg) -> bool {
-    method.fn_name.contains("_set_") && !is_c_owned_set_type(&arg.c_type)
-}
-
-fn own_archive_callback_setter(name: &str) -> bool {
-    name.starts_with("aeron_archive_context_set_")
+    method.fn_name.contains("_set_") && !type_has(arg.base_type(), TypeFact::FreedByC)
 }
 
 /// Whether C reads or writes as many structs from `arg` as the count beside it says, such as
@@ -377,7 +357,7 @@ pub(crate) const TYPED_VALUES: &[TypedValue] = &[
 pub(crate) fn typed_value(owner: &str, name: &str, c_type: &str) -> Option<&'static TypedValue> {
     TYPED_VALUES
         .iter()
-        .filter(|_| owner.starts_with("aeron_archive_"))
+        .filter(|_| family::is_archive(owner))
         .find(|row| row.c_name == name && row.c_type == c_type)
 }
 
@@ -474,7 +454,7 @@ fn classify_arg(
                 wrappers,
                 closure_handlers,
                 owned_retained,
-                fn_name,
+                method,
                 owner_is_shared(own_type_name),
                 none,
             );
@@ -518,17 +498,18 @@ fn classify_arg(
             ..none
         };
     }
-    if let Some(value) = derived_arg(fn_name, &arg.name) {
-        // A `let` rather than the bare value, because the C call log names the argument
+    if arg.name == "default_val" {
+        // C returns this when there is no value, which the wrapper reports as `None`. A `let`
+        // rather than a bare 0, because the C call log names the argument
         let ty = arg.as_type();
         return ClassifiedArg {
             kind: ArgRole::Plain,
-            prelude: Some(quote! { let #name: #ty = #value; }),
+            prelude: Some(quote! { let #name: #ty = 0; }),
             call: Some(quote! { #name }),
             ..none
         };
     }
-    if is_message_format(fn_name, &arg.name) {
+    if arg.name == "format" && method.records_message() {
         return ClassifiedArg {
             kind: ArgRole::Plain,
             signature: Some(quote! { message: &std::ffi::CStr }),
@@ -566,9 +547,9 @@ fn classify_arg(
 /// Native netmask construction shifts by the address width minus the prefix length, so a
 /// wider prefix is rejected before C can shift out of range. These methods return `Result`
 pub(crate) fn prefix_limit(fn_name: &str, arg_name: &str) -> Option<usize> {
-    match (fn_name, arg_name) {
-        ("aeron_ipv4_does_prefix_match" | "aeron_ipv4_netmask_from_prefixlen", "prefixlen") => Some(32),
-        ("aeron_ipv6_does_prefix_match" | "aeron_ipv6_netmask_from_prefixlen", "prefixlen") => Some(128),
+    match arg_name {
+        "prefixlen" if fn_name.contains("_ipv4_") => Some(32),
+        "prefixlen" if fn_name.contains("_ipv6_") => Some(128),
         _ => None,
     }
 }
@@ -580,10 +561,11 @@ fn classify_handler_arg(
     wrappers: &BTreeMap<String, CWrapper>,
     closure_handlers: &[CHandler],
     owned_retained: &Option<Arg>,
-    fn_name: &str,
+    method: &Method,
     shared_owner: bool,
     none: ClassifiedArg,
 ) -> ClassifiedArg {
+    let fn_name = method.fn_name.as_str();
     let handler = handler_client.first().unwrap();
     let name = arg.as_ident();
     let raw_name = format_ident!("{}_raw", arg.name);
@@ -593,13 +575,13 @@ fn classify_handler_arg(
     let sync = is_sync_handler_type(&handler.c_type);
 
     // How a panic in the handler gets back to Rust (see the trampolines in generator.rs):
-    // - UNWIND_POLL_FNS: straight through C. A handler that caught a panic one level down
+    // - `FnFact::Unwinds`: straight through C. A handler that caught a panic one level down
     //   (fragment assemblers) sets RESUMES_CAUGHT_PANIC so the poll raises it on return
     // - sync handlers: caught, then raised by this wrapper once C returns
     // - fragment handlers C keeps (assembler delegates): caught, then raised by the poll above
     // - anything else C keeps fires later, often on the conductor thread: logged
-    let unwinds = UNWIND_POLL_FNS.contains(&fn_name);
-    let fragment_handler = UNWIND_HANDLER_TYPES.contains(&handler.c_type.as_str());
+    let unwinds = method.has(FnFact::Unwinds);
+    let fragment_handler = type_has(&handler.c_type, TypeFact::PanicsThrough);
     let (suffix, resume, once_resume) = if unwinds {
         (
             "_unwind",
@@ -635,26 +617,7 @@ fn classify_handler_arg(
     };
 
     if is_owned {
-        if fn_name == "aeron_context_set_error_handler" {
-            return ClassifiedArg {
-                kind: ArgRole::HandlerRetainedOwned,
-                signature: Some(quote! { #name: Option<#new_type> }),
-                call: Some(quote! {
-                    Some(aeron_error_handler_t_callback_shared::<#new_type>),
-                    ResourceRef::as_ptr(&dispatch).cast_mut().cast()
-                }),
-                generic: rt.method_generics_for_where(false, shared_owner),
-                // The client copies the handler when it is created (aeron_client_conductor.c), so a
-                // later call must not free the one it uses
-                registration: Some(quote! {
-                    if result >= 0 {
-                        owner.add_dependency(dispatch);
-                    }
-                }),
-                ..none
-            };
-        }
-        let registration = if own_archive_callback_setter(fn_name) {
+        let registration = if handle_is_archive_context(method.arguments[0].base_type()) {
             quote! {
                 if result >= 0 {
                     self.inner.owner().replace_callback_dependency(#fn_name, #name.clone());
@@ -707,7 +670,7 @@ fn classify_handler_arg(
         // for the whole poll instead of checking it again for every fragment.
         let state = format_ident!("{}_state", arg.name);
         let direct_shim = format_ident!("{}_callback_for_borrowed_handler{}", handler.c_type, suffix);
-        let (call, handler_prelude) = if unwinds && NATIVE_ASSEMBLER_HANDLER_TYPES.contains(&handler.c_type.as_str()) {
+        let (call, handler_prelude) = if unwinds && family::is_fragment_handler(&handler.c_type) {
             let callback = format_ident!("{}_callback", arg.name);
             let clientd = format_ident!("{}_clientd", arg.name);
             (
@@ -740,9 +703,8 @@ fn classify_handler_arg(
         };
         // the `_fn` variant swaps the Handler for a stack closure with the matching
         // FnMut signature (from the handler's CHandler definition)
-        let fn_mut_sig = closure_handlers
-            .iter()
-            .find(|c| c.type_name == handler.c_type)
+        let callback = closure_handlers.iter().find(|c| c.type_name == handler.c_type);
+        let fn_mut_sig = callback
             .map(|c| c.fn_mut_signature.clone())
             .unwrap_or_else(|| quote! { FnMut() -> () });
         let once_signature = Some(quote! { mut #name: #new_type });
@@ -752,7 +714,7 @@ fn classify_handler_arg(
         });
         let once_generic = Some(quote! { #new_type: #fn_mut_sig });
         // No send path takes a `Handler`: the plain form passes no supplier, the `_fn` form a closure
-        if handler.c_type == "aeron_reserved_value_supplier_t" {
+        if callback.is_some_and(CHandler::supplies_value) {
             return ClassifiedArg {
                 kind: ArgRole::HandlerSync,
                 call: Some(quote! { None, std::ptr::null_mut() }),
@@ -765,13 +727,9 @@ fn classify_handler_arg(
         }
         // Other native readers invoke the callback without a null check. Native message polls
         // already reject null handlers, so they need no Rust check.
-        let required = !matches!(
-            handler.c_type.as_str(),
-            "aeron_fragment_handler_t" | "aeron_controlled_fragment_handler_t" | "aeron_block_handler_t"
-        );
         // A required callback is not an `Option`, so a missing one fails to compile.
         // Rewrapping lets the shared call path stay `Option`-based
-        let (signature, prelude) = if required {
+        let (signature, prelude) = if !fragment_handler {
             (
                 quote! { #name: &Handler<#new_type, #policy> },
                 Some(quote! { let #name = Some(#name); }),
@@ -813,6 +771,7 @@ fn classify_handler_arg(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_bindings::{archive, client};
 
     fn arg(name: &str, c_type: &str, processing: ArgProcessing) -> Arg {
         Arg {
@@ -1017,7 +976,7 @@ mod tests {
             .collect()
     }
 
-    /// Across the real bindings, only UNWIND_POLL_FNS get `_unwind` trampolines
+    /// Across the real bindings, only `FnFact::Unwinds` functions get `_unwind` trampolines
     #[test]
     #[cfg(not(target_os = "windows"))]
     fn unwind_trampolines_only_on_unwind_poll_fns() {
@@ -1025,11 +984,7 @@ mod tests {
         let mut calls_by_fn = BTreeMap::new();
         let mut registrations_by_fn = BTreeMap::new();
         let mut preludes_by_fn = BTreeMap::new();
-        for file in ["client.rs", "archive.rs"] {
-            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../tools/regen/bindings/aarch64-apple-darwin")
-                .join(file);
-            let bindings = crate::parse_bindings(&path);
+        for bindings in [client(), archive()] {
             for wrapper in bindings.wrappers.values() {
                 for method in &wrapper.methods {
                     let classified =
@@ -1046,7 +1001,7 @@ mod tests {
                             // this wrapper, or the poll above for fragment handlers C keeps
                             if let Some(c_type) = shim.strip_suffix("_callback_catch") {
                                 assert!(
-                                    arg.resume.is_some() || UNWIND_HANDLER_TYPES.contains(&c_type),
+                                    arg.resume.is_some() || type_has(c_type, TypeFact::PanicsThrough),
                                     "{}: {shim} has no resume point",
                                     method.fn_name
                                 );
@@ -1076,7 +1031,10 @@ mod tests {
             }
         }
 
-        let expected: std::collections::BTreeSet<String> = UNWIND_POLL_FNS.iter().map(|s| s.to_string()).collect();
+        let expected = crate::c_facts::function_facts()
+            .filter(|(_, fact)| *fact == FnFact::Unwinds)
+            .map(|(name, _)| name.to_owned())
+            .collect();
         assert_eq!(unwinding, expected);
 
         for (fn_name, shim) in [
@@ -1088,11 +1046,6 @@ mod tests {
             (
                 "aeron_archive_persistent_subscription_poll",
                 "aeron_fragment_handler_t_callback_catch",
-            ),
-            // The conductor writes the snapshot without acquiring a Handler lock.
-            (
-                "aeron_context_set_error_handler",
-                "aeron_error_handler_t_callback_shared",
             ),
         ] {
             let tokens = &calls_by_fn[fn_name];
@@ -1138,19 +1091,15 @@ mod tests {
         }
     }
 
-    /// UNWIND_HANDLER_TYPES must be exactly the handler types UNWIND_POLL_FNS take.
+    /// `TypeFact::PanicsThrough` must be on exactly the handler types that `FnFact::Unwinds` functions take.
     /// Fails if a new Aeron version changes a poll signature
     #[test]
     #[cfg(not(target_os = "windows"))]
     fn unwind_handler_types_match_unwind_poll_fns() {
         let mut taken = std::collections::BTreeSet::new();
-        for file in ["client.rs", "archive.rs"] {
-            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../tools/regen/bindings/aarch64-apple-darwin")
-                .join(file);
-            let bindings = crate::parse_bindings(&path);
+        for bindings in [client(), archive()] {
             for method in bindings.wrappers.values().flat_map(|w| &w.methods) {
-                if !UNWIND_POLL_FNS.contains(&method.fn_name.as_str()) {
+                if !method.has(FnFact::Unwinds) {
                     continue;
                 }
                 for arg in &method.arguments {
@@ -1160,7 +1109,9 @@ mod tests {
                 }
             }
         }
-        let declared: std::collections::BTreeSet<String> = UNWIND_HANDLER_TYPES.iter().map(|s| s.to_string()).collect();
+        let declared = crate::c_facts::types_with(TypeFact::PanicsThrough)
+            .map(str::to_owned)
+            .collect();
         assert_eq!(taken, declared);
     }
 }
