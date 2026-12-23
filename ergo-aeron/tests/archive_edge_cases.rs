@@ -425,6 +425,8 @@ fn waiting_for_a_recording_tells_streams_with_one_session_id_apart() {
     let end = publications[1].position();
     eventually(|| (second.check().unwrap() == RecordingState::Recording(end)).then_some(()));
     assert_eq!(first.check().unwrap(), RecordingState::Recording(0));
+    assert_eq!(publications[0].get_archive_position().unwrap(), 0);
+    assert_eq!(publications[1].get_archive_position().unwrap(), end);
 
     // The same IDs on another channel: only the recording ID says which one is meant
     let [port] = find_unused_udp_ports(17600).unwrap();
@@ -435,6 +437,7 @@ fn waiting_for_a_recording_tells_streams_with_one_session_id_apart() {
     let _other = aeron.add_exclusive_publication(&other_channel, 7421, TIMEOUT).unwrap();
     let error = eventually(|| archive.wait_for_recording(7421, 17, TIMEOUT).err());
     assert!(error.to_string().contains("on different channels"), "{error}");
+    assert!(publications[1].get_archive_position().is_err());
     assert!(archive.wait_for_recording_id(second.recording_id(), TIMEOUT).is_ok());
 }
 

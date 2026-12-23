@@ -9,6 +9,11 @@
   when time permits.
 - `RecordingPos::find_counter_id_by_stream` finds a recording by its stream ID and session ID.
 
+### Fixed
+
+- `publication.get_archive_position()` and `get_archive_position_with` check the stream too. They returned another stream's
+  position if both streams had the same session ID. If two channels match, they return an error.
+
 ## 0.1.0+aeron.1.54.4 - 2026-12-23
 
 The first release of ergo-aeron, a Rust library over Aeron's client, Archive client and media driver. It is an

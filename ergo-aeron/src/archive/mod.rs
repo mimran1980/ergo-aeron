@@ -818,15 +818,20 @@ impl<S: ResourceStorage<aeron_archive_recording_descriptor_t>> AeronArchiveRecor
 macro_rules! impl_archive_position_methods {
     ($pub_type:ty) => {
         impl $pub_type {
-            /// Retrieves the current active live archive position using the Aeron counters.
-            /// Returns an error if not found.
-            /// Searches any archive; when multiple Archives record this session, use
-            /// [`RecordingPos::find_counter_id_by_session`] with an archive id to select one.
-            /// If you choose session IDs yourself, several recorded streams can have the same one, and this can
-            /// return another stream's position. Then use [`RecordingPos::find_counter_id_by_recording_id`].
+            /// How far an Archive has recorded this publication, read from the Archive's counter.
+            ///
+            /// If several Archives record it, this reads the first counter. To choose the Archive, use
+            /// [`RecordingPos::find_counter_id_by_stream`].
+            ///
+            /// # Errors
+            ///
+            /// - Nothing records this publication now.
+            /// - Another channel has a recorded publication with the same stream ID and session ID, which can
+            ///   happen if you choose session IDs yourself. Then follow the recording by its ID, with
+            ///   [`AeronArchive::wait_for_recording_id`].
             ///
             /// Cost: every call takes a mutex, clones the client handle and scans every counter on
-            /// the driver. To read the position more than once, use [`RecordingProgress`]: it
+            /// the driver. For a UDP publication it also allocates a string. To read the position more than once, use [`RecordingProgress`]: it
             /// keeps the counter id and also reports a recording that stopped.
             pub fn get_archive_position(&self) -> Result<i64, AeronCError> {
                 if let Some(aeron) = self.inner.get_handle_dependency::<Aeron>() {
@@ -837,19 +842,24 @@ macro_rules! impl_archive_position_methods {
                 }
             }
 
-            /// Retrieves the current active live archive position using the provided counter reader.
-            /// Returns an error if not found.
-            /// Searches any archive, like [`Self::get_archive_position`].
+            /// [`Self::get_archive_position`] with a counters reader that you already have.
             ///
-            /// Cost: every call scans every counter on the driver. To read the position more than
-            /// once, use [`RecordingProgress::check`].
+            /// Cost: every call scans every counter on the driver. For a UDP publication it also
+            /// allocates a string. To read the position more than once, use [`RecordingProgress::check`].
+            ///
+            /// # Errors
+            ///
+            /// As for [`Self::get_archive_position`].
             pub fn get_archive_position_with(
                 &self,
                 counters: &AeronCountersReader<impl ResourceStorage<aeron_counters_reader_t>>,
             ) -> Result<i64, AeronCError> {
-                let session_id = self.get_constants()?.session_id();
-                let counter_id = RecordingPos::find_counter_id_by_session(counters, session_id, None)
-                    .ok_or_else(|| AeronCError::with_message(-1, "no recording position counter for this session"))?;
+                let constants = self.get_constants()?;
+                let (stream_id, session_id) = (constants.stream_id(), constants.session_id());
+                let counter_id = RecordingPos::find_counter_id_by_stream(counters, stream_id, session_id, None)?
+                    .ok_or_else(|| {
+                        AeronCError::with_message(-1, "no recording position counter for this publication")
+                    })?;
                 let position = counters.get_counter_value(counter_id)?;
                 if position < 0 {
                     return Err(AeronCError::with_message(-1, "the recording has no position yet"));
