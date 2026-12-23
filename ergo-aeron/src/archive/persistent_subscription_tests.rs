@@ -381,35 +381,7 @@ mod tests {
         archive_context_reconnect
             .set_recording_events_channel(&archive_context.get_recording_events_channel_owned().into_c_string())?;
 
-        // Retry reconnection with exponential backoff to handle the CLOSING
-        // state race: close() is async and the channel endpoint may still be
-        // shutting down. Matches the pattern in test_archive_reconnect_after_close.
-        let mut retry_delay = Duration::from_millis(200);
-        let max_retries = 10;
-        let mut archive_reconnected = None;
-        for attempt in 0..max_retries {
-            let archive_connector = archive_context_reconnect.async_connect()?;
-            match archive_connector.poll_blocking(valgrind_timeout(20)) {
-                Ok(a) => {
-                    archive_reconnected = Some(a);
-                    break;
-                }
-                Err(e) if attempt < max_retries - 1 => {
-                    let msg = e.to_string();
-                    if msg.contains("CLOSING") || msg.contains("temporarily unavailable") {
-                        info!("Reconnect got CLOSING/temporarily-unavailable, retrying in {retry_delay:?}");
-                        std::thread::sleep(retry_delay);
-                        retry_delay = retry_delay.saturating_mul(2);
-                        continue;
-                    }
-                    return Err(format!("Failed to reconnect to archive: {msg}").into());
-                }
-                Err(e) => {
-                    return Err(format!("Failed to reconnect to archive after {max_retries} retries: {e}").into());
-                }
-            }
-        }
-        let archive_reconnected = archive_reconnected.expect("failed to reconnect to archive after retries");
+        let archive_reconnected = reconnect(&archive_context_reconnect)?;
 
         info!("Successfully reconnected to archive");
 

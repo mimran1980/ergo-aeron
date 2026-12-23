@@ -18,26 +18,30 @@ set -o pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "$here/../.." && pwd)
 
-# distro: base image and package family
-distro_args() {
-    case $1 in
-    rocky8) echo "rockylinux:8 dnf" ;;
-    ubuntu22) echo "ubuntu:22.04 apt" ;;
-    debian12) echo "debian:12 apt" ;;
-    ubuntu24) echo "ubuntu:24.04 apt" ;;
-    alpine) echo "alpine:3.25 apk" ;;
-    *) return 1 ;;
-    esac
-}
-distros="rocky8 ubuntu22 debian12 ubuntu24 alpine"
+# distro, base image, package family
+distros="rocky8 rockylinux:8 dnf
+ubuntu22 ubuntu:22.04 apt
+debian12 debian:12 apt
+ubuntu24 ubuntu:24.04 apt
+alpine alpine:3.25 apk"
 modes="vendored libdir"
 
+# prints the base image and package family of distro $1
+distro_args() {
+    local distro args
+    while read -r distro args; do
+        [ "$distro" != "$1" ] || { echo "$args" && return; }
+    done <<<"$distros"
+    return 1
+}
+
 all_cases() {
-    for distro in $distros; do
+    local distro mode
+    while read -r distro _; do
         for mode in $modes; do
             echo "$distro-$mode"
         done
-    done
+    done <<<"$distros"
 }
 
 if [ "${1:-}" = "--list" ]; then

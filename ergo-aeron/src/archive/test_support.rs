@@ -111,23 +111,59 @@ pub fn start_archive(
     Ok((aeron, archive_context, process, publication_errors, errors))
 }
 
-/// Repeats an archive request until `deadline` while the Archive reports a state that passes by
-/// itself: a recording that is still stopping, or no free slot. Returns any other error at once.
+/// Repeats an archive request until `deadline` while the Archive or its driver reports a state that
+/// passes by itself: a recording that is still stopping, no free slot, or a channel that is still
+/// closing. Returns any other error at once.
 pub fn retry_archive_op<T>(
     deadline: Instant,
     mut op: impl FnMut() -> Result<T, AeronArchiveError>,
 ) -> Result<T, AeronArchiveError> {
+    // The client negates a driver's code, so no `errno` value can match it
+    let channel_closing = AeronArchiveErrorCode::Unknown(-AeronDriverErrorCode::ResourceTemporarilyUnavailable.code());
     loop {
         match op() {
             Err(e)
                 if Instant::now() < deadline
-                    && (e.code == AeronArchiveErrorCode::ActiveRecording || e.code.is_resource_exhausted()) =>
+                    && (e.code == AeronArchiveErrorCode::ActiveRecording
+                        || e.code.is_resource_exhausted()
+                        || e.code == channel_closing) =>
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
             result => return result,
         }
     }
+}
+
+/// Connects to the Archive again, and repeats while the driver still closes the channel of the
+/// last connection.
+pub fn reconnect(context: &AeronArchiveContext) -> Result<AeronArchive, AeronArchiveError> {
+    retry_archive_op(Instant::now() + valgrind_timeout(30), || {
+        context
+            .async_connect()
+            .and_then(|connect| connect.poll_blocking(valgrind_timeout(20)))
+            .map_err(|e| AeronArchiveError {
+                code: AeronArchiveErrorCode::from_native_code(e.native_code().unwrap_or(e.code)),
+                message: e.to_string().into(),
+            })
+    })
+}
+
+#[test]
+fn a_channel_that_is_still_closing_is_retried() {
+    let mut attempts = 0;
+    let result = retry_archive_op(Instant::now() + Duration::from_secs(5), || {
+        attempts += 1;
+        if attempts > 1 {
+            return Ok(attempts);
+        }
+        let code = -AeronDriverErrorCode::ResourceTemporarilyUnavailable.code();
+        Err(AeronArchiveError {
+            code: AeronArchiveErrorCode::from_native_code(code),
+            message: "closing".into(),
+        })
+    });
+    assert_eq!(result, Ok(2));
 }
 
 /// Repeats `attempt` until it returns a value. Fails with an error that names `what` after 30 s.

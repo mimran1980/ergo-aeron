@@ -1042,7 +1042,7 @@ fn bounded_archive_wait_releases_a_healthy_non_group_subscriber_and_records_a_ga
     client
         .counters_reader()
         .foreach_counter_fn(|value, _, type_id, _, label| {
-            if type_id == 20001 && label.starts_with("bounded tagged flow control degradations") {
+            if type_id == STRATEGY_COUNTER_TYPE_ID && label.starts_with("bounded tagged flow control degradations") {
                 degraded += value;
             }
         });

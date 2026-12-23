@@ -2191,14 +2191,7 @@ mod tests {
 
     #[test]
     fn version_check() {
-        let major = unsafe { crate::aeron_version_major() };
-        let minor = unsafe { crate::aeron_version_minor() };
-        let patch = unsafe { crate::aeron_version_patch() };
-
-        let aeron_version = format!("{}.{}.{}", major, minor, patch);
-
-        let bundled = std::fs::read_to_string(ergo_aeron_src::source_dir().join("version.txt")).unwrap();
-        assert_eq!(Some(aeron_version.as_str()), bundled.trim().split('-').next());
+        crate::assert_bundled_aeron_version();
     }
 
     use std::thread;
@@ -3761,37 +3754,7 @@ mod tests {
 
         archive.close()?;
 
-        // Retry reconnection with exponential backoff to handle race condition
-        // where close() is async and the endpoint may still be CLOSING
-        let mut retry_delay = Duration::from_millis(100);
-        let max_retries = 10;
-        let mut new_archive = None;
-
-        for attempt in 0..max_retries {
-            let archive_connector = archive_context.async_connect()?;
-            match archive_connector.poll_blocking(valgrind_timeout(5)) {
-                Ok(archive) => {
-                    new_archive = Some(archive);
-                    break;
-                }
-                Err(e) if attempt < max_retries - 1 => {
-                    // Retry with backoff if the error is about the CLOSING state
-                    let error_msg = e.to_string();
-                    if error_msg.contains("CLOSING") || error_msg.contains("temporarily unavailable") {
-                        std::thread::sleep(retry_delay);
-                        retry_delay = retry_delay.saturating_mul(2);
-                        continue;
-                    }
-                    // Other errors should fail immediately
-                    return Err(format!("Failed to reconnect to archive: {}", e).into());
-                }
-                Err(e) => {
-                    return Err(format!("Failed to reconnect to archive after {} retries: {}", max_retries, e).into());
-                }
-            }
-        }
-
-        let new_archive = new_archive.expect("failed to reconnect to archive after retries");
+        let new_archive = reconnect(&archive_context)?;
         assert!(
             new_archive.get_archive_id() > 0,
             "Reconnected archive should have a valid archive id"

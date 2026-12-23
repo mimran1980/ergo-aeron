@@ -913,13 +913,7 @@ mod tests {
 
     #[test]
     fn version_check() {
-        let major = unsafe { crate::aeron_version_major() };
-        let minor = unsafe { crate::aeron_version_minor() };
-        let patch = unsafe { crate::aeron_version_patch() };
-
-        let aeron_version = format!("{}.{}.{}", major, minor, patch);
-        let bundled = std::fs::read_to_string(ergo_aeron_src::source_dir().join("version.txt")).unwrap();
-        assert_eq!(Some(aeron_version.as_str()), bundled.trim().split('-').next());
+        crate::assert_bundled_aeron_version();
     }
 
     #[cfg(target_os = "linux")]

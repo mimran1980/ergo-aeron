@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -81,6 +82,13 @@ echo "test result: ok. 1 passed; 0 failed;"
         with self.assertRaisesRegex(SystemExit, "missing"):
             sources(self.root)
 
+
+    def test_compat_table(self):
+        samples = SCRIPTS.parent / "docker-samples"
+        cases = subprocess.run(["/bin/bash", samples / "compat/run.sh", "--list"], check=True, capture_output=True,
+                               text=True).stdout.split()
+        rows = "".join(line for line in (samples / "README.md").read_text().splitlines() if line.startswith("|"))
+        self.assertEqual(re.findall(r"`(\w+-(?:vendored|libdir))`", rows), cases)
 
     def test_guard_rule(self):
         self.rules("guards", {"ergo-aeron/src/client/new.rs": "// AtomicBool in a comment\nfn offer() {}\n"}, None)
