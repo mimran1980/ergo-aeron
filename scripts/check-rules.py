@@ -3,11 +3,13 @@
 
 Usage: check-rules.py guards            no new state that catches a caller's misuse
        check-rules.py ci                CI and the Docker images fetch only what is pinned
+       check-rules.py docs [BASE]       a change drops no fact from the docs (default BASE: origin/main)
 Every command takes --root DIR to check another checkout.
 """
 import argparse
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 # State that library code keeps today, by file. Lower a number when you remove one. Raise none: a new entry
@@ -32,6 +34,13 @@ CI_RULES = [
 ]
 CI_FILES = (".github/workflows/*.yml", "scripts/*.sh", "docker-samples/**/Dockerfile", "docker-samples/**/*.sh",
             "scripts/*.Dockerfile")
+
+ALLOWED_DROPS = "scripts/docs-dropped.txt"
+SETTING = re.compile(r"\b(?:AERON|ERGO)_[A-Z0-9_]{3,}\b"          # environment variables
+                     r"|\b(?:net|vm|kernel)\.[a-z_]+(?:\.[a-z_]+)*\b"  # sysctl names
+                     r"|\b[a-z][a-z0-9_-]{4,}(?==[\w])")              # name=value: kernel options and channel parameters
+LINK = re.compile(r"https?://(?!mimran1980\.github\.io|github\.com/mimran1980/ergo-aeron)[^\s)>\"'`\]]+")
+
 
 def guards(root):
     found = {}
@@ -66,12 +75,43 @@ def ci(root):
     return problems
 
 
+def facts(pages):
+    """The README's sections, and the settings and links that any page names."""
+    found = set()
+    for name, text in pages.items():
+        if name == "README.md":
+            found |= {f"README section: {h}" for h in re.findall(r"^## +(.+?)\s*$", text, re.M)}
+        found |= {f"setting: {s}" for s in SETTING.findall(text)}
+        found |= {f"link: {u.rstrip('.,;:')}" for u in LINK.findall(text)}
+    return found
+
+
+def is_page(name):
+    return name.endswith(".md") and (name.startswith("docs/") or "/" not in name) and name != "CHANGELOG.md"
+
+
+def docs(root, base):
+    def git(*args):
+        return subprocess.run(["git", "-C", root, *args], check=True, capture_output=True, text=True).stdout
+
+    names = [n for n in git("ls-tree", "-r", "--name-only", base).splitlines() if is_page(n)]
+    before = facts({n: git("show", f"{base}:{n}") for n in names})
+    now = facts({p.relative_to(root).as_posix(): p.read_text() for p in root.rglob("*.md")
+                 if is_page(p.relative_to(root).as_posix())})
+    allowed = root / ALLOWED_DROPS
+    agreed = {line.split(" | ")[0].strip() for line in allowed.read_text().splitlines()
+              if line.strip() and not line.startswith("#")} if allowed.exists() else set()
+    return [f"dropped from the docs: {fact}. Put it back, or ask the owner and add it to {ALLOWED_DROPS}"
+            for fact in sorted(before - now - agreed)]
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("rule", choices=["guards", "ci"])
+    parser.add_argument("rule", choices=["guards", "ci", "docs"])
+    parser.add_argument("base", nargs="?", default="origin/main")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = parser.parse_args()
-    problems = {"guards": guards, "ci": ci}[args.rule](args.root)
+    problems = docs(args.root, args.base) if args.rule == "docs" else {"guards": guards, "ci": ci}[args.rule](args.root)
     for problem in problems:
         print(problem, file=sys.stderr)
     sys.exit(1 if problems else 0)

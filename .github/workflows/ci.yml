@@ -59,6 +59,7 @@ jobs:
 
       - run: sudo apt-get update && sudo apt-get install -y uuid-dev libbsd-dev
       - run: just check-scripts
+      - run: git fetch --no-tags --depth=1 origin +main:refs/remotes/origin/main && just check-docs-kept
       - run: just check
       - run: cargo deny check
       - run: cargo audit --deny warnings

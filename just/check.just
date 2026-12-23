@@ -46,6 +46,13 @@ fix:
   cargo fmt --all
   cd docker-samples/ticker-example && just fix
 
+# Needs origin/main. A dropped fact is a README section, a setting or an outside link that no page names any more.
+
+# Fail when a change drops a fact from the README, the book or the guides
+[group('check')]
+check-docs-kept base="origin/main":
+  python3 -I scripts/check-rules.py docs {{base}}
+
 [group('check')]
 check-scripts:
   #!/usr/bin/env bash

@@ -93,6 +93,24 @@ echo "test result: ok. 1 passed; 0 failed;"
                           ("- uses: a/b@v4", "full commit")]:
             self.rules("ci", {workflow: line + "\n"}, bad)
 
+    def test_docs_rule(self):
+        def git(*args):
+            subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@localhost", *args], check=True,
+                           capture_output=True)
+
+        page = "Set `isolcpus=2-5` and AERON_DIR, see https://aeron.io/docs/.\n"
+        (self.root / "docs").mkdir()
+        (self.root / "docs/tuning.md").write_text(page)
+        (self.root / "README.md").write_text("## Thanks\n")
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-q", "-m", "x")
+        self.rules("docs", {"docs/tuning.md": "Moved.\n", "docs/other.md": page}, None, "HEAD")
+        self.rules("docs", {"docs/other.md": "Shorter.\n"}, "setting: isolcpus", "HEAD")
+        self.rules("docs", {"docs/other.md": page, "README.md": "Shorter.\n"}, "README section: Thanks", "HEAD")
+        self.rules("docs", {"scripts/docs-dropped.txt": "README section: Thanks | moved to the book | owner, 2026-12-23\n"},
+                   None, "HEAD")
+
 
 if __name__ == "__main__":
     unittest.main()
