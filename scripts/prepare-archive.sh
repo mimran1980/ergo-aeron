@@ -9,11 +9,11 @@ test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
 version=$(cat "$tree/version.txt")
 jar=libs/aeron-all-$version.jar
 marker=ergo-aeron-ready-$version
-if [[ ! -s target/archive/$jar || ! -f target/archive/$marker ]] ||
-    ! cmp -s <(printf %s "$revision") "target/archive/$marker"; then
+if [[ ! -s archive-jar/$jar || ! -f archive-jar/$marker ]] ||
+    ! cmp -s <(printf %s "$revision") "archive-jar/$marker"; then
     (cd "$tree" && ./gradlew --no-daemon --max-workers=2 :aeron-samples:jar :aeron-archive:jar :aeron-all:build)
-    mkdir -p target/archive/libs
-    cp "$tree/aeron-all/build/$jar" "target/archive/$jar"
-    printf %s "$revision" > "target/archive/$marker"
+    mkdir -p archive-jar/libs
+    cp "$tree/aeron-all/build/$jar" "archive-jar/$jar"
+    printf %s "$revision" > "archive-jar/$marker"
 fi
-jar tf "target/archive/$jar" | grep -Fx 'io/aeron/archive/ArchivingMediaDriver.class'
+jar tf "archive-jar/$jar" | grep -Fx 'io/aeron/archive/ArchivingMediaDriver.class'
