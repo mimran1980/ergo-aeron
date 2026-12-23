@@ -7,6 +7,15 @@ check:
   cargo clippy --workspace -- --deny warnings
   cargo clippy -p ergo-aeron --features archive -- --deny warnings
   cargo clippy -p ergo-aeron --features media-driver -- --deny warnings
+  just check-samples
+
+# The samples are outside the workspace, so that they build as a user's own program does.
+
+# Compile the Docker samples against this checkout
+[group('check')]
+check-samples:
+  cargo check --manifest-path docker-samples/ticker-example/Cargo.toml --target-dir target/samples
+  cargo check --manifest-path docker-samples/compat/compat-smoke/Cargo.toml --target-dir target/samples
 
 # Dev dependencies enable archive and media-driver for tests. Run cargo-hack without them.
 # The client crate requires client. Check archive and media-driver separately as well

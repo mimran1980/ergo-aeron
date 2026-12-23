@@ -13,7 +13,7 @@ Pushes and pull requests run on Linux. A manual dispatch also runs the Apple bui
 | Job | Pull requests and pushes | Extra checks on dispatch |
 | --- | --- | --- |
 | `inputs` | Supply a fresh Cargo lockfile and Aeron's published `aeron-all` jar, checked against its SHA-256. | |
-| `lint` | Run `just check-scripts` including the offline lab tests, `just check`, cargo-deny and cargo-audit. | |
+| `lint` | Run `just check-scripts` including the offline lab tests, `just check-docs-kept` against `main`, `just check` including the Docker samples, cargo-deny and cargo-audit. | |
 | `features` | Check the minimum Rust version, then run `just check-features` and `just check-minimal-versions`. | |
 | `docs` | `just check-docs` checks rustdoc, book links, includes and Rust blocks. `just check-codecs` compares the generated Archive headers. | |
 | `docs-rs` | | `just check-docs-rs` builds all declared targets offline with the toolchain in `scripts/nightly`. |
