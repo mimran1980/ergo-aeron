@@ -910,12 +910,8 @@ mod tests {
         let patch = unsafe { crate::aeron_version_patch() };
 
         let aeron_version = format!("{}.{}.{}", major, minor, patch);
-        let cargo_version = include_str!("../../../ergo-aeron-src/aeron/version.txt")
-            .trim()
-            .split('-')
-            .next()
-            .unwrap();
-        assert_eq!(aeron_version, cargo_version);
+        let bundled = std::fs::read_to_string(ergo_aeron_src::source_dir().join("version.txt")).unwrap();
+        assert_eq!(Some(aeron_version.as_str()), bundled.trim().split('-').next());
     }
 
     #[cfg(target_os = "linux")]
@@ -930,7 +926,7 @@ mod tests {
 
     #[test]
     fn send_message() -> Result<(), AeronCError> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         let topic = AERON_IPC_STREAM;
         let stream_id = 32;
 

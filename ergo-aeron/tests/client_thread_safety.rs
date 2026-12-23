@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "log-c-bindings")]
+#[path = "../src/test_logger.rs"]
+mod test_logger;
+
 /// The most any test waits for an event that is about to happen. A passing run never gets near
 /// it; it only ends a hang, and is long enough for a host where every test, with its own driver,
 /// runs under heavy load.
@@ -375,7 +379,7 @@ fn native_assembler_delivers_fragmented_messages_after_a_delegate_panic() {
 #[test]
 fn counter_output_getters_handle_success_and_unwritten_error_outputs() {
     #[cfg(feature = "log-c-bindings")]
-    ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+    test_logger::init(log::LevelFilter::Info);
     let driver = driver();
     let client = connect(&driver);
     let counter = client.add_counter(86, &[], "output-initialization", WAIT).unwrap();

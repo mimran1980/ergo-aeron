@@ -2,6 +2,8 @@
 
 Tests that use `ergo-aeron` the way an application does, through its public API only. Unit tests live beside the code in `ergo-aeron/src/`, and the ownership and lifetime compile checks are doctests (see [CONTRIBUTING.md](../../CONTRIBUTING.md)). Run these with `cargo test -p ergo-aeron --tests`, or everything with `just test`.
 
+The package on crates.io has these tests too. In the unpacked crate, run `cargo test --all-features`: the tests need every feature. The Archive tests need Java, and `ERGO_AERON_ARCHIVE_JAR` set to an `aeron-all` jar of the same Aeron version.
+
 | Group | Files |
 | --- | --- |
 | Client behaviour | `edge_cases`, `failed_connect` (Linux only), `lifecycle`, `recording_position`, `soundness_regression` |

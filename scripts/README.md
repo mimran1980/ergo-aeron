@@ -16,7 +16,7 @@ Helpers that CI, the release workflow and `just` recipes call. Run them from the
 | --- | --- |
 | `publish-order.txt` | The crates published to crates.io, each after the crates it depends on. The other scripts here read it. |
 | `package-check.sh` | Runs `cargo package` with verification for every listed crate and fails above crates.io's 10 MiB limit. CI and the release workflow run it. |
-| `check-consumer.sh` | Packages the listed crates, unpacks them and patches them in under their crates.io names, then builds and runs the throwaway crate in `consumer/` with the default, `archive`, `media-driver` and both features. Leave `ERGO_AERON_SYS_FROM_SOURCE` empty to link the packaged prebuilt libraries, as CI does. |
+| `check-consumer.sh` | Packages the listed crates, unpacks them and patches them in under their crates.io names, then builds and runs the throwaway crate in `consumer/` with the default, `archive`, `media-driver` and both features. It also compiles the tests of the unpacked `ergo-aeron` and runs those that need no Java. Leave `ERGO_AERON_SYS_FROM_SOURCE` empty to link the packaged prebuilt libraries, as CI does. |
 | `package-driver.sh` | Pack the driver programs, unpack the archive and check both driver versions and the help for `aeron-stat`. |
 | `release-check.sh` | Checks that the crates share one version, that it names the bundled Aeron version, that they pin each other, that `CHANGELOG.md` has that version, and that its tag is not on another commit. |
 | `release-notes.sh` | Prints a version's `CHANGELOG.md` entries for the GitHub release. |

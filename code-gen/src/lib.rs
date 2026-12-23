@@ -17,7 +17,6 @@ mod native_enums;
 mod native_types;
 mod parser;
 mod string_views;
-pub mod test_logger;
 mod thread_safety;
 
 pub use arg_classifier::*;

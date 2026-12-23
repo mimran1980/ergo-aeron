@@ -2055,11 +2055,8 @@ mod tests {
     /// pulls a release that adds or renumbers codes, this fails and points at the gap.
     #[test]
     fn archive_error_codes_match_the_c_source() {
-        let header = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../ergo-aeron-src/aeron/aeron-archive/src/main/c/client/aeron_archive_client.c"
-        ))
-        .expect("aeron submodule source missing");
+        let source = ergo_aeron_src::source_dir().join("aeron-archive/src/main/c/client/aeron_archive_client.c");
+        let header = std::fs::read_to_string(source).expect("aeron submodule source missing");
         let mut found = 0;
         for line in header.lines() {
             let Some(rest) = line.trim().strip_prefix("#define ARCHIVE_ERROR_CODE_") else {
@@ -2161,7 +2158,7 @@ mod tests {
     fn test_simple_replay_merge() -> Result<(), Box<dyn Error>> {
         const BACKLOG: u64 = 10_001;
         const AFTER_MERGE: u64 = 1_000;
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().expect("failed to kill all java processes");
 
@@ -2248,12 +2245,8 @@ mod tests {
 
         let aeron_version = format!("{}.{}.{}", major, minor, patch);
 
-        let cargo_version = include_str!("../../../ergo-aeron-src/aeron/version.txt")
-            .trim()
-            .split('-')
-            .next()
-            .unwrap();
-        assert_eq!(aeron_version, cargo_version);
+        let bundled = std::fs::read_to_string(ergo_aeron_src::source_dir().join("version.txt")).unwrap();
+        assert_eq!(Some(aeron_version.as_str()), bundled.trim().split('-').next());
     }
 
     use std::thread;
@@ -2291,7 +2284,7 @@ mod tests {
     #[test]
     #[serial]
     pub fn archive_clone_close_defers_and_original_remains_usable() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().expect("failed to kill all java processes");
 
         let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
@@ -2353,7 +2346,7 @@ mod tests {
     pub fn do_work_drives_the_client_conductor_and_recording_signals() -> Result<(), Box<dyn error::Error>> {
         use std::sync::atomic::AtomicUsize;
 
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().expect("failed to kill all java processes");
         let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
 
@@ -2419,7 +2412,7 @@ mod tests {
     #[test]
     #[serial]
     pub fn context_connect_drives_an_agent_invoker_client() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().expect("failed to kill all java processes");
         let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
 
@@ -3208,7 +3201,7 @@ mod tests {
     #[test]
     #[serial]
     pub fn set_aeron_on_borrowed_context_is_rejected() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes()?;
         let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
 
@@ -3253,7 +3246,7 @@ mod tests {
     #[test]
     #[serial]
     pub fn owned_descriptor_poller_lists_recordings_without_blocking() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes()?;
         let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
 
@@ -3333,7 +3326,7 @@ mod tests {
     #[test]
     #[serial]
     pub fn owned_subscription_descriptor_poller_lists_without_blocking() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes()?;
         let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
 
@@ -3385,7 +3378,7 @@ mod tests {
     #[test]
     #[serial]
     pub fn set_aeron_keeps_the_current_client_and_lets_go_of_the_last_one() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes()?;
         let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
 
@@ -3463,7 +3456,7 @@ mod tests {
     #[test]
     #[serial]
     pub fn abandoned_async_connect_releases_its_subscription() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().expect("failed to kill all java processes");
         let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
 
@@ -3544,7 +3537,7 @@ mod tests {
     #[test]
     #[serial]
     pub fn test_aeron_archive() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().expect("failed to kill all java processes");
 
         let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
@@ -3913,7 +3906,7 @@ mod tests {
     #[test]
     #[serial]
     fn close_now_after_all_archive_children_dropped_is_safe() -> Result<(), Box<dyn std::error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         let (aeron, archive_context, media_driver, _pub_error_frame_handler, error_handler) = start_aeron_archive()?;
 
         // Build a complex object graph: Aeron subscriptions, archive recording

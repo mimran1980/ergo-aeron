@@ -62,4 +62,12 @@ for features in "" archive media-driver archive,media-driver; do
   ERGO_AERON_ARCHIVE_JAR="$work/aeron-all-0.jar" cargo run --quiet --features "$features" | tee "$work/output"
   grep -Fq "$want" "$work/output" || { echo "the consumer did not report $want" >&2; exit 1; }
 done
+
+# A distributor runs the tests of the unpacked crate. They may need nothing from this checkout, and
+# these ones need no Java.
+echo "== tests of the packaged ergo-aeron"
+cd "$work/crates/ergo-aeron-$(jq -r '.packages[] | select(.name == "ergo-aeron") | .version' <<<"$metadata")"
+cargo --config "$work/consumer/.cargo/config.toml" test --quiet --all-features --no-run
+bash "$repo/scripts/require-tests.sh" cargo --config "$work/consumer/.cargo/config.toml" test --all-features --lib -- \
+  client::custom_tests:: version_check archive_error_codes_match_the_c_source
 echo "consumer check passed from $repo"

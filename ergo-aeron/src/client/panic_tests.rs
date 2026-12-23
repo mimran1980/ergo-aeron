@@ -38,7 +38,7 @@ fn client(dir: &str) -> Aeron {
 }
 
 fn ipc(stream_id: i32) -> Ipc {
-    ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+    crate::test_logger::init(log::LevelFilter::Info);
     let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|ctx| {
         if running_under_valgrind() {
             ctx.set_client_liveness_timeout_ns(180_000_000_000)?;

@@ -27,7 +27,7 @@ criterion         = { workspace = true }
 ergo-aeron        = { path = ".", features = ["archive", "media-driver", "test-loss"] }
 hdrhistogram      = { workspace = true }
 proptest          = { workspace = true }
-ergo-aeron-code-gen = { workspace = true }
+ergo-aeron-src    = { workspace = true }   # the tests compare constants with the C headers
 serial_test       = { workspace = true }
 
 [features]

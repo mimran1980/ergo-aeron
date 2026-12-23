@@ -22,6 +22,7 @@
   position if both streams had the same session ID. If two channels match, they return an error.
 - A persistent subscription always gives a failure reason. It gave code 0 and no text when its recording had stopped
   while the live stream went on.
+- The tests of the crate from crates.io compile and run with `cargo test --all-features`.
 
 ## 0.1.0+aeron.1.54.4 - 2026-12-23
 

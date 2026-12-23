@@ -2,9 +2,8 @@
 
 A release publishes the eight crates of `scripts/publish-order.txt` at one version, in that
 order: `ergo-aeron-src`, the four `ergo-aeron-sys-<triple>` Binary crates, `ergo-aeron-sys`,
-`ergo-aeron` and `ergo-aeron-driver`. `ergo-aeron-code-gen` has `publish = false`. `ergo-aeron`
-still packages, because it uses the generator only as a path dev-dependency, which
-`cargo package` drops.
+`ergo-aeron` and `ergo-aeron-driver`. `ergo-aeron-code-gen` has `publish = false`, so no published
+crate may depend on it.
 
 A version is the crate number, then `+aeron.` and the bundled Aeron version from
 `ergo-aeron-src/aeron/version.txt`, such as `0.1.0+aeron.1.54.4`. The tag is that version with a
@@ -19,8 +18,8 @@ When you upgrade Aeron, raise the crate number too. crates.io treats `0.1.0+aero
 In a reviewed pull request:
 
 1. Set `version` in the eight crate manifests and in `code-gen/Cargo.toml`. Update the `=` pins
-   for `ergo-aeron` and `ergo-aeron-sys` in the root `Cargo.toml`, and for `ergo-aeron-src` and
-   the four Binary crates in `ergo-aeron-sys/Cargo.toml`. A pin holds the crate number only, such
+   for `ergo-aeron`, `ergo-aeron-src` and `ergo-aeron-sys` in the root `Cargo.toml`, and for the
+   four Binary crates in `ergo-aeron-sys/Cargo.toml`. A pin holds the crate number only, such
    as `=0.1.0`: Cargo ignores `+aeron.` in a requirement and warns about it.
 2. In `CHANGELOG.md`, rename `## Unreleased` to `## <version> - <date>`, such as
    `## 0.1.0+aeron.1.54.4 - 2026-12-22`, and, after the first release, add an empty `## Unreleased`

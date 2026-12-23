@@ -38,7 +38,7 @@ targets = [
 [build-dependencies]
 cc = { workspace = true }
 cmake = { workspace = true }
-ergo-aeron-src = { version = "=0.1.0", path = "../ergo-aeron-src" }
+ergo-aeron-src = { workspace = true }
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
 ergo-aeron-sys-aarch64-apple-darwin = { version = "=0.1.0", path = "../ergo-aeron-sys-aarch64-apple-darwin" }

@@ -389,7 +389,11 @@ fn native_enum_conversions_reject_invalid_values_without_changing_the_integer() 
 
 // Read numeric defines independently of the bindings used by the generator.
 fn native_defines(header: &str, prefix: &str, suffix: &str) -> Vec<i32> {
-    header
+    let path = ergo_aeron_src::source_dir()
+        .join("aeron-client/src/main/c")
+        .join(header);
+    std::fs::read_to_string(path)
+        .unwrap()
         .lines()
         .filter_map(|line| {
             let mut fields = line.trim().strip_prefix("#define ")?.split_whitespace();
@@ -412,9 +416,8 @@ fn native_defines(header: &str, prefix: &str, suffix: &str) -> Vec<i32> {
 
 #[test]
 fn counter_type_ids_match_native_definitions_and_keep_application_ids() {
-    let header = include_str!("../../../ergo-aeron-src/aeron/aeron-client/src/main/c/aeron_counters.h");
     let mut known = std::collections::HashSet::new();
-    let codes = native_defines(header, "AERON_COUNTER_", "_TYPE_ID");
+    let codes = native_defines("aeron_counters.h", "AERON_COUNTER_", "_TYPE_ID");
     assert!(!codes.is_empty());
     for code in codes {
         let kind = AeronCounterTypeId::from_code(code);
@@ -448,8 +451,7 @@ fn counter_record_states_preserve_signed_values() {
         assert_eq!(AeronCounterState::from(code), expected);
         assert_eq!(i32::from(expected), code);
     }
-    let header = include_str!("../../../ergo-aeron-src/aeron/aeron-client/src/main/c/aeronc.h");
-    for code in native_defines(header, "AERON_COUNTER_RECORD_", "") {
+    for code in native_defines("aeronc.h", "AERON_COUNTER_RECORD_", "") {
         assert!(!matches!(
             AeronCounterState::from_code(code),
             AeronCounterState::Unknown(_)
@@ -463,8 +465,7 @@ fn counter_record_states_preserve_signed_values() {
 
 #[test]
 fn driver_error_codes_match_wire_values_without_normalizing_their_sign() {
-    let header = include_str!("../../../ergo-aeron-src/aeron/aeron-client/src/main/c/aeron_client_error.h");
-    let codes = native_defines(header, "AERON_ERROR_CODE_", "");
+    let codes = native_defines("aeron_client_error.h", "AERON_ERROR_CODE_", "");
     assert!(!codes.is_empty());
     for code in codes {
         let kind = AeronDriverErrorCode::from(code);
