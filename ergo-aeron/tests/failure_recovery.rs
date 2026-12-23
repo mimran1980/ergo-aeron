@@ -858,8 +858,8 @@ fn recovery_from_an_old_position_replays_for_longer_than_the_limit() -> TestResu
             .poll(Instant::now(), &mut |_, _| panic!("a repeat was delivered"))?;
         let repeats = world.service.streams[0].inbox.repeats - before;
         assert!(moved > 0 || repeats == 0, "the loop would slow down during the replay");
-        // Makes the replay slow
-        std::thread::sleep(Duration::from_millis(1));
+        // Makes the replay, of at least 4,000 polls, longer than twice the limit
+        std::thread::sleep(*TIMEOUT / 1500);
         slept = started.elapsed();
         assert!(slept < PATIENCE);
     }

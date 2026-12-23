@@ -85,6 +85,9 @@ readers with a new stream ID. A longer term makes a longer stream.
 | A persistent subscription receives nothing, not even repeats, and `is_replaying()` is true | Nothing. Stop after a limit | All | The replay does not arrive. It starts again by itself, for ever | – |
 | A sequence number is missing | Nothing. Stop | – | The message is lost | At once |
 
+**With a live channel over UDP, the example can stop although nothing is lost.** If the reader cannot reach the live channel,
+it stays in the replay. When no new message comes for longer than the limit, that looks like a replay that does not arrive.
+
 ### When to stop
 
 **No answer means try again. A refusal means stop, unless it can end by itself.** You cannot always see which: a clashing
