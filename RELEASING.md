@@ -88,11 +88,12 @@ yanked.
 
 Fix the cause and use "Re-run failed jobs" on the same run. The run keeps its commit, skips the
 crates already on crates.io and creates the tag and release only if they are missing. If the
-release exists, the run replaces the four driver archives. A failed upload can leave an archive
-missing until the next successful run. If the release is a draft, the run checks that it targets
-the verified commit before uploading, then publishes it once all four uploads succeed.
-A new run on the same commit resumes the same way. A new run from a later commit stops at the first
-crate already published from the earlier one.
+release is public, the run uploads only the driver archives that are missing. It never replaces
+one, and fails if a published archive differs from its own or an earlier upload was cut off. If the release is a draft, the run
+checks that it targets the verified commit, replaces all four archives, and then publishes it.
+A new run on the same commit resumes too, but it builds the archives again, so the last step can
+fail because they differ. The published ones stay. A new run from a later commit stops at the
+first crate already published from the earlier one.
 
 A published version cannot change. If the fix needs a source change after some crates were
 published, release the next version of all eight crates and yank the partial one with
