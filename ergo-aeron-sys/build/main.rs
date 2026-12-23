@@ -90,6 +90,7 @@ fn run() -> Result<(), String> {
         binary_crate_dirs: &binary_crate_dirs,
         target: &target,
         target_os: &target_os,
+        static_crt: env::var("CARGO_CFG_TARGET_FEATURE").is_ok_and(|f| f.split(',').any(|f| f == "crt-static")),
         // Not OPT_LEVEL: a dev profile with opt-level above 0 is a fair place for a Debug C build.
         // PROFILE is `release` for every profile that inherits from release, `cargo bench` included.
         release: env::var("PROFILE").as_deref() == Ok("release"),
@@ -151,7 +152,7 @@ fn run() -> Result<(), String> {
         }
         Source::Prebuilt { dir, include } => {
             for lib in decide::link_libs(components) {
-                let file = dir.join(format!("lib{lib}.a"));
+                let file = dir.join(decide::library_file(&target_os, lib));
                 if !file.is_file() {
                     return Err(format!(
                         "missing {}: set ERGO_AERON_SYS_FROM_SOURCE=1 or enable the `vendored` feature \
@@ -300,10 +301,16 @@ fn cmake_build(
 
     // An undeclared libc function is a miscompile (pointers truncated to int), never a warning.
     // -fexceptions lets a Rust panic unwind through Aeron's C poll loops (the bindings mark them C-unwind).
-    let mut c_flags = format!(
-        "-fexceptions -fno-omit-frame-pointer \"-ffile-prefix-map={}=aeron\" -Werror=implicit-function-declaration",
-        src.display()
-    );
+    let target_os = env_var("CARGO_CFG_TARGET_OS")?;
+    let msvc = target_os == "windows";
+    let mut c_flags = if msvc {
+        cflags::MSVC_C_FLAGS.to_string()
+    } else {
+        format!(
+            "-fexceptions -fno-omit-frame-pointer \"-ffile-prefix-map={}=aeron\" -Werror=implicit-function-declaration",
+            src.display()
+        )
+    };
     let mut config = cmake::Config::new(src);
     let arch = env_var("CARGO_CFG_TARGET_ARCH")?;
     if flags.stage_dir.is_some() {
@@ -316,6 +323,7 @@ fn cmake_build(
             use_lto_clang(&mut config)?;
             cflags::lto_release_c_flags(&arch, flags.target_cpu.as_deref())
         }
+        None if msvc => cflags::MSVC_RELEASE_C_FLAGS.to_string(),
         None => cflags::release_c_flags(&arch, &env_var("CARGO_CFG_TARGET_VENDOR")?, flags.c_march.as_deref()),
     };
     // Set both ways: CMake keeps a cached option when the next configure in this OUT_DIR omits it.
@@ -348,8 +356,13 @@ fn cmake_build(
     }
 
     let on_off = |on: bool| if on { "ON" } else { "OFF" };
-    let gradle = stubs.join("gradle-noop");
-    let ceiling = fs::canonicalize(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let gradle = stubs.join(format!("gradle-noop{STUB_SUFFIX}"));
+    // Windows' real paths start with `\\?\`, which Git does not match
+    let ceiling = if msvc {
+        src.to_path_buf()
+    } else {
+        fs::canonicalize(src).map_err(|e| format!("{}: {e}", src.display()))?
+    };
     config
         .profile(if flags.debug { "Debug" } else { "Release" })
         // Aeron's build runs `git log` in its tree for the version SHA: a tree with no `.git` of its
@@ -368,7 +381,7 @@ fn cmake_build(
         .define("BUILD_AERON_DRIVER", on_off(components.media_driver))
         .define("BUILD_AERON_ARCHIVE_API", on_off(components.archive))
         .define("GRADLE_WRAPPER", &gradle)
-        .define("Java_JAVA_EXECUTABLE", stubs.join("java"))
+        .define("Java_JAVA_EXECUTABLE", stubs.join(format!("java{STUB_SUFFIX}")))
         .define("Java_JAR_EXECUTABLE", &gradle)
         .define("Java_JAVAC_EXECUTABLE", &gradle)
         .define("Java_JAVADOC_EXECUTABLE", &gradle)
@@ -383,7 +396,7 @@ fn cmake_build(
     if components.media_driver {
         config.define("CMAKE_PROJECT_INCLUDE", manifest_dir.join("build/aeronmd.cmake"));
     }
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+    if target_os == "macos" {
         let min = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".to_string());
         config.define("CMAKE_OSX_DEPLOYMENT_TARGET", min);
     }
@@ -393,16 +406,20 @@ fn cmake_build(
         // The driver embeds the client, but client-only consumers need the separate archive.
         targets.push("aeron_static");
     }
-    let mut dst = PathBuf::new();
+    let mut lib_dir = PathBuf::new();
     for target in targets {
-        dst = config.build_target(target).build();
+        lib_dir = config.build_target(target).build().join("build/lib");
+        // Visual Studio puts each build type in its own folder; with CMAKE_GENERATOR=Ninja there is none.
+        if msvc && lib_dir.join("Release").is_dir() {
+            lib_dir.push("Release");
+        }
         if let Some(dir) = &flags.stage_dir {
-            let name = format!("lib{target}.a");
-            fs::copy(dst.join("build/lib").join(&name), dir.join(&name))
+            let name = decide::library_file(&target_os, target);
+            fs::copy(lib_dir.join(&name), dir.join(&name))
                 .map_err(|e| format!("staging {name} in {}: {e}", dir.display()))?;
         }
     }
-    Ok(dst.join("build/lib"))
+    Ok(lib_dir)
 }
 
 /// Compiles with `CC`, which must be a clang of rustc's LLVM major for the linker to read its
@@ -455,14 +472,27 @@ fn use_lto_clang(config: &mut cmake::Config) -> Result<(), String> {
     Ok(())
 }
 
+/// Windows runs a script only by its extension.
+const STUB_SUFFIX: &str = if cfg!(windows) { ".bat" } else { "" };
+
 /// A no-op for Gradle and the Java tools, and a `java` that only answers `-version`.
 fn write_stubs(out_dir: &Path) -> Result<PathBuf, String> {
     let stubs = out_dir.join("stubs");
     fs::create_dir_all(&stubs).map_err(|e| format!("{}: {e}", stubs.display()))?;
-    let java = "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo 'openjdk version \"17.0.0\" 2021-09-14' >&2; exit 0; fi\n\
-                echo \"java stub: only -version is supported\" >&2\nexit 1\n";
-    for (name, body) in [("gradle-noop", "#!/bin/sh\nexit 0\n"), ("java", java)] {
-        let path = stubs.join(name);
+    let (gradle, java) = if cfg!(windows) {
+        (
+            "@exit /b 0\r\n",
+            "@echo openjdk version \"17.0.0\" 2021-09-14 1>&2\r\n@exit /b 0\r\n",
+        )
+    } else {
+        (
+            "#!/bin/sh\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo 'openjdk version \"17.0.0\" 2021-09-14' >&2; exit 0; fi\n\
+             echo \"java stub: only -version is supported\" >&2\nexit 1\n",
+        )
+    };
+    for (name, body) in [("gradle-noop", gradle), ("java", java)] {
+        let path = stubs.join(format!("{name}{STUB_SUFFIX}"));
         fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))?;
         make_executable(&path)?;
     }

@@ -25,6 +25,15 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
+/// The hash of a text file. On Windows it leaves out carriage returns, which Git adds there on checkout.
+fn hash_text(path: &Path) -> io::Result<u64> {
+    let mut bytes = fs::read(path)?;
+    if cfg!(windows) {
+        bytes.retain(|&b| b != b'\r');
+    }
+    Ok(fnv1a(&bytes))
+}
+
 /// Path (with `/` separators, relative to `root`) to hash, for every covered file in `root`.
 pub fn compute(root: &Path) -> io::Result<BTreeMap<String, u64>> {
     let mut hashes = BTreeMap::new();
@@ -34,7 +43,7 @@ pub fn compute(root: &Path) -> io::Result<BTreeMap<String, u64>> {
     for file in FILES {
         let path = root.join(file);
         if path.is_file() {
-            hashes.insert(file.to_string(), fnv1a(&fs::read(path)?));
+            hashes.insert(file.to_string(), hash_text(&path)?);
         }
     }
     Ok(hashes)
@@ -55,7 +64,7 @@ fn collect_headers(root: &Path, dir: &Path, hashes: &mut BTreeMap<String, u64>) 
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            hashes.insert(rel, fnv1a(&fs::read(&path)?));
+            hashes.insert(rel, hash_text(&path)?);
         }
     }
     Ok(())

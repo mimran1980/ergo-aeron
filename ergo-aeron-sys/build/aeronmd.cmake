@@ -10,6 +10,11 @@ if (CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
             set_source_files_properties("${aeronmd_c}"
                 TARGET_DIRECTORY aeron_driver_static
                 PROPERTIES COMPILE_DEFINITIONS "main=aeronmd_main")
+            if (MSVC)
+                # Otherwise the header imports getopt's variables from a DLL, and every link warns (LNK4217).
+                set_property(SOURCE "${aeronmd_c}" TARGET_DIRECTORY aeron_driver_static
+                    APPEND PROPERTY COMPILE_DEFINITIONS AERON_DLL_EXPORTS)
+            endif ()
         endif ()
     endfunction()
     # The driver target is defined in a subdirectory, after this file runs.

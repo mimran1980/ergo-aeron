@@ -65,7 +65,7 @@ warnings for a registry dependency.
 ## Building from source
 
 For production, compile the bundled Aeron source. This needs CMake 3.30 or later, C and C++
-compilers, and `make`: [install them](#install-the-build-tools) first. It needs no Java or Gradle, even with `archive`, because the bindings and
+compilers, and `make` except on Windows: [install them](#install-the-build-tools) first. It needs no Java or Gradle, even with `archive`, because the bindings and
 Archive codecs are checked in. Select it with the `vendored` feature:
 
 ```toml
@@ -74,10 +74,10 @@ ergo-aeron = { version = "0.1", features = ["vendored"] }
 ```
 
 To select it only in CI, leave the feature off and set `ERGO_AERON_SYS_FROM_SOURCE=1` there.
-Set `ERGO_AERON_SYS_C_MARCH` to the oldest deployment CPU. On Linux, add
+On Linux and macOS, set `ERGO_AERON_SYS_C_MARCH` to the oldest deployment CPU. On Linux, add
 [cross-language LTO](docs/cross-language-lto.md#production-ci-on-linux) so that Rust and
 Aeron's C code inline into each other. `-Clinker-plugin-lto` in `RUSTFLAGS` selects a source
-build by itself. It fails on macOS, and needs `CC` to name a clang with rustc's LLVM major, with
+build by itself. It fails on macOS and Windows, and needs `CC` to name a clang with rustc's LLVM major, with
 `llvm-ar` and `llvm-ranlib` beside it.
 
 The build never probes for CMake to choose a mode. With no prebuilt libraries for the target and
@@ -91,6 +91,7 @@ no source build selected, it fails. `vendored` works only on a target with check
 | Debian 13, Ubuntu 25.04 or later | `sudo apt install gcc g++ make cmake` |
 | Ubuntu 22.04 and 24.04 | `sudo apt install gcc g++ make`, then `sudo snap install cmake --classic` |
 | Alpine 3.21 or later, x86-64 | `apk add build-base linux-headers cmake` |
+| Windows | "Desktop development with C++" in the Visual Studio Installer, then `winget install Kitware.CMake` |
 
 Check the version with `cmake --version`. The `cmake` package of Debian 12 and of Ubuntu 24.04 is too old. Without `snap`,
 as in a container, take CMake from [cmake.org](https://cmake.org/download/), as
@@ -104,6 +105,7 @@ Only tests that start an Archive need Java, 17 or later, because Aeron's Archive
 | Debian 13, Ubuntu 22.04 or later | `sudo apt install openjdk-21-jdk-headless` |
 | Debian 12 | `sudo apt install openjdk-17-jdk-headless` |
 | Alpine | `apk add openjdk21-jdk` |
+| Windows | `winget install EclipseAdoptium.Temurin.21.JDK` |
 
 ### Environment variables
 
@@ -121,6 +123,9 @@ and `0` or `false` to turn it off.
 | `ERGO_AERON_SYS_C_LTO` | `thin` compiles the C code for thin LTO in a cross-language LTO build. `full`, the default, is fat LTO. |
 | `ERGO_AERON_SYS_C_DEBUG=1` | Build Aeron's C as an unoptimised CMake Debug build, so its `assert`s and bounds checks run. Selects a source build and ignores `ERGO_AERON_SYS_C_MARCH`. A release profile refuses it. |
 | `ERGO_AERON_SYS_SANITIZE` | `address` builds Aeron with its `SANITISE_BUILD` option: ASan, UBSan, and LSan where the compiler supports it. `thread` builds it with ThreadSanitizer. Selects a source build. The build does not link the sanitizer runtime. [Sanitizers](#sanitizers) shows how to link it. |
+
+On Windows, Aeron always builds with MSVC's Release options. The build refuses `ERGO_AERON_SYS_C_MARCH`,
+`ERGO_AERON_SYS_C_DEBUG=1`, `ERGO_AERON_SYS_SANITIZE` and `-Clinker-plugin-lto` there.
 
 ## Build times
 
