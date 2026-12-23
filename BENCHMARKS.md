@@ -170,8 +170,7 @@ results `INCOMPLETE`.
 ## Results
 
 Release run for 0.1.0 on 22 December 2026, on two AWS `c7a.2xlarge` hosts (AMD EPYC 9R14), called a and b, with Aeron
-1.54.4 and Rust 1.98.1. Every run finished. No code that sends or receives changed
-after the run.
+1.54.4 and Rust 1.98.1. Every run finished.
 
 **At a steady rate, ergo-aeron is level with Aeron's C API.** Round-trip time of the open-loop runs on 4 KiB pages, in
 nanoseconds, both hosts together:
@@ -190,8 +189,12 @@ nanoseconds, both hosts together:
 - **On huge pages** the medians at a steady rate were between 3 ns shorter and 11 ns longer than those of C.
 - **When each side waits for the other** (closed loop), small messages differ by at most 5 ns. With 1,024-byte messages on
   four stream pairs, ergo-aeron without cross-language LTO took 15 ns longer than C for a round trip on 4 KiB pages (572
-  against 557) and 40 ns longer on huge pages (477 against 437). We do not know why. With cross-language LTO it was 2 ns
-  longer and 12 ns shorter than C with LTO.
+  against 557) and 40 ns longer on huge pages (477 against 437). With cross-language LTO it was 2 ns longer and 12 ns
+  shorter than C with LTO.
+- **In this run our test program did more work for each poll than the C program.** We corrected it and ran profile B again,
+  closed loop and without LTO, on one host on another day. ergo-aeron took 445 ns against 434 for C on huge pages, and
+  560 against 550 on 4 KiB pages. Do not compare those figures with the ones above: the host and the day differ. All tables
+  on this page are from before the correction.
 - **Huge pages** took about 100 ns off the median round trip of profile B, and nothing off profile A.
 - **The maxima** come from hosts that AWS shares with other customers. `interrupt` means that an interrupt overlapped the
   slowest round trip, which does not prove the cause. `unexplained` means that nothing recorded did.
