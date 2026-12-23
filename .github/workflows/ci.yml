@@ -268,7 +268,7 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ steps.nightly.outputs.channel }}
-          targets: aarch64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-unknown-linux-musl
+          targets: aarch64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-unknown-linux-musl,x86_64-pc-windows-msvc
 
       - name: Install the pinned Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -293,14 +293,17 @@ jobs:
 
   prebuilt:
     name: Prebuilt (${{ matrix.target }})
-    runs-on: ${{ matrix.runner || 'macos-26' }}
+    runs-on: ${{ matrix.runner || (contains(matrix.target, 'windows') && 'windows-2022') || 'macos-26' }}
     timeout-minutes: 60
     env:
       ERGO_AERON_SYS_FROM_SOURCE: ""
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["x86_64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-gnu","aarch64-apple-darwin"]' || '["x86_64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-gnu"]') }}
+        target: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["x86_64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-gnu","aarch64-apple-darwin","x86_64-pc-windows-msvc"]' || '["x86_64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-gnu"]') }}
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
@@ -309,6 +312,8 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
     steps:
+      # Headers are compared byte for byte with the ones a Linux job checks out
+      - run: git config --global core.autocrlf false && git config --global core.eol lf
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -331,7 +336,7 @@ jobs:
           if-no-files-found: error
           overwrite: true
       - name: Verify the staged headers and standalone client
-        if: endsWith(matrix.target, '-gnu')
+        if: endsWith(matrix.target, '-gnu') || endsWith(matrix.target, '-msvc')
         run: |
           cargo test -p ergo-aeron-sys-links-test
           cargo test -p ergo-aeron-sys --test smoke
@@ -377,6 +382,12 @@ jobs:
         env:
           ERGO_AERON_SYS_FROM_SOURCE: ""
         run: scripts/check-consumer.sh
+
+  windows:
+    # The release needs it green, like every job of a dispatched run
+    name: Windows
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/windows.yml
 
   docker-examples:
     # The release builds these before it publishes anything, so CI builds them on every push too

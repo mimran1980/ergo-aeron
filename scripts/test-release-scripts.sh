@@ -188,7 +188,7 @@ check "check: names the tag" 1 "$(grep -c "tag v$version already exists" "$work/
 
 sha=0123456789abcdef0123456789abcdef01234567
 
-# Run the GitHub release step with four local archives and record the writes in order.
+# Run the GitHub release step with five local archives and record the writes in order.
 cat >"$work/bin/gh" <<'EOF2'
 #!/usr/bin/env bash
 case "$1 $2" in
@@ -211,7 +211,7 @@ esac
 EOF2
 chmod +x "$work/bin/gh"
 mkdir "$work/check/driver-archives"
-for target in a b c d; do
+for target in a b c d e; do
   echo "$target" >"$work/check/driver-archives/ergo-aeron-driver-$version-$target.tar.gz"
 done
 asset() { # asset TARGET CONTENT [STATE] -> the JSON that GitHub lists for a published archive
@@ -236,28 +236,28 @@ check "release: reject a conflicting tag" 1 "$status"
 check "release: leave a conflicting tag untouched" "" "$(cat "$work/gh.log")"
 github_release true "$sha"
 check "draft: resume succeeds" 0 "$status"
-check "draft: publish after upload" "upload v$version a b c d clobber
+check "draft: publish after upload" "upload v$version a b c d e clobber
 edit v$version --draft=false" "$(cat "$work/gh.log")"
 github_release true main
 check "draft: reject another target" 1 "$status"
 check "draft: leave another target untouched" "" "$(cat "$work/gh.log")"
 github_release true "$sha" 1
 check "draft: upload failure stops release" 1 "$status"
-check "draft: failed upload leaves draft" "upload v$version a b c d clobber" "$(cat "$work/gh.log")"
-all=$(asset a a),$(asset b b),$(asset c c),$(asset d d)
+check "draft: failed upload leaves draft" "upload v$version a b c d e clobber" "$(cat "$work/gh.log")"
+all=$(asset a a),$(asset b b),$(asset c c),$(asset d d),$(asset e e)
 github_release false main 0 "" "[$all]"
 check "published: complete release succeeds" 0 "$status"
 check "published: keep every archive" "" "$(cat "$work/gh.log")"
 github_release false main 0 "" "[$(asset a a),$(asset b b)]"
 check "published: resume succeeds" 0 "$status"
-check "published: upload only missing archives, and replace none" "upload v$version c d" "$(cat "$work/gh.log")"
+check "published: upload only missing archives, and replace none" "upload v$version c d e" "$(cat "$work/gh.log")"
 github_release false main 0 "" "[$(asset a a),$(asset b b),$(asset c c starter)]"
 check "published: an unfinished upload fails" 1 "$status"
-check "published: leave it and upload the missing one" "upload v$version d" "$(cat "$work/gh.log")"
+check "published: leave it and upload the missing ones" "upload v$version d e" "$(cat "$work/gh.log")"
 check "published: name the unfinished upload" 1 "$(grep -c "::error::unfinished uploads: .*-c.tar.gz" "$work/out")"
 github_release false main 0 "" "[$(asset a other),$(asset b b),$(asset c c)]"
 check "published: another archive under the same name fails" 1 "$status"
-check "published: keep it and upload the missing one" "upload v$version d" "$(cat "$work/gh.log")"
+check "published: keep it and upload the missing ones" "upload v$version d e" "$(cat "$work/gh.log")"
 check "published: name the archive that differs" 1 "$(grep -c "::error::.*-a.tar.gz" "$work/out")"
 github_release false main 1 "" "[$(asset a a)]"
 check "published: upload failure stops release" 1 "$status"

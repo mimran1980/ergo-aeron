@@ -12,8 +12,8 @@ if tagged=$(gh api "repos/$GH_REPO/commits/v$VERSION" --jq .sha 2>/dev/null); th
 fi
 # The archives are named for the tag `cargo binstall` looks for: v<version>.
 archives=(driver-archives/ergo-aeron-driver-"$VERSION"-*.tar.gz)
-if [[ ${#archives[@]} -ne 4 ]]; then
-  echo "::error::expected 4 driver archives for $VERSION, found ${#archives[@]}"
+if [[ ${#archives[@]} -ne 5 ]]; then
+  echo "::error::expected 5 driver archives for $VERSION, found ${#archives[@]}"
   exit 1
 fi
 

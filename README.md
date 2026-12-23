@@ -31,8 +31,8 @@ If rusteron works for you and building with CMake and Java is no trouble, you ca
 
 ## Install
 
-You need Rust 1.95 or later, on Apple silicon, x86-64 Linux or ARM64 Linux. Cargo downloads Aeron already compiled, so
-you need no CMake, C compiler or Java. For a first try, enable the media driver as well:
+You need Rust 1.95 or later, on Apple silicon, x86-64 Linux, ARM64 Linux or x86-64 Windows. Cargo downloads Aeron
+already compiled, so you need no CMake, C compiler or Java. For a first try, enable the media driver as well:
 
 ```toml
 [dependencies]

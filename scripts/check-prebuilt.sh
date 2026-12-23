@@ -10,17 +10,22 @@ fi
 
 (( ${#crates[@]} > 0 )) || { echo "empty prebuilt inventory" >&2; exit 1; }
 for crate in "${crates[@]}"; do
+    case $crate in
+        *-windows-msvc*) prefix='' suffix=lib ;;
+        *) prefix=lib suffix=a ;;
+    esac
     for lib in aeron aeron_driver aeron_archive_c_client; do
-        archive=$crate/lib/lib${lib}_static.a
+        archive=$crate/lib/$prefix${lib}_static.$suffix
         if [[ ! -s $archive ]]; then
             echo "missing or empty $archive" >&2
             exit 1
         fi
     done
     # The driver library carries Aeron's aeronmd.c under the name aeronmd_main. A byte search,
-    # because the release job checks Mach-O archives on Linux, where nm cannot read them.
-    LC_ALL=C grep -aq aeronmd_main "$crate/lib/libaeron_driver_static.a" || {
-        echo "$crate/lib/libaeron_driver_static.a has no aeronmd_main" >&2
+    # because the release job checks every target's archives on Linux, where nm cannot read Mach-O.
+    driver=$crate/lib/${prefix}aeron_driver_static.$suffix
+    LC_ALL=C grep -aq aeronmd_main "$driver" || {
+        echo "$driver has no aeronmd_main" >&2
         exit 1
     }
     # Include the driver's transport headers and all their transitive includes.

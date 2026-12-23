@@ -1,0 +1,13 @@
+[package]
+name = "ergo-aeron-sys-x86_64-pc-windows-msvc"
+version = "0.1.0+aeron.1.54.4"
+authors.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "Apache-2.0"
+readme = "../ergo-aeron-sys/README-targets.md"
+repository = "https://github.com/mimran1980/ergo-aeron"
+homepage.workspace = true
+description = "Static Aeron libraries and headers for x86_64-pc-windows-msvc, used by ergo-aeron-sys"
+links = "aeron-bin-x86_64-pc-windows-msvc"
+include = ["build.rs", "src/lib.rs", "lib/*.lib", "include/**", "LICENSE-APACHE"]

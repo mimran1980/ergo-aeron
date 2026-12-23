@@ -35,11 +35,23 @@ These targets have checked-in bindings and a Binary crate of prebuilt libraries.
 | Linux ARM64, glibc | `aarch64-unknown-linux-gnu` |
 | Linux x86-64, glibc | `x86_64-unknown-linux-gnu` |
 | Linux x86-64, musl | `x86_64-unknown-linux-musl` |
+| Windows x86-64 | `x86_64-pc-windows-msvc` |
 
 The GNU/Linux libraries are built against glibc 2.17. The glibc of the system that links your
 executable sets its floor, so link on the oldest system you deploy to. The macOS deployment
 target is 11.0. On musl, keep the last client handle alive until its callbacks have returned: dropping
 it inside its own callback can hang the client's thread.
+
+On Windows:
+
+- Link with Visual Studio 2022 or later, or its Build Tools. Rust needs one of them for this target anyway.
+- Do not set `-Ctarget-feature=+crt-static`. The build refuses it, because Aeron's C code uses the C runtime as a DLL.
+  A computer without Visual Studio needs Microsoft's
+  [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
+- Letters such as `é` work in a path if the code page of the computer has them. Any other path is refused with an error,
+  and so is every path that is not ASCII with a Japanese, Chinese or Korean code page. Use an ASCII path then. If the
+  default directory is refused, because it holds your user name, set `AERON_DIR` to an ASCII path.
+- Aeron cannot pin threads to CPUs there. Run the servers of a low-latency system on Linux.
 
 ## Local development
 
@@ -228,15 +240,21 @@ export ERGO_AERON_SYS_FROM_SOURCE=1
 The Binary crates' libraries are not in Git, so a checkout builds Aeron from source. The `just`
 recipes export `ERGO_AERON_SYS_FROM_SOURCE=1`. Export it yourself for direct Cargo commands. To
 try the prebuilt path, run `scripts/build-prebuilt.sh <triple>` and unset the variable. That
-script builds the Linux targets in Docker and Apple silicon natively.
+script builds the Linux targets in Docker, and Apple silicon and Windows natively.
+
+On Windows, run `git config --global core.autocrlf false` and `git config --global core.eol lf` before you clone,
+because the tests and scripts compare files byte for byte. Run the `just` recipes and scripts in Git Bash.
 
 After a change to `code-gen`, regenerate the wrappers with
 `cargo run -p ergo-aeron-regen -- --wrappers`. To move to another Aeron release, run
 `just update-aeron-version <tag>` on an Apple silicon Mac. It regenerates the Archive codecs,
-every target's bindings, the header manifest and the wrappers. `just regen` does the same for the
+the bindings of every Linux and macOS target, the header manifest and the wrappers. `just regen` does the same for the
 host target only, and `just regen-linux` makes one Linux target's bindings in Docker. `just regen`
 needs Java 17 or later and libclang, plus clang on Linux. `just regen-linux` needs Docker, and
-the update needs both. Then put the name and SHA-256 of the new `aeron-all` jar from Maven Central in
+the update needs both. For the Windows bindings, push the change to a `feat/*-windows` branch. Commit the
+`bindings` artifact of its Windows workflow, then regenerate the wrappers.
+
+Then put the name and SHA-256 of the new `aeron-all` jar from Maven Central in
 `docker-samples/aeron-media-driver/aeron-all.sha256`. The Docker examples and CI stop until you do.
 
 After the update, run `just check-upstream-faults`. It runs the ignored tests in

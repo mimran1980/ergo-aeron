@@ -4,6 +4,9 @@
 
 ### Added
 
+- Windows on x86-64 (`x86_64-pc-windows-msvc`): the client, the Archive client, the media driver and the three driver
+  programs, with prebuilt Aeron libraries. See [what differs
+  there](https://mimran1980.github.io/ergo-aeron/BUILD.html#supported-targets).
 - `archive.wait_for_recording(stream_id, session_id, timeout)` waits until the Archive records a stream and returns its
   `RecordingProgress`. `wait_for_recording_id` does it by recording ID. If there is no recording, the error says why
   when time permits.
