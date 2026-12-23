@@ -2973,6 +2973,22 @@ mod tests {
                 sleep(Duration::from_millis(1));
             }
             assert_eq!(received.as_deref(), Some(payload.as_slice()));
+            // `default()` replays from the start, so it gets the message that is already recorded
+            let params = AeronArchiveReplayParams::default();
+            let default_replay = archive.start_replay(recording_id, c"aeron:ipc?term-length=64k", 1554, &params)?;
+            let channel = format!("aeron:ipc?session-id={}", default_replay.image_session_id()).into_c_string();
+            let subscription = aeron.add_subscription(&channel, 1554, valgrind_timeout(60))?;
+            let mut replayed = None;
+            while replayed.is_none() {
+                subscription.poll_fragments(|buffer, _| replayed = Some(buffer.to_vec()), 10)?;
+                assert!(
+                    Instant::now() < deadline,
+                    "replay with default params delivered nothing"
+                );
+                sleep(Duration::from_millis(1));
+            }
+            assert_eq!(replayed.as_deref(), Some(payload.as_slice()));
+            archive.stop_replay(default_replay)?;
             archive.stop_replay(replay)?;
             archive.stop_recording_subscription(registration)?;
             Ok(())

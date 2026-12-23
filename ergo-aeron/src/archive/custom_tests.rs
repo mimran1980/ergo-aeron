@@ -372,6 +372,14 @@ fn replay_builder_defaults_match_native_defaults_except_the_limit() -> Result<()
 }
 
 #[test]
+fn default_replay_params_are_what_c_init_gives() {
+    let mut native = aeron_archive_replay_params_t::default();
+    // SAFETY: native init writes only to this live params struct.
+    assert_eq!(unsafe { aeron_archive_replay_params_init(&mut native) }, 0);
+    assert_eq!(*AeronArchiveReplayParams::default().get_inner_ref(), native);
+}
+
+#[test]
 fn replay_limits_map_to_the_native_length() -> Result<(), AeronCError> {
     let length = |limit| {
         AeronArchiveReplayParams::builder()

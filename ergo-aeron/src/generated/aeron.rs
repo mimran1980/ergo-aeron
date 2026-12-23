@@ -7785,61 +7785,6 @@ impl AeronContext<CResource<aeron_context_t>> {
     #[doc = "This handle keeps the callback alive until C cleanup finishes. Borrowed handles cannot, so they do not have this method."]
     #[doc = "Dropping the handler does not unregister the callback."]
     #[doc = "Returns the [`SharedHandler`] so you can access its state. You can pass a closure with a matching signature."]
-    pub fn set_publication_error_frame_handler<
-        AeronPublicationErrorFrameHandlerHandlerImpl: AeronPublicationErrorFrameHandlerCallback + Send + 'static,
-    >(
-        &self,
-        handler: Option<AeronPublicationErrorFrameHandlerHandlerImpl>,
-    ) -> Result<Option<SharedHandler<AeronPublicationErrorFrameHandlerHandlerImpl>>, AeronCError> {
-        let handler = handler.map(SharedHandler::new_shared);
-        let handler_raw = handler
-            .as_ref()
-            .map(|m| m.as_raw())
-            .unwrap_or_else(|| std::ptr::null_mut());
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_context_set_publication_error_frame_handler),
-                [
-                    concat!("context", ": ", stringify!(*mut aeron_context_t)).to_string(),
-                    concat!("handler", ": ", stringify!(aeron_publication_error_frame_handler_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_context_set_publication_error_frame_handler(
-                self.get_inner(),
-                {
-                    let callback: aeron_publication_error_frame_handler_t = if handler_raw.is_null() {
-                        None
-                    } else {
-                        Some(
-                            aeron_publication_error_frame_handler_t_callback::<
-                                AeronPublicationErrorFrameHandlerHandlerImpl,
-                                SharedCallback,
-                            >,
-                        )
-                    };
-                    callback
-                },
-                handler_raw,
-            );
-            let __outcome = AeronCError::check_status(result);
-            if result >= 0 {
-                if let Some(__handler) = &handler {
-                    self.inner.owner().add_dependency(__handler.clone());
-                }
-            }
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            __outcome.map(|_| handler)
-        }
-    }
-    #[inline]
-    #[doc = ""]
-    #[doc = "This handle keeps the callback alive until C cleanup finishes. Borrowed handles cannot, so they do not have this method."]
-    #[doc = "Dropping the handler does not unregister the callback."]
-    #[doc = "Returns the [`SharedHandler`] so you can access its state. You can pass a closure with a matching signature."]
     pub fn set_on_new_publication<AeronNewPublicationHandlerImpl: AeronNewPublicationCallback + Send + 'static>(
         &self,
         handler: Option<AeronNewPublicationHandlerImpl>,
@@ -29614,6 +29559,8 @@ impl AeronArchiveContext<CResource<aeron_archive_context_t>> {
     #[inline]
     #[doc = "Specify the callback to which recording signals are dispatched while polling for control responses."]
     #[doc = ""]
+    #[doc = "Do not send an Archive request from this callback: the program can hang."]
+    #[doc = ""]
     #[doc = "Replaces this context's handler after a successful registration. Existing connections keep the handler they copied when connecting. Do not call this from the handler it replaces, because that frees the running handler."]
     #[doc = "Dropping the handler does not unregister the callback."]
     #[doc = "Returns the [`SharedHandler`] so you can access its state. You can pass a closure with a matching signature."]
@@ -29677,6 +29624,8 @@ impl AeronArchiveContext<CResource<aeron_archive_context_t>> {
     #[inline]
     #[doc = "Specify the callback to which errors are dispatched while executing archive client commands."]
     #[doc = ""]
+    #[doc = "Do not send an Archive request from this callback: the program can hang."]
+    #[doc = ""]
     #[doc = "Replaces this context's handler after a successful registration. Existing connections keep the handler they copied when connecting. Do not call this from the handler it replaces, because that frees the running handler."]
     #[doc = "Dropping the handler does not unregister the callback."]
     #[doc = "Returns the [`SharedHandler`] so you can access its state. You can pass a closure with a matching signature."]
@@ -29727,6 +29676,8 @@ impl AeronArchiveContext<CResource<aeron_archive_context_t>> {
     #[doc = "Specify the callback to be invoked in addition to any invoker used by the Aeron instance."]
     #[doc = " \n"]
     #[doc = " Useful when running in a low thread count environment."]
+    #[doc = ""]
+    #[doc = "Do not send an Archive request from this callback: the program hangs."]
     #[doc = ""]
     #[doc = "Replaces this context's handler after a successful registration. Existing connections keep the handler they copied when connecting. Do not call this from the handler it replaces, because that frees the running handler."]
     #[doc = "Dropping the handler does not unregister the callback."]
@@ -35955,6 +35906,8 @@ impl<S: ResourceStorage<aeron_archive_replay_params_t>> AeronArchiveReplayParams
     }
     #[inline]
     #[doc = "Initialize an `AeronArchiveReplayParams` with the default values."]
+    #[doc = ""]
+    #[doc = "The defaults replay from the start of the recording and follow it while it is still recording. `AeronArchiveReplayParams::builder()` stops at what is recorded."]
     pub fn init(&self) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
@@ -36097,8 +36050,13 @@ impl<S: ResourceStorage<aeron_archive_replay_params_t>> From<AeronArchiveReplayP
 }
 #[cfg(feature = "archive")]
 impl Default for AeronArchiveReplayParams<CResource<aeron_archive_replay_params_t>> {
+    #[doc = "Aeron's defaults, as `aeron_archive_replay_params_init` sets them."]
+    #[doc = ""]
+    #[doc = "The defaults replay from the start of the recording and follow it while it is still recording. `AeronArchiveReplayParams::builder()` stops at what is recorded."]
     fn default() -> Self {
-        AeronArchiveReplayParams::new_zeroed_on_heap()
+        let value = AeronArchiveReplayParams::new_zeroed_on_heap();
+        let _ = value.init();
+        value
     }
 }
 #[cfg(feature = "archive")]
@@ -44052,6 +44010,8 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
         }
     }
     #[inline]
+    #[doc = ""]
+    #[doc = "Use 1 to 256. Zero does not turn retransmits off: Aeron does not check it, and the driver corrupts its memory on the first NAK for a multicast or multi-destination publication."]
     pub fn set_max_resend(&self, value: u32) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]

@@ -42,6 +42,9 @@
   driver read past the end of an array.
 - `on_notification` of `OutgoingInterceptor` and `IncomingInterceptor` returns nothing: remove `-> i32` and the returned
   number. A negative number for a removal made the media driver use memory that it had freed.
+- `AeronContext::set_publication_error_frame_handler` takes the handler, not an `Option`, and returns its
+  `SharedHandler`: remove `Some(..)`, and drop a call that passed `None`. `None` crashed the program when an error frame
+  arrived.
 
 ### Fixed
 
@@ -54,6 +57,8 @@
 - `Aeron::connect_dir` returns an error for a directory with a NUL inside. It panicked.
 - A replay merge that the Archive refuses gives the Archive's error code, such as `UnknownRecording`. It gave the code of
   a system error, such as 5 for an I/O error.
+- `AeronArchiveReplayParams::default()` asked for a replay of length 0. It gives Aeron's defaults: a replay from the
+  start that follows the recording. `builder()` stops at what is recorded.
 - The tests of the crate from crates.io compile and run with `cargo test --all-features`.
 
 ## 0.1.0+aeron.1.54.4 - 2026-12-23

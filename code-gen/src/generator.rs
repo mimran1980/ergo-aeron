@@ -5137,11 +5137,32 @@ pub(crate) fn generate_wrapper(
             }
         };
 
+        // C's `_init` for a struct that the caller owns holds its defaults, which zeros need not be
+        let own_init = wrapper.methods.iter().find(|method| {
+            method.fn_name.ends_with("_init")
+                && matches!(method.arguments.as_slice(), [argument] if argument.is_single_mut_pointer())
+        });
         let default_value = if wrapper.zeroed_is_valid(wrappers) || wrapper.has(TypeFact::OutputSlot) {
+            let (docs, value) = match own_init {
+                Some(init) => {
+                    let method = format_ident!("{}", init.struct_method_name);
+                    let source = format!("Aeron's defaults, as `{}` sets them.", init.fn_name);
+                    let more = undocumented(init);
+                    let value = quote! {
+                        let value = #class_name::new_zeroed_on_heap();
+                        // It fails only for a null pointer
+                        let _ = value.#method();
+                        value
+                    };
+                    (quote! { #[doc = #source] #(#more)* }, value)
+                }
+                None => (quote! {}, quote! { #class_name::new_zeroed_on_heap() }),
+            };
             quote! {
                 impl Default for #class_name<CResource<#type_name>> {
+                    #docs
                     fn default() -> Self {
-                        #class_name::new_zeroed_on_heap()
+                        #value
                     }
                 }
 

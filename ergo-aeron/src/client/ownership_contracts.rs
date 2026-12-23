@@ -705,3 +705,14 @@ fn record_constructor_copies_its_text() {}
 /// }
 /// ```
 fn counter_key_bytes_requires_unsafe() {}
+
+/// Aeron calls the publication error frame handler without a check, so the setter takes a handler,
+/// not an `Option`
+///
+/// ```compile_fail,E0277
+/// # use ergo_aeron::*;
+/// fn check(context: &AeronContext) {
+///     context.set_publication_error_frame_handler(None::<NoHandler>).unwrap();
+/// }
+/// ```
+fn publication_error_frame_handler_is_required() {}

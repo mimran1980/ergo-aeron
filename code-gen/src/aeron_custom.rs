@@ -681,6 +681,48 @@ impl AeronContext {
         }))?;
         Ok(())
     }
+
+    /// Handle the error frames about your publications, which a subscriber sends when, for example, it
+    /// rejects one. Aeron's own handler does nothing. This takes a handler, not an `Option`, because
+    /// Aeron calls it without a check.
+    ///
+    /// Call this before `Aeron::new`, which copies the handler. It runs on the client conductor, so do
+    /// not block in it.
+    /// This handle keeps the callback alive until C cleanup finishes. Borrowed handles cannot, so
+    /// they do not have this method.
+    /// Dropping the handler does not unregister the callback.
+    /// Returns the [`SharedHandler`] so you can access its state. You can pass a closure with a
+    /// matching signature.
+    #[inline]
+    pub fn set_publication_error_frame_handler<
+        AeronPublicationErrorFrameHandlerHandlerImpl: AeronPublicationErrorFrameHandlerCallback + Send + 'static,
+    >(
+        &self,
+        handler: AeronPublicationErrorFrameHandlerHandlerImpl,
+    ) -> Result<SharedHandler<AeronPublicationErrorFrameHandlerHandlerImpl>, AeronCError> {
+        let handler = SharedHandler::new_shared(handler);
+        // SAFETY: the context is live and keeps the handler, whose type matches the callback.
+        let result = unsafe {
+            aeron_context_set_publication_error_frame_handler(
+                self.get_inner(),
+                Some(
+                    aeron_publication_error_frame_handler_t_callback::<
+                        AeronPublicationErrorFrameHandlerHandlerImpl,
+                        SharedCallback,
+                    >,
+                ),
+                handler.as_raw(),
+            )
+        };
+        // Read C's error before a logger can call C and replace it
+        let outcome = AeronCError::check_status(result);
+        #[cfg(feature = "log-c-bindings")]
+        log::info!("aeron_context_set_publication_error_frame_handler() -> {result}");
+        outcome?;
+        // A client copies the handler when it is created, so a later call must not free the one it uses
+        self.inner.owner().add_dependency(handler.clone());
+        Ok(handler)
+    }
 }
 
 impl Aeron {

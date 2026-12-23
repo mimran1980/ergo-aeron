@@ -855,6 +855,8 @@ pub struct AeronArchiveReplayParamsBuilder {
 }
 
 impl AeronArchiveReplayParams {
+    /// Its replay stops at what is recorded. `AeronArchiveReplayParams::default()` follows a
+    /// recording that is still being made.
     pub const fn builder() -> AeronArchiveReplayParamsBuilder {
         AeronArchiveReplayParamsBuilder {
             bounding_limit_counter_id: AERON_NULL_COUNTER_ID,

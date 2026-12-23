@@ -223,6 +223,28 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
             "Each supplier must accept the registered state and return null or credentials that remain valid until `on_free`, since C reads them after the callback returns. Prefer `set_credentials_supplier_handler`.",
         )],
     ),
+    // C runs the next three while a request waits for its answer. Its lock is recursive, so it lets
+    // them send a request, but the handler's std Mutex is not: the callback cannot run again inside
+    // that request. The invoker runs in every wait, so it always does; the others only when an error
+    // or a signal arrives during the wait
+    (
+        "aeron_archive_context_set_delegating_invoker",
+        &[Undocumented(
+            "Do not send an Archive request from this callback: the program hangs.",
+        )],
+    ),
+    (
+        "aeron_archive_context_set_error_handler",
+        &[Undocumented(
+            "Do not send an Archive request from this callback: the program can hang.",
+        )],
+    ),
+    (
+        "aeron_archive_context_set_recording_signal_consumer",
+        &[Undocumented(
+            "Do not send an Archive request from this callback: the program can hang.",
+        )],
+    ),
     ("aeron_archive_extend_recording", &[Undocumented(RECORDING_REQUEST)]),
     (
         "aeron_archive_find_last_matching_recording",
@@ -278,6 +300,12 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
         ],
     ),
     ("aeron_archive_replay_merge_poll", &[SetsAnswerNumber, Unwinds]),
+    (
+        "aeron_archive_replay_params_init",
+        &[Undocumented(
+            "The defaults replay from the start of the recording and follow it while it is still recording. `AeronArchiveReplayParams::builder()` stops at what is recorded.",
+        )],
+    ),
     ("aeron_archive_start_recording", &[Undocumented(RECORDING_REQUEST)]),
     // aeron_client.c accepts both counter types
     (
@@ -325,6 +353,14 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
     (
         "aeron_driver_context_get_resolver_bootstrap_resolution_interval_ns",
         &[MisleadingName("get_resolver_bootstrap_neighbor_resolution_interval_ns")],
+    ),
+    // aeron_retransmit_handler.c allocates `max_resend` entries for a stream with several receivers
+    // and writes the first one without a check. The URI and environment paths allow only 1 to 256
+    (
+        "aeron_driver_context_set_max_resend",
+        &[Undocumented(
+            "Use 1 to 256. Zero does not turn retransmits off: Aeron does not check it, and the driver corrupts its memory on the first NAK for a multicast or multi-destination publication.",
+        )],
     ),
     (
         "aeron_driver_context_set_udp_channel_transport_bindings",

@@ -80,7 +80,7 @@ pub fn start_archive(
     // default to create the driver directory
     aeron_context.set_driver_timeout(valgrind_timeout(60))?;
     let publication_errors = SharedHandler::new_shared(AeronPublicationErrorFrameHandlerLogger);
-    aeron_context.set_publication_error_frame_handler(Some(publication_errors.clone()))?;
+    aeron_context.set_publication_error_frame_handler(publication_errors.clone())?;
     let errors = SharedHandler::new_shared(ErrorCount::default());
     aeron_context.set_error_handler(Some(errors.clone()))?;
     let aeron = Aeron::new(&aeron_context)?;
