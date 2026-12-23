@@ -37172,6 +37172,8 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " \n - `recording_stream_id` the stream id of the publication to be recorded"]
     #[doc = " \n - `source_location` the source location of the publication to be recorded"]
     #[doc = " \n - `auto_stop` should the recording be automatically stopped when complete"]
+    #[doc = ""]
+    #[doc = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then. Call `wait_for_recording` next, with time to spare. It returns that error, unless the Archive context has an error handler, which then gets it. An error in the last second of the timeout can be lost."]
     pub fn start_recording(
         &self,
         recording_channel: &std::ffi::CStr,
@@ -38463,6 +38465,8 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " \n - `recording_stream_id` the stream id of the publication to be recorded"]
     #[doc = " \n - `source_location` the source location of the publication to be recorded"]
     #[doc = " \n - `auto_stop` should the recording be automatically stopped when complete"]
+    #[doc = ""]
+    #[doc = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then. Call `wait_for_recording` next, with time to spare. It returns that error, unless the Archive context has an error handler, which then gets it. An error in the last second of the timeout can be lost."]
     pub fn extend_recording(
         &self,
         recording_id: i64,

@@ -15,10 +15,7 @@
 //! cargo run --release --features archive,media-driver --example replay_merge
 //! ```
 
-use ergo_aeron::testing::{
-    EmbeddedArchiveMediaDriverProcess, find_counter_id_by_session_blocking, find_unused_udp_ports,
-    get_recording_id_blocking,
-};
+use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports};
 use ergo_aeron::*;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -84,15 +81,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         AutoStop::Enabled,
     )?;
 
-    // Find the recording's counter once, rather than scanning every counter on each check.
-    let counters = aeron.counters_reader();
-    let counter_id = find_counter_id_by_session_blocking(
-        &counters,
-        session_id,
-        Some(archive.get_archive_id()),
-        Duration::from_secs(10),
-    )?;
-    let recording_id = get_recording_id_blocking(&counters, counter_id, Duration::from_secs(5))?;
+    // The Archive joins over the network. What you send before that is not recorded
+    let recording = archive.wait_for_recording(STREAM_ID, session_id, Duration::from_secs(10))?;
 
     // Publish the history on this thread as fast as flow control allows.
     let mut published = 0u64;
@@ -116,7 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &cformat!("aeron:udp?session-id={session_id}"),
         c"aeron:udp?endpoint=localhost:0", // replay destination (ephemeral)
         &cformat!("aeron:udp?endpoint=localhost:{live_port}|control={control_endpoint}"),
-        recording_id,
+        recording.recording_id(),
         0,                       // start position: from the beginning
         Duration::from_secs(10), // give up after this long without progress
     )?;
@@ -136,7 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("the merge did not finish in time".into());
         }
         // the live stream goes on while the joiner catches up
-        publish_live(&publication, &counters, (counter_id, recording_id), &mut published)?;
+        publish_live(&publication, &recording, &mut published)?;
         // recording signals arrive on the other connection
         archive.do_work()?;
         // A failed merge and Archive errors arrive as Err here
@@ -155,7 +145,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut idle = BackoffIdleStrategy::new();
     while live_received < 1_000 && start.elapsed() < Duration::from_secs(10) {
         let published_before = published;
-        publish_live(&publication, &counters, (counter_id, recording_id), &mut published)?;
+        publish_live(&publication, &recording, &mut published)?;
         let polled = subscription.poll_fragments(|_buf, _hdr| live_received += 1, 256)?;
         // Back off only when neither the publish nor the poll made progress
         idle.idle(polled + i32::from(published != published_before));
@@ -171,16 +161,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// so it stays caught up; does nothing until then.
 fn publish_live(
     publication: &AeronPublication,
-    counters: &AeronCountersReader<impl ResourceStorage<bindings::aeron_counters_reader_t>>,
-    (counter_id, recording_id): (i32, i64),
+    recording: &RecordingProgress,
     published: &mut u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if counters.get_counter_value(counter_id)? < publication.position() {
-        // a stopped recording never catches up, and its counter id may be reused
-        if !RecordingPos::is_active(counters, counter_id, recording_id)? {
-            return Err(format!("recording {recording_id} stopped").into());
-        }
-        return Ok(());
+    match recording.check()? {
+        RecordingState::Recording(recorded) if recorded >= publication.position() => {}
+        RecordingState::Recording(_) => return Ok(()),
+        // a stopped recording never catches up
+        ended => return Err(format!("recording {}: {ended:?}", recording.recording_id()).into()),
     }
     match publication.offer(format!("message-{published}").as_bytes()) {
         Ok(_) => *published += 1,

@@ -116,7 +116,7 @@ has the complete list, with what is safe and what is `unsafe`.
 | `RecordingPos::find_counter_id_by_session_in_archive(r, id, archive)` | `find_counter_id_by_session(r, id, Some(archive))`, which returns `Option<i32>`. The same for `find_counter_id_by_recording_id_in_archive`. `find_counter_id_by_recording_id(r, id)` takes a third argument, `None` for any Archive |
 | `publication.is_archive_position_with(length)` | `RecordingProgress::new(&client, counter_id)?`, then `check()?` in your loop |
 | `counters.aeron_archive_recording_pos_find_counter_id_by_recording_id(id, archive)` and the raw calls beside it | The same calls return `Option`. `RecordingPos` has the easier ones |
-| `RecordingPos::get_recording_id_block` | `testing::get_recording_id_blocking` in tests. Elsewhere call `get_recording_id` from your loop |
+| `RecordingPos::get_recording_id_block` | `archive.wait_for_recording(stream_id, session_id, timeout)?.recording_id()` |
 | `AeronArchiveReplayMerge::new(.., Aeron::epoch_clock(), 10_000)` | `new(.., Duration::from_secs(10))`, or `new_at` with a `ReplayMergeClock` |
 | `persistent_subscription_builder()?` | `PersistentSubscriptionBuilder::new()?`. `live_stream_id`, `replay_stream_id`, `recording_id`, `start_position` and `listener` return the builder, not a `Result`: drop the `?` |
 | `start_from_live()?`, `start_from_beginning()?`, `start_position(n)?` | `start_position(StartPosition::Live)`, `StartPosition::Beginning`, `StartPosition::At(n)` |

@@ -12,10 +12,7 @@
 //! cargo run --release --features archive,media-driver --example recording_throughput
 //! ```
 
-use ergo_aeron::testing::{
-    EmbeddedArchiveMediaDriverProcess, find_counter_id_by_session_blocking, find_unused_udp_ports,
-    get_recording_id_blocking,
-};
+use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports};
 use ergo_aeron::*;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -46,10 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let publication = aeron
         .async_add_exclusive_publication(AERON_IPC_STREAM, STREAM_ID)?
         .poll_blocking(Duration::from_secs(5))?;
-    let start_wait = Instant::now();
-    while !publication.is_connected() && start_wait.elapsed() < Duration::from_secs(5) {
-        sleep(Duration::from_millis(10));
-    }
+    let recording = archive.wait_for_recording(STREAM_ID, publication.session_id(), Duration::from_secs(5))?;
 
     let message = vec![7u8; MESSAGE_LENGTH];
     let mut back_pressure = 0u64;
@@ -75,18 +69,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // how long until the archiver has everything on disk?
-    let session_id = publication.get_constants()?.session_id();
-    let counters = aeron.counters_reader();
-    let counter_id = find_counter_id_by_session_blocking(
-        &counters,
-        session_id,
-        Some(archive.get_archive_id()),
-        Duration::from_secs(5),
-    )?;
-    let recording_id = get_recording_id_blocking(&counters, counter_id, Duration::from_secs(5))?;
     let target = publication.position();
     let catchup_start = Instant::now();
-    while counters.get_counter_value(counter_id)? < target {
+    while recording.check()? != RecordingState::Recording(target) {
         if catchup_start.elapsed() > Duration::from_secs(30) {
             return Err("archiver did not catch up".into());
         }
@@ -114,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     })?;
     assert!(count >= 1, "expected at least our recording to be listed");
-    assert_eq!(recording_id, 0, "first recording in a fresh archive");
+    assert_eq!(recording.recording_id(), 0, "first recording in a fresh archive");
     println!("({count} recording(s))");
 
     drop(publication);

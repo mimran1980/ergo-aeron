@@ -19,6 +19,7 @@ Only the first two calls belong in a busy loop. Make the others on a thread that
 | `ps.poll_messages(..)` on a [persistent subscription](#persistent-subscriptions) | Polls its Archive connection, then delivers messages |
 | `archive.do_work()`, `archive.poll_for_error()` | A lock, and one look for an answer from the Archive |
 | `publication.get_archive_position()` | A lock and a scan of all the driver's counters |
+| `archive.wait_for_recording(..)` | Blocks until the recording runs. Scans the counters every millisecond |
 | Every request, such as `start_recording`, `start_replay` or `list_recordings_fn` | Waits for the Archive's answer. Sleeps for up to 1 ms between looks |
 
 To change how requests wait, create the context with
@@ -28,21 +29,40 @@ To change how requests wait, create the context with
 ## Waiting for a recording
 
 The Archive shows how far it has recorded in a counter, which clients of the same media driver can read.
-[`wait_for_recording`](archive.md#2-wait-for-the-archive) does it in three steps:
 
-1. Find the counter with `RecordingPos::find_counter_id_by_session`. It returns `None` until the Archive has
-   created the counter, so look again on the next pass.
-2. Create a `RecordingProgress` from the counter ID.
-3. Call `check()` on each pass. It never waits. Compare the position with the one that your last `offer` returned.
+1. After you start or extend a recording, call `archive.wait_for_recording(stream_id, session_id, timeout)?`. It waits
+   until the Archive records, and returns a `RecordingProgress`. If you know the recording ID, call
+   `archive.wait_for_recording_id(id, timeout)?`.
+2. Call `check()` on each pass of your loop. It never waits. Compare the position with the one that your last `offer`
+   returned, as the [record and replay example](archive.md#2-wait-for-the-archive) does.
 
 | `check()` returns | What to do |
 | --- | --- |
 | `Recording(position)` | The Archive has everything up to `position` |
 | `Stopped`, `CounterReplaced` | The recording has ended. It may still have reached your position: compare `archive.get_stop_position(id)` |
 
-- Pass the ID from `archive.get_archive_id()` to the lookup when several Archives share the driver.
-- If you choose session IDs yourself, several recorded streams can have the same one. Then use
-  `find_counter_id_by_recording_id`, not the session ID lookup or `publication.get_archive_position()`.
+When the wait fails, the error says why:
+
+| Error | Cause |
+| --- | --- |
+| `the Archive has no recording of session .. on stream ..` | You did not call `start_recording`, or its channel or stream ID is not the publication's |
+| `recording .. stopped at position ..` | The publication has closed, or somebody stopped the recording |
+| `the Archive is not on this client's media driver ..` | Your client uses another driver than the Archive, or the Archive is older than 1.49 |
+| `there was no time to ask the Archive why` | The timeout is only a few milliseconds |
+| `recordings .. and .. both have session ..` | Two channels use the same stream ID and session ID. Wait by recording ID |
+| An error from the Archive, such as `cannot extend recording ..` | The Archive accepted your request, and could not record. If the Archive context has an error handler, that gets this error and the wait times out |
+
+**In a loop that must not wait**, look the counter up yourself:
+
+1. Call `RecordingPos::find_counter_id_by_stream(&counters, stream_id, session_id, Some(archive_id))?`, or
+   `find_counter_id_by_recording_id`. Take `archive_id` from `archive.get_archive_id()`. **Do this only for an Archive on
+   your client's own driver.** An Archive on another host can have the same ID as a local one. To rule that out, give each
+   Archive its own with `-Daeron.archive.id`.
+2. If the answer is `None`, the Archive does not record yet. Try again on a later pass.
+3. Create the progress with `RecordingProgress::new(&client, counter_id)?`.
+
+`find_counter_id_by_session` does not check the stream. If you choose session IDs yourself, several streams can have
+the same one, and it can return another stream's counter.
 
 **On another host**, you cannot read that counter. Ask the Archive instead:
 
@@ -163,7 +183,7 @@ To continue a recording that stopped:
    `AeronUriStringBuilder::set_initial_position`, and the recording's MTU with `mtu_length`. The error
    `existing publication has clashing sessionId` means that the old publication is not gone yet. Try again.
 3. Call `archive.extend_recording`.
-4. Send nothing until the recording's [position counter](#waiting-for-a-recording) exists.
+4. Send nothing until `archive.wait_for_recording_id` [has returned](#waiting-for-a-recording).
 
 The `resume` function of the [reconnect example](../ergo-aeron/examples/reconnect.rs) does this.
 
@@ -215,6 +235,11 @@ An error can also arrive after you stopped waiting for it. If you hold an Archiv
 now and then on its thread:
 
 - It passes late errors to the context's error handler. Without a handler it returns them.
+- Without a handler, the next request drops a late error. After `start_recording` or `extend_recording`, call
+  [`wait_for_recording`](#waiting-for-a-recording) before any other request, with a timeout of a few seconds. It
+  returns the error of an Archive that refuses when it sees the publication. An error in the last second of the timeout
+  can be lost, because the wait then asks the Archive for the reason. A recording that fails later, for example because the disk is full, stops:
+  `check()` then returns `Stopped`, and `archive.do_work()` returns the error.
 - It passes recording signals, such as start and stop, to the context's signal consumer.
 - It returns an error when the connection is lost, before your next request finds out.
 

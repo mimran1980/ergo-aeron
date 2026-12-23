@@ -256,6 +256,8 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_drive
 | `stop_recording_subscription(&self, i64) -> Result<i32, AeronArchiveError>` | safe | `stop_recording_subscription(&self, RecordingSubscriptionId) -> Result<i32, AeronArchiveError>` | safe |  |
 | `stop_replay(&self, i64) -> Result<i32, AeronArchiveError>` | safe | `stop_replay(&self, ReplaySessionId) -> Result<i32, AeronArchiveError>` | safe |  |
 | `try_stop_recording_subscription(&self, i64) -> Result<bool, AeronArchiveError>` | safe | `try_stop_recording_subscription(&self, RecordingSubscriptionId) -> Result<bool, AeronArchiveError>` | safe |  |
+| — | — | `wait_for_recording(&self, i32, i32, Duration) -> Result<RecordingProgress, AeronCError>` | safe | Waits until the Archive records a stream ID and session ID. |
+| — | — | `wait_for_recording_id(&self, i64, Duration) -> Result<RecordingProgress, AeronCError>` | safe |  |
 
 ## `AeronArchiveContext`
 
@@ -492,6 +494,7 @@ Unchanged, but these no longer return an error when the context is already in us
 | `find_counter_id_by_recording_id_in_archive(&AeronCountersReader, i64, i64) -> i32` | safe | `find_counter_id_by_recording_id(&AeronCountersReader, i64, Option<i64>) -> Option<i32>` | safe | Pass Some(archive_id). None in the result means no counter. |
 | `find_counter_id_by_session(&AeronCountersReader, i32) -> i32` | safe | `find_counter_id_by_session(&AeronCountersReader, i32, Option<i64>) -> Option<i32>` | safe |  |
 | `find_counter_id_by_session_in_archive(&AeronCountersReader, i32, i64) -> i32` | safe | `find_counter_id_by_session(&AeronCountersReader, i32, Option<i64>) -> Option<i32>` | safe | Pass Some(archive_id). None in the result means no counter. |
+| — | — | `find_counter_id_by_stream(&AeronCountersReader, i32, i32, Option<i64>) -> Result<Option<i32>, AeronCError>` | safe | Checks the stream ID too. |
 | `get_recording_id_block(&AeronCountersReader, i32, Duration) -> Result<i64, AeronCError>` | safe | `testing::get_recording_id_blocking(&AeronCountersReader, i32, Duration) -> Result<i64, AeronCError>` | safe | In production poll RecordingPos::get_recording_id. On expiry the test helper returns TimedOut. Only the message retains the last lookup error. |
 
 ## `AeronArchiveRecordingSubscriptionDescriptor`

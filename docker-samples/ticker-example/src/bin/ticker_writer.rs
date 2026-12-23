@@ -23,18 +23,8 @@ async fn main() -> Result<()> {
             let session = publication.session_id();
             let channel = cformat!("aeron:ipc?session-id={session}");
             let recording = archive.start_recording(&channel, STREAM, SourceLocation::Local, AutoStop::Enabled)?;
-            // The Archive allocates the recording's position counter a moment after the recording starts.
-            let start = Instant::now();
-            let progress = loop {
-                let archive_id = Some(archive.get_archive_id());
-                let counter = RecordingPos::find_counter_id_by_session(&client.counters_reader(), session, archive_id);
-                match counter.map(|counter| RecordingProgress::new(&client, counter)) {
-                    Some(Ok(progress)) => break progress,
-                    Some(Err(e)) if start.elapsed() > TIMEOUT => return Err(e.into()),
-                    None if start.elapsed() > TIMEOUT => return Err("the recording did not start in time".into()),
-                    _ => sleep(Duration::from_millis(1)).await,
-                }
-            };
+            // Blocks, as the requests above do. Nothing else runs yet.
+            let progress = archive.wait_for_recording(STREAM, session, TIMEOUT)?;
             println!("recording stream {STREAM} as id={}", progress.recording_id());
 
             // Cancel even an idle WebSocket read or a stalled handshake.

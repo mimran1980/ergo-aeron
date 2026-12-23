@@ -71,8 +71,9 @@ These steps are the [record_and_replay example](../ergo-aeron/examples/record_an
 
 ### 1. Record
 
-Ask the Archive to record a stream, then publish on it. The `offer` helper
-[retries as shown before](client.md#publish-message).
+Ask the Archive to record a stream and add the publication. The Archive starts to record a moment later, and
+`wait_for_recording` waits for that. Then send. The `offer` helper [retries as shown
+before](client.md#publish-message).
 
 ```rust,ignore
 {{#include ../ergo-aeron/examples/record_and_replay.rs:record}}
@@ -83,8 +84,8 @@ Ask the Archive to record a stream, then publish on it. The `offer` helper
   still send on the stream**. For several publishers use `Disabled`, and pass the ID that `start_recording` returned
   to `stop_recording_subscription`.
 - `SourceLocation::Local` is for a publication on the Archive's own driver. For a stream from another host, use
-  `Remote`. The Archive joins that one over the network, and another receiver can be faster. So wait until the
-  [recording exists](archive-guide.md#waiting-for-a-recording) before you send.
+  `Remote`. The Archive joins that one over the network, and another receiver can be faster. Without the wait, the
+  first messages can be missing from the recording.
 - **For a local UDP stream, also run a receiver.** The Archive reads the publisher's log directly then, which by default
   does not count as a subscriber. Without a receiver, `offer` returns `NotConnected`. To publish without one, add
   `ssc=true` to the publication's channel.
@@ -98,8 +99,15 @@ Ask the Archive to record a stream, then publish on it. The `offer` helper
 {{#include ../ergo-aeron/examples/record_and_replay.rs:recording_progress}}
 ```
 
-Save the recording ID that this returns. You need it for the replay. The message is now in the Archive's file. A power
-failure can still lose it, unless you [make each write wait for the disk](client-guide.md#resume-without-losing-messages).
+After the last `offer`:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/record_and_replay.rs:wait_until_recorded}}
+```
+
+The message is now in the Archive's file. A power failure can still lose it, unless you [make each write wait for the
+disk](client-guide.md#resume-without-losing-messages). Save the ID that `recording.recording_id()` returns. You need it
+for the replay.
 
 ### 3. Replay
 

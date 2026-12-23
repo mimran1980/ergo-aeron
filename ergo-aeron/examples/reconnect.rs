@@ -119,18 +119,7 @@ impl Publisher {
             }
         };
         // Send nothing until the Archive records
-        let start = Instant::now();
-        let progress = loop {
-            if let Some(recording) = archive.find_recording_for_stream(STREAM)?
-                && let Some(progress) = follow_recording(&client, &archive, recording.recording_id)
-            {
-                break progress;
-            }
-            if start.elapsed() > TIMEOUT {
-                return Err("the recording did not start".into());
-            }
-            sleep(Duration::from_millis(1));
-        };
+        let progress = archive.wait_for_recording(STREAM, publication.session_id(), TIMEOUT)?;
 
         // ANCHOR: publish
         // Stop only when the last message is recorded too

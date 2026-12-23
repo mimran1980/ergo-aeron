@@ -315,6 +315,8 @@ const CAVEAT_FNS: &[(&str, &str)] = &[
         "aeron_image_position",
         "In an image callback this is the position now. The polling thread may still move it.",
     ),
+    ("aeron_archive_start_recording", RECORDING_REQUEST_CAVEAT),
+    ("aeron_archive_extend_recording", RECORDING_REQUEST_CAVEAT),
     (
         "aeron_archive_get_recording_position",
         "`None` when the recording is not running. `get_stop_position` then has its end.",
@@ -369,6 +371,8 @@ fn caveat_doc(fn_name: &str) -> Option<TokenStream> {
     let (_, note) = CAVEAT_FNS.iter().chain(COST_FNS).find(|(name, _)| *name == fn_name)?;
     Some(quote! { #[doc = ""] #[doc = #note] })
 }
+
+const RECORDING_REQUEST_CAVEAT: &str = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then. Call `wait_for_recording` next, with time to spare. It returns that error, unless the Archive context has an error handler, which then gets it. An error in the last second of the timeout can be lost.";
 
 const PROPERTIES_LOAD_CAVEAT: &str = "C sets each property with `setenv`, which races any other thread reading or writing the environment, so load properties during start-up, before other threads run.";
 

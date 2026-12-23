@@ -18,10 +18,7 @@
 //! cargo run --release --features archive,media-driver --example persistent_subscription_failover
 //! ```
 
-use ergo_aeron::testing::{
-    EmbeddedArchiveMediaDriverProcess, find_counter_id_by_session_blocking, find_unused_udp_ports,
-    get_recording_id_blocking,
-};
+use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports};
 use ergo_aeron::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -99,15 +96,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    let session_id = publication.get_constants()?.session_id();
-    let counters_reader = aeron.counters_reader();
-    let counter_id = find_counter_id_by_session_blocking(
-        &counters_reader,
-        session_id,
-        Some(archive.get_archive_id()),
-        Duration::from_secs(5),
-    )?;
-    let recording_id = get_recording_id_blocking(&counters_reader, counter_id, Duration::from_secs(5))?;
+    let session_id = publication.session_id();
+    let recording = archive.wait_for_recording(stream_id, session_id, Duration::from_secs(5))?;
+    let recording_id = recording.recording_id();
     println!("recording id {recording_id}, seeded 10 messages");
 
     struct FailoverListener {

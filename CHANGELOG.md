@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `archive.wait_for_recording(stream_id, session_id, timeout)` waits until the Archive records a stream and returns its
+  `RecordingProgress`. `wait_for_recording_id` does it by recording ID. If there is no recording, the error says why
+  when time permits.
+- `RecordingPos::find_counter_id_by_stream` finds a recording by its stream ID and session ID.
+
 ## 0.1.0+aeron.1.54.4 - 2026-12-23
 
 The first release of ergo-aeron, a Rust library over Aeron's client, Archive client and media driver. It is an

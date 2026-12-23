@@ -33,35 +33,20 @@ fn offer(publication: &AeronPublication, message: &[u8]) -> Result<i64, AeronOff
 }
 
 // ANCHOR: recording_progress
-/// Waits until the Archive has recorded `session_id` up to `position`, and returns the recording id.
-fn wait_for_recording(
-    client: &Aeron,
-    archive: &AeronArchive,
-    session_id: i32,
+/// Waits until the Archive has recorded everything up to `position`.
+fn wait_until_recorded(
+    recording: &RecordingProgress,
     position: i64,
     timeout: Duration,
-) -> Result<i64, Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
-    let mut progress = None;
-    let mut idle = BackoffIdleStrategy::new();
-    while start.elapsed() < timeout {
-        match &progress {
-            // The Archive allocates the counter a moment after the recording starts.
-            None => {
-                let counters = client.counters_reader();
-                let archive_id = Some(archive.get_archive_id());
-                progress = RecordingPos::find_counter_id_by_session(&counters, session_id, archive_id)
-                    .and_then(|counter_id| RecordingProgress::new(client, counter_id).ok());
-            }
-            Some(progress) => match progress.check()? {
-                RecordingState::Recording(recorded) if recorded >= position => return Ok(progress.recording_id()),
-                RecordingState::Recording(_) => {}
-                ended => return Err(format!("the recording ended before position {position}: {ended:?}").into()),
-            },
+    loop {
+        match recording.check()? {
+            RecordingState::Recording(recorded) if recorded >= position => return Ok(()),
+            RecordingState::Recording(_) if start.elapsed() < timeout => sleep(Duration::from_millis(1)),
+            state => return Err(format!("the recording did not reach position {position}: {state:?}").into()),
         }
-        idle.idle(0);
     }
-    Err(format!("the recording did not reach position {position} in time").into())
 }
 // ANCHOR_END: recording_progress
 
@@ -85,16 +70,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("connected to archive");
 
     // ANCHOR: record
-    // Start recording, then publish.
+    // Start recording, wait until the Archive has joined the stream, then publish.
     let channel = "aeron:ipc";
     let stream_id = 4001;
+    let timeout = Duration::from_secs(10);
     archive.start_recording(
         &cformat!("{channel}"),
         stream_id,
         SourceLocation::Local,
         AutoStop::Enabled,
     )?;
-    let publication = aeron.add_publication(&cformat!("{channel}"), stream_id, Duration::from_secs(10))?;
+    let publication = aeron.add_publication(&cformat!("{channel}"), stream_id, timeout)?;
+    let recording = archive.wait_for_recording(stream_id, publication.session_id(), timeout)?;
 
     const MSG_COUNT: usize = 50;
     let mut published_position = 0;
@@ -105,17 +92,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ANCHOR_END: record
     println!("published {MSG_COUNT} messages");
 
+    // ANCHOR: wait_until_recorded
     // Wait until the Archive holds everything that was offered.
-    let timeout = Duration::from_secs(5);
-    let recording_id = wait_for_recording(&aeron, &archive, publication.session_id(), published_position, timeout)?;
+    wait_until_recorded(&recording, published_position, timeout)?;
+    // ANCHOR_END: wait_until_recorded
     println!("recorded {MSG_COUNT} messages");
 
     // ANCHOR: replay
     // Replay from the start to a stream of its own. By default the replay ends at the recorded position.
     let replay_stream_id = 4002;
     let replay_params = AeronArchiveReplayParams::builder().position(0).build()?;
-    let replay_session_id =
-        archive.start_replay(recording_id, &cformat!("{channel}"), replay_stream_id, &replay_params)?;
+    let replay_session_id = archive.start_replay(
+        recording.recording_id(),
+        &cformat!("{channel}"),
+        replay_stream_id,
+        &replay_params,
+    )?;
     let replay_channel = ChannelUri::add_session_id(channel, replay_session_id.image_session_id()).into_c_string();
     let replay_sub = aeron.add_subscription(&replay_channel, replay_stream_id, Duration::from_secs(10))?;
 

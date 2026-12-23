@@ -75,35 +75,20 @@ fn offer(publication: &AeronExclusivePublication, message: &[u8]) -> Result<i64,
     }
 }
 
-/// Waits until the Archive has recorded `session_id` up to `position`, and returns the recording id.
-fn wait_for_recording(
-    client: &Aeron,
-    archive: &AeronArchive,
-    session_id: i32,
+/// Waits until the Archive has recorded everything up to `position`.
+fn wait_until_recorded(
+    recording: &RecordingProgress,
     position: i64,
     timeout: Duration,
-) -> Result<i64, Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
-    let mut progress = None;
-    let mut idle = BackoffIdleStrategy::new();
-    while start.elapsed() < timeout {
-        match &progress {
-            // The Archive allocates the counter a moment after the recording starts.
-            None => {
-                let counters = client.counters_reader();
-                let archive_id = Some(archive.get_archive_id());
-                progress = RecordingPos::find_counter_id_by_session(&counters, session_id, archive_id)
-                    .and_then(|counter_id| RecordingProgress::new(client, counter_id).ok());
-            }
-            Some(progress) => match progress.check()? {
-                RecordingState::Recording(recorded) if recorded >= position => return Ok(progress.recording_id()),
-                RecordingState::Recording(_) => {}
-                ended => return Err(format!("the recording ended before position {position}: {ended:?}").into()),
-            },
+    loop {
+        match recording.check()? {
+            RecordingState::Recording(recorded) if recorded >= position => return Ok(()),
+            RecordingState::Recording(_) if start.elapsed() < timeout => sleep(Duration::from_millis(1)),
+            state => return Err(format!("the recording did not reach position {position}: {state:?}").into()),
         }
-        idle.idle(0);
     }
-    Err(format!("the recording did not reach position {position} in time").into())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -118,15 +103,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .aeron
         .async_add_exclusive_publication(AERON_IPC_STREAM, STREAM_ID)?
         .poll_blocking(Duration::from_secs(5))?;
+    let timeout = Duration::from_secs(15);
+    let session_id = publication.session_id();
+    let recording = src.archive.wait_for_recording(STREAM_ID, session_id, timeout)?;
+    let src_recording_id = recording.recording_id();
     let mut stop_position = 0;
     for i in 0..MESSAGES {
         let message = format!("replicated-{i}");
         stop_position = offer(&publication, message.as_bytes())?;
     }
-    let session_id = publication.get_constants()?.session_id();
     // Stop only once the recorder holds the last offered position
-    let timeout = Duration::from_secs(15);
-    let src_recording_id = wait_for_recording(&src.aeron, &src.archive, session_id, stop_position, timeout)?;
+    wait_until_recorded(&recording, stop_position, timeout)?;
     drop(publication);
     src.archive.stop_recording_subscription(subscription_id)?;
     println!("[src] recording {src_recording_id} complete at position {stop_position}");
