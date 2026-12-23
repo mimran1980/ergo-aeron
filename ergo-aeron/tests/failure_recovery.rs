@@ -521,8 +521,8 @@ fn recovery_from_a_frozen_driver_makes_all_again() -> TestResult {
 fn recovery_from_a_driver_frozen_for_a_moment_makes_nothing_again() -> TestResult {
     let mut world = World::working()?;
     world.freeze(Server::Driver)?;
-    // Much shorter than the timeout, so that a slow machine does not make it too long
-    world.pass_for(*TIMEOUT / 4)?;
+    // The other half is the room for a slow machine
+    world.pass_for(*TIMEOUT / 2)?;
     world.servers.signal(Server::Driver, "CONT")?;
     world.recovers_with(NOTHING)
 }
@@ -946,6 +946,8 @@ fn recovery_from_a_frozen_process_makes_all_again() -> TestResult {
     if working {
         signal(service.id(), "STOP")?;
         let dropped = wait_for("the driver to drop the service", || Ok((clients() == 1).then_some(())));
+        // The driver can do that half a second before the client counts its own pause as too long
+        std::thread::sleep(*TIMEOUT);
         signal(service.id(), "CONT")?;
         dropped?;
     }
