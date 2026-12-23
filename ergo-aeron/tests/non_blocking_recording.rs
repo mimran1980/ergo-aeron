@@ -97,6 +97,79 @@ fn a_non_blocking_recording_ends_when_the_archive_refuses_or_records_nothing() {
     assert!(error.contains("max concurrent recordings"), "{error}");
 }
 
+#[test]
+#[serial]
+fn a_non_blocking_recording_ends_when_a_subscriber_stops_reading() {
+    let process = start_archive();
+    let client = Aeron::connect_dir(process.aeron_dir()).unwrap();
+    let archive = process.archive_context(&client).unwrap().connect(TIMEOUT).unwrap();
+    let channel = c"aeron:ipc?term-length=64k";
+    let _never_polled = client.add_subscription(channel, 4103, TIMEOUT).unwrap();
+    let publication = client.add_exclusive_publication(channel, 4103, TIMEOUT).unwrap();
+    archive
+        .start_recording(channel, 4103, SourceLocation::Local, AutoStop::Enabled)
+        .unwrap();
+    let started = Instant::now();
+    let recording = loop {
+        if let Some(recording) = archive.poll_for_recording(4103, publication.session_id()).unwrap() {
+            break recording;
+        }
+        assert!(started.elapsed() < TIMEOUT, "the Archive does not record");
+        std::thread::park_timeout(Duration::from_millis(1));
+    };
+    while !matches!(publication.offer(&[0; 1024]), Err(AeronOfferError::BackPressured)) {
+        assert!(started.elapsed() < TIMEOUT, "no back pressure");
+    }
+    let state = State::Publishing {
+        archive,
+        publication,
+        recording,
+        sent: 0,
+        last_sent: Instant::now(),
+        next_look: Instant::now(),
+    };
+    let (mut state, _) = state.step(&client).unwrap();
+    let State::Publishing { last_sent, sent, .. } = &mut state else {
+        unreachable!()
+    };
+    assert_eq!(*sent, 0);
+    *last_sent -= TIMEOUT;
+    let error = state.step(&client).err().unwrap().to_string();
+    assert!(error.contains("nothing sent or recorded"), "{error}");
+}
+
+/// Steps until the connection to the Archive is complete, and returns it
+fn connect_as_the_example(client: &Aeron, context: &AeronArchiveContext) -> AeronArchive {
+    let connecting = State::connect(context).unwrap();
+    let connected = step_until(connecting, client, |state| !matches!(state, State::Connecting(_)));
+    let State::AddingPublication { archive, .. } = connected.unwrap() else {
+        unreachable!()
+    };
+    archive
+}
+
+/// Both use the default response stream. The media driver keeps their answers apart
+#[test]
+#[serial]
+fn a_connection_sees_its_end_beside_another_one() {
+    let process = start_archive();
+    let client = Aeron::connect_dir(process.aeron_dir()).unwrap();
+    let ending = connect_as_the_example(&client, &process.archive_context(&client).unwrap());
+    let staying = connect_as_the_example(&client, &process.archive_context(&client).unwrap());
+    ending.check_open().unwrap();
+    assert!(ending.proxy().close_session());
+    let started = Instant::now();
+    while ending.check_open().is_ok() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the ended connection looks open"
+        );
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+    staying.check_open().unwrap();
+    staying.do_work().unwrap();
+}
+
 fn client_with_timeout(dir: &str, driver_timeout: Duration) -> Aeron {
     let context = AeronContext::new().unwrap();
     context.set_dir(&dir.into_c_string()).unwrap();

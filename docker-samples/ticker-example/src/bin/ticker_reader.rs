@@ -97,6 +97,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             client.check_open()?;
         }
         if report.elapsed() >= Duration::from_secs(1) {
+            // The Archive sends a ping every second, and ends a connection that leaves them unread.
+            archive.do_work()?;
             println!("received {count} messages id={id} position={position}");
             report = Instant::now();
         }

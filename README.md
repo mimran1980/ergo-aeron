@@ -56,6 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let driver = EmbeddedDriver::launch()?;
     let client = Aeron::connect_dir(driver.dir())?;
 
+    // These two wait for the driver's answer. That is fine here, before the loop
     let timeout = Duration::from_secs(5);
     let subscription = client.add_subscription(c"aeron:ipc", 1001, timeout)?;
     let publication = client.add_publication(c"aeron:ipc", 1001, timeout)?;

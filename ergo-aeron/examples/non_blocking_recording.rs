@@ -16,6 +16,7 @@
 //! | The Archive refuses to record | `archive.do_work` |
 //! | No recording appears | The deadline of `FindingRecording` |
 //! | The recording stops | `RecordingProgress::check` returns `Stopped` |
+//! | A subscriber stops reading, so that no message goes out | The time since `last_sent` |
 //! | The Archive goes away | `archive.check_open`, or `check` returns `Stopped`. By default after about 10 seconds |
 //! | The media driver goes away | `client.check_open`. By default after about 10 seconds |
 //!
@@ -44,7 +45,8 @@ use std::time::{Duration, Instant};
 
 const STREAM_ID: i32 = 4101;
 const MESSAGES: u64 = 1_000;
-/// How long the Archive may take to answer the connection, and then to start the recording.
+/// How long the Archive may take to answer the connection, and then to start the recording. Also how
+/// long a message may wait.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 // ANCHOR: states
@@ -69,6 +71,9 @@ pub enum State {
         publication: AeronExclusivePublication,
         recording: RecordingProgress,
         sent: u64,
+        last_sent: Instant,
+        /// When to look for late errors again.
+        next_look: Instant,
     },
     /// The recording has every message, up to `position`.
     Finished { recording_id: i64, position: i64 },
@@ -81,6 +86,8 @@ impl State {
         archive_context.set_control_request_channel(c"aeron:ipc")?;
         // With another response channel, `async_connect` waits for an answer of the media driver
         archive_context.set_control_response_channel(c"aeron:ipc?control-mode=response")?;
+        // By default a request that finds no room waits between three attempts
+        archive_context.set_message_retry_attempts(1)?;
         Ok(Self::Connecting(archive_context.async_connect()?))
     }
 
@@ -136,6 +143,8 @@ impl State {
                         publication,
                         recording,
                         sent: 0,
+                        last_sent: Instant::now(),
+                        next_look: Instant::now(),
                     },
                     None if Instant::now() > deadline => {
                         return Err("the Archive did not start to record in time".into());
@@ -155,11 +164,20 @@ impl State {
                 publication,
                 recording,
                 mut sent,
+                mut last_sent,
+                mut next_look,
             } => {
+                let now = Instant::now();
+                let mut work = 0;
                 // The Archive has gone
                 archive.check_open()?;
-                // Returns its late errors, for example that its disk is full
-                let mut work = archive.do_work()?;
+                if now >= next_look {
+                    // Returns the Archive's late errors, for example that its disk is full. It also reads the
+                    // Archive's pings: a connection that leaves them unread ends. It takes a lock, so not on
+                    // each pass
+                    work += archive.do_work()?;
+                    next_look = now + Duration::from_secs(1);
+                }
                 let recording_id = recording.recording_id();
                 let RecordingState::Recording(recorded) = recording.check()? else {
                     return Err(format!("recording {recording_id} stopped").into());
@@ -169,6 +187,7 @@ impl State {
                         Ok(_) => {
                             sent += 1;
                             work += 1;
+                            last_sent = now;
                         }
                         // Offer it again on the next pass
                         Err(error) if error.is_retryable() => {}
@@ -178,11 +197,18 @@ impl State {
                     let position = recorded;
                     return Ok((Self::Finished { recording_id, position }, work));
                 }
+                // One subscriber that no longer reads stops the publication for ever. If your service can
+                // have nothing to send, count only the time that a message waits
+                if now - last_sent > TIMEOUT {
+                    return Err(format!("nothing sent or recorded for {TIMEOUT:?}").into());
+                }
                 let next = Self::Publishing {
                     archive,
                     publication,
                     recording,
                     sent,
+                    last_sent,
+                    next_look,
                 };
                 Ok((next, work))
             }

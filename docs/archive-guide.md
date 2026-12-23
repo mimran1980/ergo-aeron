@@ -41,7 +41,10 @@ that. It then shows how far it has recorded in a counter, which clients of the s
    `archive.poll_for_recording_id(id)?`. `None` means that the Archive does not record now: not yet, or no longer.
    Look again on the next pass, until a deadline of yours.
 3. Once you have the `RecordingProgress`, stop looking and send. Call its `check()` on each pass. Compare the position
-   with the one that your last `offer` returned.
+   with the one that your last `offer` returned. Set a deadline for a refused `offer` too: one subscriber that stops
+   reading stops your publication.
+4. From then on, call `archive.do_work()?` only every second or so, because it takes a lock. The Archive sends a ping to
+   each connection every second, and ends one that leaves them unread.
 
 The [non-blocking recording example](../ergo-aeron/examples/non_blocking_recording.rs) is a complete state machine that
 you can copy. It goes from the connection to a running recording:
@@ -64,7 +67,9 @@ This part of `step` looks for the recording:
 
 **Do not call `archive.start_recording` in the loop.** It blocks, as every request on `archive` does: for one round trip to
 the Archive, and at most for the message timeout, 10 seconds by default. The example sends the same request with
-`archive.proxy()`, which [does not wait](failure-recovery.md#no-step-waits). `archive.start_recording` is simpler, and fine
+`archive.proxy()`, which [does not wait](failure-recovery.md#no-step-waits) for the answer. If the request finds no room,
+the proxy tries three times by default, with the idle strategy in between. The example sets
+`context.set_message_retry_attempts(1)`. `archive.start_recording` is simpler, and fine
 before the loop starts.
 
 **The client comes first.** Creating it blocks while no driver runs, and takes some milliseconds with one. The example does

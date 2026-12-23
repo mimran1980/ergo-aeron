@@ -5,6 +5,9 @@
 //! archiver catches up, then enumerate the recordings (`list_recordings`) like the
 //! `RecordingDescriptorCollector` utilities do.
 //!
+//! This is a tool: it does one thing after the other, and waits for each. The loop of a service must
+//! not wait, so start from the `non_blocking_recording` example there.
+//!
 //! Requires `java` on PATH (an embedded Java Archive is started for you). Outside the repository,
 //! set `ERGO_AERON_ARCHIVE_JAR` to an `aeron-all` jar.
 //!
@@ -65,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while sent < MESSAGES {
         match publication.offer(&message) {
             Ok(_) => sent += 1,
-            Err(e) if e.is_retryable() => {
+            Err(e) if e.is_retryable() && publish_start.elapsed() < Duration::from_secs(60) => {
                 back_pressure += 1;
                 idle.idle(0);
             }

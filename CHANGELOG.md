@@ -15,13 +15,14 @@
 - The [`non_blocking_recording`](https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/non_blocking_recording.rs)
   example, a state machine for a service: it connects to an Archive on its own host, records and publishes in one loop.
   No step of the loop waits for an answer. Creating the client blocks, so the example does it before the loop.
-- `archive.check_open()` says whether the connection to the Archive still lives. It never waits and takes no answer off the
-  connection, so call it on each pass of your loop, as you call `client.check_open()`.
+- `archive.check_open()` fails once the connection to the Archive has ended: by default about 10 seconds after a crash of
+  the Archive, and within a second after a clean stop. It never waits and takes no answer off the connection, so call it on
+  each pass of your loop, as you call `client.check_open()`.
 - [When something fails](https://mimran1980.github.io/ergo-aeron/docs/failure-recovery.html): what to make again and what to
   keep after each failure. The
   [`failure_recovery`](https://github.com/mimran1980/ergo-aeron/tree/main/ergo-aeron/examples/failure_recovery) example is a
-  service that does it in one loop, also while it connects again. No step waits for an answer. The one that creates a
-  client takes some milliseconds.
+  service that does it in one loop, also while it connects again. It creates a client only once a driver runs. That
+  takes some milliseconds, or up to the driver timeout if the driver stops in that moment. No other step waits.
 - For your tests, `testing::wait_for_recording(&archive, stream_id, session_id, timeout)` waits until the Archive records
   a stream. `wait_for_recording_id` does it by recording ID. If there is no recording, the error says why when time permits.
 - `RecordingPos::find_counter_id_by_stream` finds a recording by its stream ID and session ID.
@@ -50,7 +51,8 @@
   blocks while no driver runs. It no longer needs the `media-driver` feature, and it works where the driver's directory is
   read-only.
 - The [`failure_recovery`](https://github.com/mimran1980/ergo-aeron/tree/main/ergo-aeron/examples/failure_recovery) example
-  replaces `reconnect`. The writer of the Docker ticker sample no longer waits while it connects again.
+  replaces `reconnect`. The writer of the Docker ticker sample connects again in its loop, and starts a new
+  recording when the old one has ended.
 - `AeronImageConstants::subscription()` returns an `Option`. It is `None` in constants that you read after the stream of
   the image has ended.
 - `OutgoingInterceptor::send` returns `SendResult<'a>`, not `i32`. Return what `next.send(packet)`,

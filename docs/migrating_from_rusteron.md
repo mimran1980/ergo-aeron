@@ -107,7 +107,7 @@ has the complete list, with what is safe and what is `unsafe`.
 | `AeronCncMetadata::load_from_file(dir)?`, `read_from_file(..)?` | The same calls take a `&CStr` and return `Option`, which is `None` while the driver is starting |
 | `context.set_publication_error_frame_handler(Some(handler))` | The same call with the handler itself, not `Some(..)`. Drop a call that passed `None` |
 | `image_constants.subscription()` | The same call returns `Option`, which is `None` in constants that you read after the stream has ended |
-| `cnc.client_liveness_timeout()?`, `params.aeron_uri_get_timeout(key)?` as nanoseconds | The same calls return a `Duration`. `client_liveness_timeout_ns` and `aeron_uri_get_timeout_ns` return the number |
+| `cnc.client_liveness_timeout()?`, `params.aeron_uri_get_timeout(key)?` as nanoseconds | The first returns a `Duration`, the second an `Option<Duration>`, which is `None` if the channel does not set it. `client_liveness_timeout_ns` and `aeron_uri_get_timeout_ns` return the numbers |
 
 ### Archive
 
@@ -172,8 +172,9 @@ differ:
 
 ### Idle strategies
 
-You choose Aeron's idle strategies when you create a context, with one enum that holds the settings too. The setters
-are gone, because a running client or driver keeps using its strategy.
+You choose Aeron's idle strategies when you create a context, with one enum that holds the settings too. The client
+and driver contexts have no setters for it any more, because a running client or driver keeps using its strategy.
+`AeronArchiveContext` keeps `set_idle_strategy`, for a callback of your own.
 
 | In rusteron | In ergo-aeron |
 | --- | --- |
@@ -260,18 +261,24 @@ Look for a failure on each pass too. A poll does not show one: on a dead client 
 
 ```rust
 use ergo_aeron::*;
+use std::error::Error;
+use std::time::Instant;
 
 fn on_each_pass(
     client: &Aeron,
     archive: &AeronArchive,
     publication: &AeronExclusivePublication,
-    stream_id: i32,
     recording: &mut Option<RecordingProgress>,
-) -> Result<(), AeronCError> {
+    deadline: Instant,
+) -> Result<(), Box<dyn Error>> {
     client.check_open()?; // Fails when the media driver has gone
     archive.check_open()?; // Fails when the Archive has gone
     if recording.is_none() {
-        *recording = archive.poll_for_recording(stream_id, publication.session_id())?;
+        archive.do_work()?; // Returns the refusal of an Archive that cannot record
+        *recording = archive.poll_for_recording(publication.stream_id(), publication.session_id())?;
+        if recording.is_none() && Instant::now() > deadline {
+            return Err("the Archive does not record".into());
+        }
     }
     Ok(())
 }

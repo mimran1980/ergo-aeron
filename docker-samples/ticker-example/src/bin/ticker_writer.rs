@@ -1,6 +1,6 @@
 use ergo_aeron::*;
 use futures_util::{SinkExt, StreamExt};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use ticker_example::*;
 use tokio::time::{sleep, Duration};
@@ -45,11 +45,7 @@ async fn main() -> Result<()> {
             // Cancel even an idle WebSocket read or a stalled handshake.
             tokio::select! {
                 result = publish(&publication, &mut pending, &mut sent, live, check) => result?,
-                () = async {
-                    while !stop.load(Ordering::Relaxed) && !client.is_closed() {
-                        sleep(Duration::from_millis(100)).await;
-                    }
-                } => client.check_open()?,
+                result = watch(&stop, &client, &archive, &progress) => result?,
             }
 
             let position = publication.position();
@@ -75,11 +71,30 @@ async fn main() -> Result<()> {
             Ok(())
         }
         .await;
-        if check || !client.is_closed() {
-            return result;
+        match result {
+            Err(e) if !check && !stop.load(Ordering::Relaxed) => {
+                eprintln!("connecting again after {sent} offers: {e}");
+                connecting.failed();
+            }
+            finished => return finished,
         }
-        eprintln!("driver closed after {sent} offers, reconnecting");
-        connecting = Connecting::default();
+    }
+    Ok(())
+}
+
+/// Returns when `stop` is set. Fails when nobody records the prices any more, also while the feed is
+/// idle: another subscriber can keep the offers successful.
+async fn watch(stop: &AtomicBool, client: &Aeron, archive: &AeronArchive, recording: &RecordingProgress) -> Result<()> {
+    while !stop.load(Ordering::Relaxed) {
+        sleep(Duration::from_millis(100)).await;
+        client.check_open()?;
+        archive.check_open()?;
+        // The Archive sends a ping every second, and ends a connection that leaves them unread.
+        archive.do_work()?;
+        let state = recording.check()?;
+        if !matches!(state, RecordingState::Recording(_)) {
+            return Err(format!("recording {} has ended: {state:?}", recording.recording_id()).into());
+        }
     }
     Ok(())
 }

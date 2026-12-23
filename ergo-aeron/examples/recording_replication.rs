@@ -7,6 +7,9 @@
 //! Flow: record + stop a stream on the source archive → ask the destination archive to
 //! replicate it → wait until the destination's copy reaches the source's stop position.
 //!
+//! This is a tool: it does one thing after the other, and waits for each. The loop of a service must
+//! not wait, so start from the `non_blocking_recording` example there.
+//!
 //! Requires `java` on PATH (two embedded Java Archives are started for you). Outside the repository,
 //! set `ERGO_AERON_ARCHIVE_JAR` to an `aeron-all` jar.
 //!

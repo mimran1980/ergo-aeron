@@ -14,7 +14,9 @@ pub const BATCH: u64 = 1000;
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 /// Notice a dead driver in 2 seconds, not the default 10.
 const DRIVER_TIMEOUT: Duration = Duration::from_secs(2);
-
+/// How long a row of failures may last before the program ends.
+const PATIENCE: Duration = Duration::from_secs(60);
+const PAUSE: Duration = Duration::from_millis(200);
 pub fn price(buffer: &mut String, seq: u64) -> std::fmt::Result {
     buffer.clear();
     let cents = 10000 + seq % 100;
@@ -31,24 +33,30 @@ pub fn shutdown_flag() -> std::io::Result<Arc<AtomicBool>> {
 
 /// Connects to the media driver and then to the Archive. Call [`Self::poll`] until it has both.
 pub struct Connecting {
-    attempt: Option<(Aeron, AeronArchiveAsyncConnect)>,
-    /// After a failed attempt, wait until this time.
+    /// Stays when only the Archive has gone.
+    client: Option<Aeron>,
+    attempt: Option<AeronArchiveAsyncConnect>,
+    /// After a failure, wait until this time.
     next_attempt: Instant,
+    /// When the last connection was complete.
+    connected: Option<Instant>,
     give_up: Instant,
 }
 
 impl Default for Connecting {
     fn default() -> Self {
         Self {
+            client: None,
             attempt: None,
             next_attempt: Instant::now(),
-            give_up: Instant::now() + Duration::from_secs(30),
+            connected: None,
+            give_up: Instant::now() + PATIENCE,
         }
     }
 }
 
 impl Connecting {
-    /// Looks once. Tries again after an error, for 30 seconds.
+    /// Looks once. Tries again after an error, until PATIENCE is over.
     pub fn poll(&mut self) -> Result<Option<(AeronArchive, Aeron)>, AeronCError> {
         let now = Instant::now();
         if now < self.next_attempt {
@@ -61,39 +69,63 @@ impl Connecting {
             )),
             Err(e) if now < self.give_up => {
                 eprintln!("waiting for the Archive, retrying after {e}");
-                self.next_attempt = now + Duration::from_millis(200);
+                self.next_attempt = now + PAUSE;
                 Ok(None)
+            }
+            Ok(Some(connection)) => {
+                self.connected = Some(now);
+                Ok(Some(connection))
             }
             outcome => outcome,
         }
     }
 
+    /// Call this when a connection has failed, before you poll again. Only one that lasted ends a row of
+    /// failures.
+    pub fn failed(&mut self) {
+        let now = Instant::now();
+        self.next_attempt = now + PAUSE;
+        if self.connected.is_some_and(|since| now - since > PATIENCE) {
+            self.give_up = now + PATIENCE;
+        }
+    }
+
     // The C context reads AERON_DIR from the environment.
     fn look(&mut self) -> Result<Option<(AeronArchive, Aeron)>, AeronCError> {
-        // An error drops the attempt.
-        if let Some((client, connecting)) = self.attempt.take() {
-            client.check_open()?;
-            if let Some(archive) = connecting.poll()? {
-                return Ok(Some((archive, client)));
-            }
-            self.attempt = Some((client, connecting));
-            return Ok(None);
+        if self.client.as_ref().is_some_and(Aeron::is_closed) {
+            // The driver has gone, and the attempt with it.
+            self.attempt = None;
+            self.client = None;
         }
-        let context = AeronContext::new()?;
-        // Creating a client blocks while no driver runs, so look first.
-        if Aeron::is_driver_active(&cformat!("{}", context.get_dir_owned()), DRIVER_TIMEOUT) {
-            context.set_driver_timeout(DRIVER_TIMEOUT)?;
-            let client = Aeron::new(&context)?; // blocks: only for some milliseconds, because a driver runs
-            client.start()?;
+        let Some(client) = &self.client else {
+            let context = AeronContext::new()?;
+            // Creating a client blocks while no driver runs, so look first.
+            if Aeron::is_driver_active(&cformat!("{}", context.get_dir_owned()), DRIVER_TIMEOUT) {
+                context.set_driver_timeout(DRIVER_TIMEOUT)?;
+                let client = Aeron::new(&context)?; // blocks: only for some milliseconds, because a driver runs
+                client.start()?;
+                self.client = Some(client);
+            }
+            return Ok(None);
+        };
+        // An error drops the attempt.
+        let Some(connecting) = self.attempt.take() else {
             let archive = AeronArchiveContext::new()?;
-            archive.set_aeron(&client)?;
+            archive.set_aeron(client)?;
             archive.set_message_timeout(TIMEOUT)?;
             // The Archive runs beside the driver. With another response channel, `async_connect` waits
             // for an answer of the driver.
             archive.set_control_request_channel(c"aeron:ipc")?;
             archive.set_control_response_channel(c"aeron:ipc?control-mode=response")?;
-            self.attempt = Some((client, archive.async_connect()?));
+            // Otherwise a request that finds no room waits between three attempts.
+            archive.set_message_retry_attempts(1)?;
+            self.attempt = Some(archive.async_connect()?);
+            return Ok(None);
+        };
+        if let Some(archive) = connecting.poll()? {
+            return Ok(Some((archive, client.clone())));
         }
+        self.attempt = Some(connecting);
         Ok(None)
     }
 }
