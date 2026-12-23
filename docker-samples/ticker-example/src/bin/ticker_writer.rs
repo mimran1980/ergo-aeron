@@ -28,9 +28,13 @@ async fn main() -> Result<()> {
             let publication = until("no publication", || Ok(adding.poll()?)).await?;
             let session = publication.session_id();
             let channel = cformat!("aeron:ipc?session-id={session}");
-            // Blocks the thread for one round trip to the Archive, and at most for TIMEOUT. No prices
-            // flow yet. If other tasks cannot wait for that, make the request on a thread of its own.
-            let recording = archive.start_recording(&channel, STREAM, SourceLocation::Local, AutoStop::Enabled)?;
+            // This runtime has one thread, so no call here may wait for an answer. The proxy only sends the
+            // request. `do_work` returns a refusal, and the sign of success is that the recording runs.
+            let id = archive.next_correlation_id();
+            let proxy = archive.proxy();
+            if !proxy.start_recording(&channel, STREAM, SourceLocation::Local, AutoStop::Enabled, id) {
+                return Err("the Archive takes no requests".into());
+            }
             let progress = until("the Archive does not record", || {
                 archive.do_work()?;
                 Ok(archive.poll_for_recording(STREAM, session)?)
@@ -54,7 +58,12 @@ async fn main() -> Result<()> {
                 state => Err(format!("recording did not reach {position}: {state:?}").into()),
             })
             .await?;
-            archive.stop_recording_subscription(recording)?;
+            // The recording stops when its publication has closed.
+            drop(publication);
+            until("the recording did not stop", || {
+                Ok((!matches!(progress.check()?, RecordingState::Recording(_))).then_some(()))
+            })
+            .await?;
             let count = sent - first;
             if check && count != BATCH {
                 return Err(format!("recorded {count} of {BATCH} prices").into());

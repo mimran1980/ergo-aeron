@@ -59,9 +59,10 @@ Your client needs a media driver on its own host. Here it shares the driver that
 ```
 
 - `connect` blocks until the Archive answers. That is fine at start-up. In the loop of a service, call
-  `context.async_connect()` once, and then `poll()` on what it returns on each pass. `async_connect` waits only for the
-  media driver: some 30 ms, or less if you give the client's [thread a shorter sleep](client-guide.md#the-conductor-thread).
-  [One response channel avoids that wait](failure-recovery.md#no-step-waits).
+  `context.async_connect()` once, and then `poll()` on what it returns on each pass.
+- **`async_connect` itself waits for the media driver**: some 30 ms, and up to the driver timeout if the driver is frozen.
+  For an Archive on your own host, use the request channel `aeron:ipc` and the response channel
+  `aeron:ipc?control-mode=response`. Then it does not wait.
 - The request channel is the Archive's address. The response channel is an address of your host that the Archive can
   reach. With port 0, the system chooses a free port.
 - After a [reconnect](client-guide.md#driver-failure-and-reconnecting), call `context.set_aeron(&client)?` with
@@ -88,7 +89,7 @@ Then send. The `offer` helper [retries as shown before](client.md#publish-messag
 {{#include ../ergo-aeron/examples/record_and_replay.rs:record}}
 ```
 
-This example does one thing after the other, as a tool can. **A service has one loop that never waits**, so start from the
+This example does one thing after the other, as a tool can. **The loop of a service must not wait**, so start from the
 [state machine](archive-guide.md#waiting-for-a-recording) instead.
 
 - Start the recording first. The Archive records from the moment that it joins the stream.
@@ -156,7 +157,7 @@ or `AERON_ARCHIVE_MESSAGE_TIMEOUT=10s`. The Archive may still have done what you
 
 | Example | Shows |
 | --- | --- |
-| [non_blocking_recording](../ergo-aeron/examples/non_blocking_recording.rs) | A state machine for a service: connect, record and publish in one loop that does not wait |
+| [non_blocking_recording](../ergo-aeron/examples/non_blocking_recording.rs) | A state machine for a service with an Archive on its host: connect, record and publish in one loop. No step waits for an answer |
 | [failure_recovery](failure-recovery.md) | A service that survives every failure of the driver, the Archive and its partners, with no message lost |
 | [recording_replication](../ergo-aeron/examples/recording_replication.rs) | A copy of a recording on a second Archive |
 | [recording_throughput](../ergo-aeron/examples/recording_throughput.rs) | How fast your disk records |

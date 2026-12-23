@@ -745,8 +745,8 @@ Unchanged, but these no longer return an error when the context is already in us
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
-| `find_counter_id_by_session_blocking(&AeronCountersReader, i32, Duration) -> Result<i32, AeronCError>` | safe | `find_counter_id_by_session_blocking(&AeronCountersReader, i32, Option<i64>, Duration) -> Result<i32, AeronCError>` | safe |  |
-| `find_counter_id_by_session_in_archive_blocking(&AeronCountersReader, i32, i64, Duration) -> Result<i32, AeronCError>` | safe | `find_counter_id_by_session_blocking(&AeronCountersReader, i32, Option<i64>, Duration) -> Result<i32, AeronCError>` | safe | Pass Some(archive_id) before the timeout. |
+| `find_counter_id_by_session_blocking(&AeronCountersReader, i32, Duration) -> Result<i32, AeronCError>` | safe | `find_counter_id_by_session_blocking(&AeronCountersReader, i32, Option<i64>, Duration) -> Result<i32, AeronCError>` | safe | For tests. |
+| `find_counter_id_by_session_in_archive_blocking(&AeronCountersReader, i32, i64, Duration) -> Result<i32, AeronCError>` | safe | `find_counter_id_by_session_blocking(&AeronCountersReader, i32, Option<i64>, Duration) -> Result<i32, AeronCError>` | safe | For tests. Pass Some(archive_id) before the timeout. |
 | `find_unused_udp_port(u16) -> Option<u16>` | safe | `find_unused_udp_port(u16) -> Option<u16>` | safe | Available with all features. Starts at a process offset and skips reserved ports. |
 | — | — | `find_unused_udp_ports(u16) -> Option<[u16; N]>` | safe |  |
 | — | — | `wait_for_recording(&AeronArchive, i32, i32, Duration) -> Result<RecordingProgress, AeronCError>` | safe | For tests. Blocks. In production call AeronArchive::poll_for_recording in your loop. |

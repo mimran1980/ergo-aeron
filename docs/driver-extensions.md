@@ -67,7 +67,8 @@ An outgoing interceptor's `send` returns one of these:
 
 - `next.send(packet)` passes the batch on.
 - `packet.drop_as_sent()` drops it as a network would. The receiver asks for lost data again with a NAK.
-- `packet.not_sent()` drops it and tells Aeron. Aeron sends data again by itself. It does not repeat a control packet,
+- `packet.not_sent()` drops it and tells Aeron. Aeron sends the data again by itself, if the channel has one
+  destination. With several, one that missed it can have to ask with a NAK. Aeron does not repeat a control packet,
   such as a status message, but sends the next one at the usual time.
 
 To test your application under loss, see [packet_loss](../ergo-aeron/examples/extensions/packet_loss.rs) and

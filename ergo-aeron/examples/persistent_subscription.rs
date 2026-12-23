@@ -57,8 +57,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     aeron.start()?;
 
     let archive_context = process.archive_context(&aeron)?;
+    // For an Archive on this host. With another response channel, `ps.poll_messages()` waits for the media
+    // driver each time it connects to the Archive
+    archive_context.set_control_request_channel(c"aeron:ipc")?;
+    archive_context.set_control_response_channel(c"aeron:ipc?control-mode=response")?;
 
-    // This call, `start_recording` and `poll_blocking` block. That is fine at start-up, before the loops
+    // This call,`start_recording` and `poll_blocking` block. That is fine at start-up, before the loops
     let archive = archive_context.connect(Duration::from_secs(20))?;
     println!("connected to archive");
 

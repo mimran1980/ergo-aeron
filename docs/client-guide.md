@@ -266,9 +266,10 @@ To reconnect:
 4. Create your publications and subscriptions again, with the `async_add_` calls and `poll`.
 
 **A service does this in its loop, one look on each pass, and goes on with its other work.** [When something
-fails](failure-recovery.md) says for each failure what to make again, and has an example that you can copy. `async_connect`
-and the `build` of a persistent subscription still wait some milliseconds for the media driver, and each Archive request
-waits for the Archive. The example [avoids these waits](failure-recovery.md#no-step-waits) too.
+fails](failure-recovery.md) says for each failure what to make again, and has an example that you can copy. Three calls wait
+for an answer: `async_connect` and the `build` of a persistent subscription for the media driver, and each Archive
+request for the Archive. The example [uses another form of each](failure-recovery.md#no-step-waits). Creating the client takes
+some milliseconds in any case.
 
 To end the process instead, call `context.exit_on_error()?` before you create the client. On a client error it
 prints `ERROR: (<code>): <message>` to stderr and exits with status 1, as Aeron's own handler does. It replaces

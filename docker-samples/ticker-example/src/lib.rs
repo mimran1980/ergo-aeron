@@ -68,7 +68,7 @@ impl Connecting {
         }
     }
 
-    // The C contexts read AERON_DIR and the Archive control channels from the environment.
+    // The C context reads AERON_DIR from the environment.
     fn look(&mut self) -> Result<Option<(AeronArchive, Aeron)>, AeronCError> {
         // An error drops the attempt.
         if let Some((client, connecting)) = self.attempt.take() {
@@ -79,18 +79,19 @@ impl Connecting {
             self.attempt = Some((client, connecting));
             return Ok(None);
         }
-        // The client's thread sleeps for 16 ms by default, which delays each answer of the driver.
-        // `async_connect` below waits for one.
-        let sleep = NativeIdleStrategy::Sleeping(Duration::from_millis(1));
-        let context = AeronContext::with_idle_strategy(sleep)?;
+        let context = AeronContext::new()?;
         // Creating a client blocks while no driver runs, so look first.
         if Aeron::is_driver_active(&cformat!("{}", context.get_dir_owned()), DRIVER_TIMEOUT) {
             context.set_driver_timeout(DRIVER_TIMEOUT)?;
-            let client = Aeron::new(&context)?;
+            let client = Aeron::new(&context)?; // blocks: only for some milliseconds, because a driver runs
             client.start()?;
             let archive = AeronArchiveContext::new()?;
             archive.set_aeron(&client)?;
             archive.set_message_timeout(TIMEOUT)?;
+            // The Archive runs beside the driver. With another response channel, `async_connect` waits
+            // for an answer of the driver.
+            archive.set_control_request_channel(c"aeron:ipc")?;
+            archive.set_control_response_channel(c"aeron:ipc?control-mode=response")?;
             self.attempt = Some((client, archive.async_connect()?));
         }
         Ok(None)

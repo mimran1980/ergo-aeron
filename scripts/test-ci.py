@@ -92,7 +92,10 @@ echo "test result: ok. 1 passed; 0 failed;"
 
     def test_guard_rule(self):
         self.rules("guards", {"ergo-aeron/src/client/new.rs": "// AtomicBool in a comment\nfn offer() {}\n"}, None)
-        self.rules("guards", {"ergo-aeron/src/client/new.rs": "struct Context { frozen: AtomicBool }\n"}, "client/new.rs")
+        self.rules("guards", {"ergo-aeron/src/client/new.rs": "#[cfg(test)]\nmod tests {\n    static N: AtomicU32 = X;\n}\n"}, None)
+        for field in ("frozen: AtomicBool,", "busy: Cell<u8>,", "pub(crate) owner: RefCell<Option<u64>>,",
+                      "state: std::sync::atomic::AtomicU8,", "static BUSY: AtomicU8 = AtomicU8::new(0);"):
+            self.rules("guards", {"ergo-aeron/src/client/new.rs": f"struct Context {{\n    {field}\n}}\n"}, "client/new.rs")
 
     def test_name_rule(self):
         source = "code-gen/src/generator.rs"
@@ -111,17 +114,66 @@ echo "test result: ok. 1 passed; 0 failed;"
             self.rules("ci", {workflow: line + "\n"}, bad)
 
     def test_blocking_rule(self):
-        example = "ergo-aeron/examples/new.rs"
-        self.rules("blocking", {example: "archive.poll_for_recording(7, session)?;\nsleep(MILLISECOND).await;\n"
-                                         "idle.idle(0);\n",
-                                "ergo-aeron/tests/new.rs": "testing::wait_for_recording(&archive, 7, session, TIMEOUT)?;\n",
-                                "ergo-aeron/examples/recording_throughput.rs": "wait_for_recording(&archive, 7, 1, TIMEOUT)?;\n"},
+        example, page, docs = "ergo-aeron/examples/new.rs", "docs/new.md", "ergo-aeron/src/client/mod.rs"
+        library = """impl AeronAsyncAddPublication {
+    #[doc = " Blocks the thread until the operation finishes. In a loop, call [`Self::poll`] on each pass."]
+    #[inline]
+    pub fn poll_blocking(&self, timeout: Duration) -> Result<AeronPublication, AeronCError> {}
+    pub fn poll(&self) -> Result<Option<AeronPublication>, AeronCError> {}
+}
+impl AeronArchive {
+    /// Blocks the thread until the Archive answers.
+    pub fn list_fn<F: FnMut(&Recording)>(
+        &self,
+        f: F,
+    ) -> Result<i32, AeronCError> {}
+}
+impl Aeron {
+    /// Blocks the thread while no media driver runs.
+    pub fn new(context: &AeronContext) -> Result<Self, AeronCError> {}
+}
+/// For tests: blocks until the Archive records.
+pub fn wait_for_recording(archive: &AeronArchive) {}
+"""
+        good = """fn main() -> Result<()> {
+    // loop { adding.poll_blocking(TIMEOUT) }
+    let publication = adding.poll_blocking(TIMEOUT)?;
+    std::thread::sleep(SETTLE);
+    let client = Aeron::new(&context)?;
+    while !publication.is_connected() {
+        archive.proxy().list_fn(1);
+        proxy.list_fn("poll_blocking(");
+        archive
+            .proxy()
+            .list_fn(id);
+        let level = Level::new(&settings);
+        sleep(Duration::from_millis(1)).await;
+        for _ in 0..2 { idle.idle(0); }
+    }
+    archive.list_fn(|_| {})?;
+    loop {
+        let client = Aeron::new(&context)?; // blocks: a driver runs
+    }
+}
+"""
+        self.rules("blocking", {docs: library, example: good, "ergo-aeron/tests/new.rs": "wait_for_recording(&archive);\n",
+                                page: "In tests, call `wait_for_recording`.\n```rust\nlet p = adding.poll_blocking(T)?;\n```\n"},
                    None)
-        for line, bad in [("let r = archive.wait_for_recording(id, publication.session_id(), TIMEOUT)?;", "poll_for_recording"),
-                          ("let p = RecordingProgress::resolve(..); use ergo_aeron::testing::RecordingProgressExt;", "for tests only"),
-                          ("std::thread::sleep(Duration::from_millis(1));", "idle strategy")]:
-            self.rules("blocking", {example: line + "\n"}, bad)
-        self.rules("blocking", {example: "", "docs/new.md": "Call `wait_for_recording`.\n"}, "docs/new.md:1")
+        for line in ("let result = adding.poll_blocking(TIMEOUT)?;", "std::thread::sleep(Duration::from_millis(500));",
+                     "archive\n        .list_fn(|_| {})?;", "let client = Aeron::new(&context)?;",
+                     "let client = Aeron::new(&context)?; // blocks:"):
+            for shape in ("fn main() {{\n    loop {{\n    {}\n    }}\n}}\n",
+                          "fn main() {{\n    'a: while let Some(x) = next() {{\n    if x {{\n    {}\n    }}\n    }}\n}}\n",
+                          "fn main() {{\n    for i in 0..3 {{\n    {}\n    }}\n}}\n",
+                          "impl State {{\n    fn step(&mut self) {{\n    {}\n    }}\n}}\n",
+                          # The loop calls a function, and that calls the one that waits
+                          "fn main() {{\n    loop {{\n    pass();\n    }}\n}}\nfn pass() {{\n    start();\n}}\n"
+                          "fn start() {{\n    {}\n}}\n"):
+                self.rules("blocking", {example: shape.format(line)}, "ergo-aeron/examples/new.rs:")
+        self.rules("blocking", {example: "fn main() {\n    while adding.poll_blocking(T).is_err() {}\n}\n"}, "new.rs:2")
+        self.rules("blocking", {example: "let r = wait_for_recording(&archive);\n"}, "for tests only")
+        self.rules("blocking", {example: "", page: "```rust\nloop {\n    adding.poll_blocking(T)?;\n}\n```\n"}, "docs/new.md:3")
+        self.rules("blocking", {page: "Call `wait_for_recording`.\n"}, "docs/new.md:1")
 
     def test_docs_rule(self):
         def git(*args):

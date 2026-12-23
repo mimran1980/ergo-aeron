@@ -17,12 +17,12 @@ scan counters. A request blocks the thread, so make it at start-up or on a threa
 | Call | Cost |
 | --- | --- |
 | `progress.check()` on a [recording](#waiting-for-a-recording) | Reads shared memory. Never waits |
-| `ps.poll_messages(..)` on a [persistent subscription](#persistent-subscriptions) | Polls its Archive connection, then delivers messages |
+| `ps.poll_messages(..)` on a [persistent subscription](#persistent-subscriptions) | Polls its Archive connection, then delivers messages. Each time it connects to the Archive, it waits for the media driver, as `async_connect` does |
 | `archive.check_open()` | Reads shared memory. Never waits |
 | `archive.do_work()`, `archive.poll_for_error()` | A lock, and one look for an answer from the Archive |
 | `publication.get_archive_position()` | A lock and a scan of all the driver's counters |
 | `archive.poll_for_recording(..)` | Two scans of all the driver's counters. Stop calling it once it has found the recording |
-| `context.async_connect()` | Waits for one answer of the media driver, some 30 ms. On the Archive's host, the response channel `aeron:ipc?control-mode=response` avoids that |
+| `context.async_connect()` | Waits for one answer of the media driver, some 30 ms, and up to the driver timeout if the driver is frozen. On the Archive's host, the response channel `aeron:ipc?control-mode=response` avoids that |
 | Every request, such as `start_recording`, `start_replay` or `list_recordings_fn` | **Blocks** until the Archive answers. By default it gives up after 10 seconds without an answer. Sleeps for up to 1 ms between looks |
 
 To change how requests wait, create the context with
@@ -62,9 +62,13 @@ This part of `step` looks for the recording:
 {{#include ../ergo-aeron/examples/non_blocking_recording.rs:find}}
 ```
 
-**`start_recording` still blocks**, as every Archive request does. It waits for one round trip to the Archive, and at
-most for the message timeout, 10 seconds by default. Call it before your loop takes on time-critical work, or [send the
-request without waiting](failure-recovery.md#no-step-waits).
+**Do not call `archive.start_recording` in the loop.** It blocks, as every request on `archive` does: for one round trip to
+the Archive, and at most for the message timeout, 10 seconds by default. The example sends the same request with
+`archive.proxy()`, which [does not wait](failure-recovery.md#no-step-waits). `archive.start_recording` is simpler, and fine
+before the loop starts.
+
+**The client comes first.** Creating it blocks while no driver runs, and takes some milliseconds with one. The example does
+it before the loop.
 
 | `check()` returns | What to do |
 | --- | --- |
@@ -158,8 +162,11 @@ subscription. In our tests with a slow subscriber, that client repeated and lost
 {{#include ../ergo-aeron/tests/book_snippets.rs:persistent_subscription}}
 ```
 
-- `build()` blocks for four answers of the media driver, some 140 ms with a default client. Call it before your loop takes
-  on time-critical work, or give the client's [thread a shorter sleep](client-guide.md#the-conductor-thread).
+- `build()` blocks until the media driver has added four counters, some 140 ms with a default client. Call it before your
+  loop takes on time-critical work, or [add the counters yourself](failure-recovery.md#no-step-waits).
+- For an Archive on your own host, give the context the request channel `aeron:ipc` and the response channel
+  `aeron:ipc?control-mode=response`. With another one, a poll waits for the media driver each time the subscription
+  connects to the Archive.
 - `recording_id` is needed even if you start live. Save it when you record.
 - `live_channel` is the channel that a live **subscriber** would use, and `live_stream_id` is the recorded stream.
   If several publishers share the stream, add `session-id` to the channel.

@@ -35,7 +35,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             next_request = Instant::now() + Duration::from_millis(100);
             // The check reads what the writer has finished. Otherwise, read what still grows.
             let wanted = |r: &RecordingDescriptor| r.stop_position.is_some() == check;
-            if let Some(record) = archive.find_recording_for_stream(STREAM)?.filter(wanted) {
+            let newest = archive.find_recording_for_stream(STREAM)?; // blocks: start-up, no prices flow yet
+            if let Some(record) = newest.filter(wanted) {
                 break record;
             }
             if check && start.elapsed() > TIMEOUT {

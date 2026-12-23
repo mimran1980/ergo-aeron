@@ -13,16 +13,21 @@
 //! | What happens | What fails |
 //! | --- | --- |
 //! | The Archive does not answer | The `poll` of the connection, after the message timeout |
-//! | The Archive refuses to record | `start_recording`, or `do_work` if the Archive finds out later |
+//! | The Archive refuses to record | `archive.do_work` |
 //! | No recording appears | The deadline of `FindingRecording` |
 //! | The recording stops | `RecordingProgress::check` returns `Stopped` |
-//! | The Archive goes away | `do_work`, or `check` returns `Stopped`. By default after about 10 seconds |
-//! | The media driver goes away | `check_open`. By default after about 10 seconds |
+//! | The Archive goes away | `archive.check_open`, or `check` returns `Stopped`. By default after about 10 seconds |
+//! | The media driver goes away | `client.check_open`. By default after about 10 seconds |
 //!
-//! **One step blocks: `start_recording` waits for the Archive's answer.** It waits for one round
-//! trip, and at most for the message timeout of the Archive context, 10 seconds by default. So
-//! start the recording before the loop takes on time-critical work, or run this machine on a thread
-//! of its own.
+//! **No step waits for an answer.** Two calls would, so the example uses another form of each:
+//!
+//! - `archive.start_recording` waits for the Archive. `archive.proxy()` sends the same request and returns.
+//! - `async_connect` waits for the media driver, unless the response channel is
+//!   `aeron:ipc?control-mode=response`. That needs an Archive on your own host.
+//!
+//! Only creating the client can take some milliseconds, and it blocks while no driver runs. The
+//! example does it before the loop. A service that connects again does it in the loop, once
+//! `Aeron::is_driver_active` says that a driver runs: see the `failure_recovery` example.
 //!
 //! Needs `java` on `PATH`. Outside the repository, set `ERGO_AERON_ARCHIVE_JAR` to an `aeron-all` jar.
 //!
@@ -39,7 +44,7 @@ use std::time::{Duration, Instant};
 
 const STREAM_ID: i32 = 4101;
 const MESSAGES: u64 = 1_000;
-/// How long the Archive may take to answer a request, and then to start the recording.
+/// How long the Archive may take to answer the connection, and then to start the recording.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 // ANCHOR: states
@@ -71,8 +76,11 @@ pub enum State {
 // ANCHOR_END: states
 
 impl State {
-    /// Starts to connect. Waits for one round trip to the media driver, some 30 ms with a default client.
+    /// Starts to connect to an Archive on this host.
     pub fn connect(archive_context: &AeronArchiveContext) -> Result<Self, AeronCError> {
+        archive_context.set_control_request_channel(c"aeron:ipc")?;
+        // With another response channel, `async_connect` waits for an answer of the media driver
+        archive_context.set_control_response_channel(c"aeron:ipc?control-mode=response")?;
         Ok(Self::Connecting(archive_context.async_connect()?))
     }
 
@@ -98,8 +106,15 @@ impl State {
                 };
                 // Record this publication only, not others on the stream
                 let channel = cformat!("aeron:ipc?session-id={}", publication.session_id());
-                // The one call that blocks
-                archive.start_recording(&channel, STREAM_ID, SourceLocation::Local, AutoStop::Enabled)?;
+                // Sends the request and does not wait. `do_work` returns a refusal, and the sign of success is
+                // that the recording runs
+                let (id, local, auto_stop) = (archive.next_correlation_id(), SourceLocation::Local, AutoStop::Enabled);
+                let sent = archive
+                    .proxy()
+                    .start_recording(&channel, STREAM_ID, local, auto_stop, id);
+                if !sent {
+                    return Err("the Archive takes no requests".into());
+                }
                 let next = Self::FindingRecording {
                     archive,
                     publication,
@@ -141,6 +156,9 @@ impl State {
                 recording,
                 mut sent,
             } => {
+                // The Archive has gone
+                archive.check_open()?;
+                // Returns its late errors, for example that its disk is full
                 let mut work = archive.do_work()?;
                 let recording_id = recording.recording_id();
                 let RecordingState::Recording(recorded) = recording.check()? else {
@@ -187,10 +205,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         "aeron:udp?endpoint=localhost:0",
         &format!("aeron:udp?endpoint=localhost:{events}"),
     )?;
-    // Waits for the media driver, up to 10 seconds. Do it before the loop starts
+    // Blocks until the media driver runs, for 10 seconds at most. Do it before the loop starts
     let client = Aeron::connect_dir(process.aeron_dir())?;
-    let archive_context = process.archive_context(&client)?;
-    // The limit for connecting, and then for each request
+    let archive_context = AeronArchiveContext::new()?;
+    archive_context.set_aeron(&client)?;
     archive_context.set_message_timeout(TIMEOUT)?;
 
     // ANCHOR: run

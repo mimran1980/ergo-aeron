@@ -53,12 +53,10 @@ spec:
         limits: {cpu: "1", memory: 512Mi}
       volumeMounts: &clientMounts
         - {name: shm, mountPath: /dev/shm}
-      # Both clients send control requests to the Archive. Port 0 gives each its own reply port.
+      # Both clients reach the driver and the Archive through the shared memory in this directory.
       env: &clientEnv
         - {name: AERON_DIR, value: /dev/shm/aeron}
         - {name: AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY, value: "true"}
-        - {name: AERON_ARCHIVE_CONTROL_CHANNEL, value: "aeron:udp?endpoint=localhost:8010"}
-        - {name: AERON_ARCHIVE_CONTROL_RESPONSE_CHANNEL, value: "aeron:udp?endpoint=localhost:0"}
     - name: ticker-reader
       image: ticker-example:latest
       imagePullPolicy: IfNotPresent

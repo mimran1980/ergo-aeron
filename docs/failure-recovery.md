@@ -4,7 +4,7 @@
 
 Nothing repairs an Aeron handle. After a failure you drop it, and make a new one. This page says how much to drop, and what
 to keep. The [`failure_recovery` example](https://github.com/mimran1980/ergo-aeron/tree/main/ergo-aeron/examples/failure_recovery)
-does all of it in one loop that never waits.
+does all of it in one loop, and no step of it waits for an answer.
 
 **What the tests cover.** They kill, freeze and stop a real media driver and a real Archive, Aeron's Java ones, on one host.
 The streams use IPC, and the timeouts are 2 seconds. A stream or an Archive on another host is not tested: a lost network

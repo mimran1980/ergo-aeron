@@ -794,7 +794,7 @@ pub enum RecordingWait {
     TimedOut(i64),
 }
 
-/// Blocking waits on a recording, for tests. A service calls [`AeronArchive::poll_for_recording`] and
+/// For tests: blocking waits on a recording. A service calls [`AeronArchive::poll_for_recording`] and
 /// then [`RecordingProgress::check`] on each pass of its loop.
 ///
 /// The two `resolve` calls need no Archive connection. With one, use [`wait_for_recording`]: it checks

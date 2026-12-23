@@ -12,7 +12,7 @@
 //! cargo run --release --features archive,media-driver --example recording_throughput
 //! ```
 
-use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports, wait_for_recording};
+use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports};
 use ergo_aeron::*;
 use std::time::{Duration, Instant};
 
@@ -43,8 +43,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let publication = aeron
         .async_add_exclusive_publication(AERON_IPC_STREAM, STREAM_ID)?
         .poll_blocking(Duration::from_secs(5))?;
-    // For tests and measurements. A service never waits: see the non_blocking_recording example
-    let recording = wait_for_recording(&archive, STREAM_ID, publication.session_id(), Duration::from_secs(5))?;
+    // Look once a pass until the Archive records. The clock starts after that
+    let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
+    let recording = loop {
+        let work = archive.do_work()?;
+        if let Some(recording) = archive.poll_for_recording(STREAM_ID, publication.session_id())? {
+            break recording;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            return Err("the Archive does not record the stream".into());
+        }
+        idle.idle(work);
+    };
 
     let message = vec![7u8; MESSAGE_LENGTH];
     let mut back_pressure = 0u64;

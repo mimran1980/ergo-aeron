@@ -738,9 +738,11 @@ impl AeronArchive {
     /// Find the matching recording with the highest recording id. The predicate sees the borrowed
     /// descriptor, so only matches are copied into a [`RecordingDescriptor`].
     ///
-    /// Cost: it blocks while the Archive lists every recording it has. Each match that is newer
-    /// than the last is copied, which allocates three strings. When you know the channel, use
-    /// [`Self::find_last_matching_recording`], which the Archive answers with one id.
+    /// Blocks the thread while the Archive lists every recording it has. In a loop, send the request with
+    /// [`Self::proxy`] and poll an [`AeronArchiveRecordingDescriptorPoller`].
+    ///
+    /// Cost: each match that is newer than the last is copied, which allocates three strings. When you
+    /// know the channel, use [`Self::find_last_matching_recording`], which the Archive answers with one id.
     pub fn find_recording<F>(&self, mut predicate: F) -> Result<Option<RecordingDescriptor>, AeronCError>
     where
         F: FnMut(&AeronArchiveRecordingDescriptorRef) -> bool,
@@ -755,14 +757,16 @@ impl AeronArchive {
         Ok(result)
     }
 
-    /// Find the latest recording for a given stream ID. It costs as much as [`Self::find_recording`].
+    /// Find the latest recording for a given stream ID.
+    ///
+    /// Blocks the thread and costs as much as [`Self::find_recording`].
     pub fn find_recording_for_stream(&self, stream_id: i32) -> Result<Option<RecordingDescriptor>, AeronCError> {
         self.find_recording(|desc| desc.stream_id() == stream_id)
     }
 
     /// Collect all recordings matching a predicate. Only matches are copied.
     ///
-    /// Cost: it blocks while the Archive lists every recording it has.
+    /// Blocks the thread, as [`Self::find_recording`] does.
     pub fn collect_recordings<F>(&self, mut predicate: F) -> Result<Vec<RecordingDescriptor>, AeronCError>
     where
         F: FnMut(&AeronArchiveRecordingDescriptorRef) -> bool,
@@ -1382,9 +1386,14 @@ impl PersistentSubscriptionBuilder {
     /// Build the persistent subscription, which keeps its Aeron client and archive context
     /// open until it closes.
     ///
-    /// Cost: it blocks for four round trips to the media driver, some 140 ms with a default client, and at
-    /// most for the driver timeout each. Build it before your loop takes on time-critical work. A client
-    /// from [`AeronContext::with_idle_strategy`] with a shorter sleep makes it faster.
+    /// Cost: it blocks until the media driver has added four counters, some 140 ms with a default client.
+    /// If the driver is frozen, that takes the driver timeout. In a loop that must not wait, add the
+    /// counters with [`Aeron::async_add_counter`] first, and pass all of them: [`Self::state_counter`],
+    /// [`Self::join_difference_counter`], [`Self::live_left_counter`] and [`Self::live_joined_counter`].
+    ///
+    /// Each time the subscription connects to the Archive, its poll waits for an answer of the driver too,
+    /// some 30 ms. It does not if the Archive context has the response channel
+    /// `aeron:ipc?control-mode=response`, for an Archive on your host.
     pub fn build(mut self) -> Result<AeronArchivePersistentSubscription, AeronCError> {
         let subscription = AeronArchivePersistentSubscription::create(self.ctx, self.listener.take())?;
         if let Some(inner) = subscription.inner.as_owned() {

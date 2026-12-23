@@ -14,7 +14,7 @@
 //! cargo run --release --features archive,media-driver --example recording_replication
 //! ```
 
-use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports, wait_for_recording};
+use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports};
 use ergo_aeron::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -112,8 +112,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .poll_blocking(Duration::from_secs(5))?;
     let timeout = Duration::from_secs(15);
     let session_id = publication.session_id();
-    // For tests, and here to prepare the source. A service never waits: see the non_blocking_recording example
-    let recording = wait_for_recording(&src.archive, STREAM_ID, session_id, timeout)?;
+    // Look once a pass until the Archive records, then send
+    let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
+    let recording = loop {
+        let work = src.archive.do_work()?;
+        if let Some(recording) = src.archive.poll_for_recording(STREAM_ID, session_id)? {
+            break recording;
+        }
+        if start.elapsed() > timeout {
+            return Err("the source Archive does not record the stream".into());
+        }
+        idle.idle(work);
+    };
     let src_recording_id = recording.recording_id();
     let mut stop_position = 0;
     for i in 0..MESSAGES {

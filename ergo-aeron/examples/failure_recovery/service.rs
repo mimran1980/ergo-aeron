@@ -159,7 +159,8 @@ impl Service {
         }
     }
 
-    /// Does what is possible now, and never waits. Call it on each pass of your loop.
+    /// Does what is possible now, and waits for no answer. Call it on each pass of your loop. Only the
+    /// pass that creates a client takes some milliseconds.
     ///
     /// `on_message` gets a stream ID and a message, each message once and in order. Returns how many
     /// messages were recorded or delivered.
@@ -213,7 +214,7 @@ impl ClientLevel {
                 let context = AeronContext::new()?;
                 context.set_dir(&settings.aeron_dir)?;
                 context.set_driver_timeout(settings.timeout)?;
-                let client = Aeron::new(&context)?;
+                let client = Aeron::new(&context)?; // blocks: only for some milliseconds, because a driver runs
                 client.start()?;
                 let levels = |stream: &mut Stream| {
                     stream.made.clients += 1;

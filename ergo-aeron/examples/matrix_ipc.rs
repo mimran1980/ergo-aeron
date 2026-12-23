@@ -151,8 +151,9 @@ fn main() -> Result<()> {
     let mut lanes = Vec::new();
     for i in 0..streams {
         let base = 100 + 2 * i;
-        let tx = client.add_exclusive_publication(c"aeron:ipc", base + i32::from(!is_ping), TIMEOUT)?;
-        let rx = client.add_subscription(c"aeron:ipc", base + i32::from(is_ping), TIMEOUT)?;
+        let (out, back) = (base + i32::from(!is_ping), base + i32::from(is_ping));
+        let tx = client.add_exclusive_publication(c"aeron:ipc", out, TIMEOUT)?; // blocks: start-up
+        let rx = client.add_subscription(c"aeron:ipc", back, TIMEOUT)?; // blocks: start-up
         if tx.max_payload_length()? < size {
             return Err("payload exceeds MTU".into());
         }
