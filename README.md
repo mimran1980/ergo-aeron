@@ -9,6 +9,8 @@ ergo-aeron sends messages between threads, programs and hosts, through shared me
 the C code of [Aeron](https://github.com/real-logic/aeron): its client, its Archive client and its media driver.
 This release contains Aeron 1.54.4.
 
+**[Read the book](https://mimran1980.github.io/ergo-aeron/)** for guides, examples and tuning · [API reference](https://docs.rs/ergo-aeron/) · [Examples](https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/README.md)
+
 You need these words to start:
 
 - A **publication** sends messages. A **subscription** receives them.
