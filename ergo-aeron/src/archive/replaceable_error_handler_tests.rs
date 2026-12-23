@@ -1,6 +1,15 @@
-use crate::ResourceStorageExt;
 use crate::{AeronArchiveContext, AeronCError};
+use crate::{ResourceStorage, ResourceStorageExt, bindings};
 use std::sync::{Arc, Mutex};
+
+/// Calls the error handler that the context has, as C does for an error from the Archive.
+pub(super) fn run_error_handler<S>(context: &AeronArchiveContext<S>)
+where
+    S: ResourceStorage<bindings::aeron_archive_context_t>,
+{
+    // SAFETY: each test that calls this has set a handler, and C only reads the text.
+    unsafe { bindings::aeron_archive_context_invoke_error_handler(context.get_inner(), 1, 0, c"test".as_ptr()) };
+}
 
 #[test]
 fn returned_handler_replaces_callback_without_registering_again() -> Result<(), AeronCError> {
@@ -18,7 +27,7 @@ fn returned_handler_replaces_callback_without_registering_again() -> Result<(), 
     let alias = handler.clone();
     let pointer = handler.as_raw();
     let dependencies = context.inner.dependency_len();
-    context.invoke_error_handler(1, 0, c"before replacement");
+    run_error_handler(&context);
 
     let observed = calls.clone();
     let replacement: ErrorCallback = Box::new(move |_, _| observed.lock().unwrap().push(2));
@@ -30,7 +39,7 @@ fn returned_handler_replaces_callback_without_registering_again() -> Result<(), 
     assert_eq!(pointer, handler.as_raw());
     assert_eq!(context.inner.dependency_len(), dependencies);
 
-    context.invoke_error_handler(2, 0, c"after replacement");
+    run_error_handler(&context);
     assert_eq!(*calls.lock().unwrap(), vec![1, 2]);
     Ok(())
 }
@@ -48,8 +57,8 @@ fn an_error_handler_keeps_its_state_and_recovers_after_a_panic() -> Result<(), A
         }
         observed.lock().unwrap().push(count);
     }))?;
-    ctx.invoke_error_handler(2, 0, c"panic");
-    ctx.invoke_error_handler(3, 0, c"next");
+    run_error_handler(&ctx);
+    run_error_handler(&ctx);
     assert_eq!(*calls.lock().unwrap(), vec![2]);
     Ok(())
 }

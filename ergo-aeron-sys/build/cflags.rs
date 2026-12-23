@@ -28,6 +28,14 @@ pub fn release_c_flags(arch: &str, vendor: &str, march: Option<&str>) -> String 
     flags
 }
 
+/// `CMAKE_C_FLAGS` for MSVC: CMake's own defaults. MSVC unwinds through C frames without a flag.
+/// Undeclared functions stay a warning (C4013), because Aeron's Windows code calls five of them.
+/// Each returns `int` or nothing, so no pointer is cut short.
+pub const MSVC_C_FLAGS: &str = "/DWIN32 /D_WINDOWS /W3";
+
+/// `CMAKE_C_FLAGS_RELEASE` for MSVC. Aeron's own CMake adds `/MD`, the C runtime Rust links.
+pub const MSVC_RELEASE_C_FLAGS: &str = "/O2 /Ob2 /DNDEBUG";
+
 /// Extra `CMAKE_C_FLAGS` for the libraries staged into a Binary crate, for `target`
 /// (cargo's `TARGET`) and `arch` (`CARGO_CFG_TARGET_ARCH`). Symbols stay in. A glibc 2.17 build
 /// needs `_POSIX_C_SOURCE`, since `_DEFAULT_SOURCE` does not expose `strdup` and `strndup` under C11.
@@ -35,6 +43,10 @@ pub fn release_c_flags(arch: &str, vendor: &str, march: Option<&str>) -> String 
 /// which GNU ld 2.42 (Ubuntu 24.04) relaxes into a call, so a musl consumer built there crashed in
 /// `aeron_driver_init`. The archives are linked by whatever `ld` the user has.
 pub fn staged_c_flags(target: &str, arch: &str) -> String {
+    if target.ends_with("-windows-msvc") {
+        // Symbols in the objects, because a `.lib` cannot carry a separate `.pdb`
+        return " /Z7".into();
+    }
     let mut flags = String::from(" -g");
     if target.ends_with("-linux-gnu") {
         flags.push_str(" -D_POSIX_C_SOURCE=200809L");

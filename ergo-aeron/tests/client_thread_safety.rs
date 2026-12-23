@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "log-c-bindings")]
+#[path = "../src/test_logger.rs"]
+mod test_logger;
+
 /// The most any test waits for an event that is about to happen. A passing run never gets near
 /// it; it only ends a hang, and is long enough for a host where every test, with its own driver,
 /// runs under heavy load.
@@ -53,7 +57,10 @@ assert_not_impl!(
 
 assert_not_impl!(AeronPublicationRef, Clone);
 assert_not_impl!(AeronSubscriptionRef, Clone);
-assert_not_impl!(AeronFrameHeader<Inline<bindings::aeron_frame_header_t>>, Clone);
+assert_not_impl!(
+    AeronCountersReaderBuffers<Inline<bindings::aeron_counters_reader_buffers_t>>,
+    Clone
+);
 local!(
     AeronContextRef,
     AeronSubscriptionRef,
@@ -375,7 +382,7 @@ fn native_assembler_delivers_fragmented_messages_after_a_delegate_panic() {
 #[test]
 fn counter_output_getters_handle_success_and_unwritten_error_outputs() {
     #[cfg(feature = "log-c-bindings")]
-    ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+    test_logger::init(log::LevelFilter::Info);
     let driver = driver();
     let client = connect(&driver);
     let counter = client.add_counter(86, &[], "output-initialization", WAIT).unwrap();
@@ -967,7 +974,8 @@ fn connect_times_out_without_a_driver() -> Result<(), Box<dyn std::error::Error>
     assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     let code = -bindings::AERON_CLIENT_ERROR_DRIVER_TIMEOUT;
     assert_eq!(Aeron::errcode(), code);
-    Aeron::err_clear();
+    // SAFETY: it only clears this thread's error.
+    unsafe { bindings::aeron_err_clear() };
     let error = error.clone();
     std::thread::spawn(move || {
         assert_eq!(error.code, -1);

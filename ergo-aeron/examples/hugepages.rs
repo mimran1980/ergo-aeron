@@ -135,6 +135,7 @@ fn connect(
     context.set_pre_touch_mapped_memory(true)?;
     let client = Aeron::new(&context)?;
     client.start()?;
+    // Both calls block until the driver answers. That is fine at start-up, before the loops
     let tx = client
         .async_add_exclusive_publication(c"aeron:ipc", out)?
         .poll_blocking(TIMEOUT)?;
@@ -154,11 +155,12 @@ fn connect(
         }
     }
     let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
     while !tx.is_connected() || !rx.is_connected() {
         if start.elapsed() > TIMEOUT {
             return Err("IPC peer did not connect".into());
         }
-        std::thread::sleep(Duration::from_millis(1));
+        idle.idle(0);
     }
     Ok((client, tx, rx))
 }

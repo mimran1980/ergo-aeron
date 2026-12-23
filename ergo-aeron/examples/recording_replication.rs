@@ -7,6 +7,9 @@
 //! Flow: record + stop a stream on the source archive → ask the destination archive to
 //! replicate it → wait until the destination's copy reaches the source's stop position.
 //!
+//! This is a tool: it does one thing after the other, and waits for each. The loop of a service must
+//! not wait, so start from the `non_blocking_recording` example there.
+//!
 //! Requires `java` on PATH (two embedded Java Archives are started for you). Outside the repository,
 //! set `ERGO_AERON_ARCHIVE_JAR` to an `aeron-all` jar.
 //!
@@ -16,7 +19,7 @@
 
 use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports};
 use ergo_aeron::*;
-use std::thread::sleep;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const STREAM_ID: i32 = 1060;
@@ -25,6 +28,8 @@ const MESSAGES: u64 = 10_000;
 struct ArchiveInstance {
     aeron: Aeron,
     archive: AeronArchive,
+    /// The recording that stopped last.
+    stopped: Arc<Mutex<Option<i64>>>,
     control_request_channel: String,
     _process: EmbeddedArchiveMediaDriverProcess,
     _contexts: AeronContext,
@@ -46,17 +51,21 @@ fn start_archive(name: &str, first_port: u16) -> Result<ArchiveInstance, Box<dyn
     let aeron = Aeron::new(&aeron_context)?;
     aeron.start()?;
 
-    let archive = AeronArchive::connect(
-        &aeron,
-        process.control_request_channel(),
-        process.control_response_channel(),
-        Some(process.recording_events_channel()),
-        Duration::from_secs(20),
-    )?;
+    // `archive.do_work()` passes the Archive's signals to this closure
+    let stopped = Arc::new(Mutex::new(None));
+    let on_stop = stopped.clone();
+    let archive_context = process.archive_context(&aeron)?;
+    archive_context.set_recording_signal_consumer(Some(move |signal: &AeronArchiveRecordingSignalRef| {
+        if signal.signal() == Some(RecordingSignal::Stop) {
+            *on_stop.lock().unwrap() = Some(signal.recording_id());
+        }
+    }))?;
+    let archive = archive_context.connect(Duration::from_secs(20))?;
     println!("[{name}] archive up (control {control_request_channel})");
     Ok(ArchiveInstance {
         aeron,
         archive,
+        stopped,
         control_request_channel,
         _process: process,
         _contexts: aeron_context,
@@ -75,35 +84,21 @@ fn offer(publication: &AeronExclusivePublication, message: &[u8]) -> Result<i64,
     }
 }
 
-/// Waits until the Archive has recorded `session_id` up to `position`, and returns the recording id.
-fn wait_for_recording(
-    client: &Aeron,
-    archive: &AeronArchive,
-    session_id: i32,
+/// Waits until the Archive has recorded everything up to `position`.
+fn wait_until_recorded(
+    recording: &RecordingProgress,
     position: i64,
     timeout: Duration,
-) -> Result<i64, Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
-    let mut progress = None;
     let mut idle = BackoffIdleStrategy::new();
-    while start.elapsed() < timeout {
-        match &progress {
-            // The Archive allocates the counter a moment after the recording starts.
-            None => {
-                let counters = client.counters_reader();
-                let archive_id = Some(archive.get_archive_id());
-                progress = RecordingPos::find_counter_id_by_session(&counters, session_id, archive_id)
-                    .and_then(|counter_id| RecordingProgress::new(client, counter_id).ok());
-            }
-            Some(progress) => match progress.check()? {
-                RecordingState::Recording(recorded) if recorded >= position => return Ok(progress.recording_id()),
-                RecordingState::Recording(_) => {}
-                ended => return Err(format!("the recording ended before position {position}: {ended:?}").into()),
-            },
+    loop {
+        match recording.check()? {
+            RecordingState::Recording(recorded) if recorded >= position => return Ok(()),
+            RecordingState::Recording(_) if start.elapsed() < timeout => idle.idle(0),
+            state => return Err(format!("the recording did not reach position {position}: {state:?}").into()),
         }
-        idle.idle(0);
     }
-    Err(format!("the recording did not reach position {position} in time").into())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -118,15 +113,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .aeron
         .async_add_exclusive_publication(AERON_IPC_STREAM, STREAM_ID)?
         .poll_blocking(Duration::from_secs(5))?;
+    let timeout = Duration::from_secs(15);
+    let session_id = publication.session_id();
+    // Look once a pass until the Archive records, then send
+    let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
+    let recording = loop {
+        let work = src.archive.do_work()?;
+        if let Some(recording) = src.archive.poll_for_recording(STREAM_ID, session_id)? {
+            break recording;
+        }
+        if start.elapsed() > timeout {
+            return Err("the source Archive does not record the stream".into());
+        }
+        idle.idle(work);
+    };
+    let src_recording_id = recording.recording_id();
     let mut stop_position = 0;
     for i in 0..MESSAGES {
         let message = format!("replicated-{i}");
         stop_position = offer(&publication, message.as_bytes())?;
     }
-    let session_id = publication.get_constants()?.session_id();
     // Stop only once the recorder holds the last offered position
-    let timeout = Duration::from_secs(15);
-    let src_recording_id = wait_for_recording(&src.aeron, &src.archive, session_id, stop_position, timeout)?;
+    wait_until_recorded(&recording, stop_position, timeout)?;
     drop(publication);
     src.archive.stop_recording_subscription(subscription_id)?;
     println!("[src] recording {src_recording_id} complete at position {stop_position}");
@@ -143,34 +152,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     println!("[dst] replication {replication_id} started");
 
-    // 3. Wait for the destination copy to reach the source stop position
+    // 3. The destination's copy stops when it is complete. Its signal says so without a request
     let start = Instant::now();
-    let mut replicated = None;
-    while start.elapsed() < Duration::from_secs(30) {
+    let mut idle = BackoffIdleStrategy::new();
+    let recording_id = loop {
         // One duty-cycle step: dispatches a recording signal, or returns the archive error
         // (this context has no archive error handler).
-        dst.archive
+        let work = dst
+            .archive
             .do_work()
             .map_err(|e| format!("destination archive error: {e}"))?;
-        let mut found = None;
-        dst.archive.list_recordings_fn(0, 100, |descriptor| {
-            if descriptor.stop_position() == stop_position {
-                found = Some((
-                    descriptor.recording_id(),
-                    descriptor.start_position(),
-                    descriptor.stop_position(),
-                    descriptor.session_id(),
-                ));
-            }
-        })?;
-        if let Some(descriptor) = found {
-            replicated = Some(descriptor);
-            break;
+        if let Some(recording_id) = *dst.stopped.lock().unwrap() {
+            break recording_id;
         }
-        sleep(Duration::from_millis(50));
-    }
-    let (recording_id, start_position, replicated_stop, replicated_session) =
-        replicated.ok_or("replication did not complete in time")?;
+        if start.elapsed() > Duration::from_secs(30) {
+            return Err("replication did not complete in time".into());
+        }
+        idle.idle(work);
+    };
+    // Now one request is enough. It blocks for a round trip, after the loop
+    let mut copy = (0, 0, 0);
+    dst.archive.list_recording_fn(recording_id, |descriptor| {
+        copy = (
+            descriptor.start_position(),
+            descriptor.stop_position(),
+            descriptor.session_id(),
+        );
+    })?;
+    let (start_position, replicated_stop, replicated_session) = copy;
     println!(
         "[dst] recording {} replicated: [{} .. {}] ({} bytes), source session {}",
         recording_id,

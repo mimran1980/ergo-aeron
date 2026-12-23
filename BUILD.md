@@ -35,11 +35,23 @@ These targets have checked-in bindings and a Binary crate of prebuilt libraries.
 | Linux ARM64, glibc | `aarch64-unknown-linux-gnu` |
 | Linux x86-64, glibc | `x86_64-unknown-linux-gnu` |
 | Linux x86-64, musl | `x86_64-unknown-linux-musl` |
+| Windows x86-64 | `x86_64-pc-windows-msvc` |
 
 The GNU/Linux libraries are built against glibc 2.17. The glibc of the system that links your
 executable sets its floor, so link on the oldest system you deploy to. The macOS deployment
 target is 11.0. On musl, keep the last client handle alive until its callbacks have returned: dropping
 it inside its own callback can hang the client's thread.
+
+On Windows:
+
+- Link with Visual Studio 2022 or later, or its Build Tools. Rust needs one of them for this target anyway.
+- Do not set `-Ctarget-feature=+crt-static`. The build refuses it, because Aeron's C code uses the C runtime as a DLL.
+  A computer without Visual Studio needs Microsoft's
+  [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
+- Letters such as `é` work in a path if the code page of the computer has them. Any other path is refused with an error,
+  and so is every path that is not ASCII with a Japanese, Chinese or Korean code page. Use an ASCII path then. If the
+  default directory is refused, because it holds your user name, set `AERON_DIR` to an ASCII path.
+- Aeron cannot pin threads to CPUs there. Run the servers of a low-latency system on Linux.
 
 ## Local development
 
@@ -65,7 +77,7 @@ warnings for a registry dependency.
 ## Building from source
 
 For production, compile the bundled Aeron source. This needs CMake 3.30 or later, C and C++
-compilers, and `make`: [install them](#install-the-build-tools) first. It needs no Java or Gradle, even with `archive`, because the bindings and
+compilers, and `make` except on Windows: [install them](#install-the-build-tools) first. It needs no Java or Gradle, even with `archive`, because the bindings and
 Archive codecs are checked in. Select it with the `vendored` feature:
 
 ```toml
@@ -74,10 +86,10 @@ ergo-aeron = { version = "0.1", features = ["vendored"] }
 ```
 
 To select it only in CI, leave the feature off and set `ERGO_AERON_SYS_FROM_SOURCE=1` there.
-Set `ERGO_AERON_SYS_C_MARCH` to the oldest deployment CPU. On Linux, add
+On Linux and macOS, set `ERGO_AERON_SYS_C_MARCH` to the oldest deployment CPU. On Linux, add
 [cross-language LTO](docs/cross-language-lto.md#production-ci-on-linux) so that Rust and
 Aeron's C code inline into each other. `-Clinker-plugin-lto` in `RUSTFLAGS` selects a source
-build by itself. It fails on macOS, and needs `CC` to name a clang with rustc's LLVM major, with
+build by itself. It fails on macOS and Windows, and needs `CC` to name a clang with rustc's LLVM major, with
 `llvm-ar` and `llvm-ranlib` beside it.
 
 The build never probes for CMake to choose a mode. With no prebuilt libraries for the target and
@@ -91,6 +103,7 @@ no source build selected, it fails. `vendored` works only on a target with check
 | Debian 13, Ubuntu 25.04 or later | `sudo apt install gcc g++ make cmake` |
 | Ubuntu 22.04 and 24.04 | `sudo apt install gcc g++ make`, then `sudo snap install cmake --classic` |
 | Alpine 3.21 or later, x86-64 | `apk add build-base linux-headers cmake` |
+| Windows | "Desktop development with C++" in the Visual Studio Installer, then `winget install Kitware.CMake` |
 
 Check the version with `cmake --version`. The `cmake` package of Debian 12 and of Ubuntu 24.04 is too old. Without `snap`,
 as in a container, take CMake from [cmake.org](https://cmake.org/download/), as
@@ -104,6 +117,7 @@ Only tests that start an Archive need Java, 17 or later, because Aeron's Archive
 | Debian 13, Ubuntu 22.04 or later | `sudo apt install openjdk-21-jdk-headless` |
 | Debian 12 | `sudo apt install openjdk-17-jdk-headless` |
 | Alpine | `apk add openjdk21-jdk` |
+| Windows | `winget install EclipseAdoptium.Temurin.21.JDK` |
 
 ### Environment variables
 
@@ -121,6 +135,9 @@ and `0` or `false` to turn it off.
 | `ERGO_AERON_SYS_C_LTO` | `thin` compiles the C code for thin LTO in a cross-language LTO build. `full`, the default, is fat LTO. |
 | `ERGO_AERON_SYS_C_DEBUG=1` | Build Aeron's C as an unoptimised CMake Debug build, so its `assert`s and bounds checks run. Selects a source build and ignores `ERGO_AERON_SYS_C_MARCH`. A release profile refuses it. |
 | `ERGO_AERON_SYS_SANITIZE` | `address` builds Aeron with its `SANITISE_BUILD` option: ASan, UBSan, and LSan where the compiler supports it. `thread` builds it with ThreadSanitizer. Selects a source build. The build does not link the sanitizer runtime. [Sanitizers](#sanitizers) shows how to link it. |
+
+On Windows, Aeron always builds with MSVC's Release options. The build refuses `ERGO_AERON_SYS_C_MARCH`,
+`ERGO_AERON_SYS_C_DEBUG=1`, `ERGO_AERON_SYS_SANITIZE` and `-Clinker-plugin-lto` there.
 
 ## Build times
 
@@ -223,15 +240,26 @@ export ERGO_AERON_SYS_FROM_SOURCE=1
 The Binary crates' libraries are not in Git, so a checkout builds Aeron from source. The `just`
 recipes export `ERGO_AERON_SYS_FROM_SOURCE=1`. Export it yourself for direct Cargo commands. To
 try the prebuilt path, run `scripts/build-prebuilt.sh <triple>` and unset the variable. That
-script builds the Linux targets in Docker and Apple silicon natively.
+script builds the Linux targets in Docker, and Apple silicon and Windows natively.
+
+On Windows, run `git config --global core.autocrlf false` and `git config --global core.eol lf` before you clone,
+because the tests and scripts compare files byte for byte. Run the `just` recipes and scripts in Git Bash.
 
 After a change to `code-gen`, regenerate the wrappers with
 `cargo run -p ergo-aeron-regen -- --wrappers`. To move to another Aeron release, run
 `just update-aeron-version <tag>` on an Apple silicon Mac. It regenerates the Archive codecs,
-every target's bindings, the header manifest and the wrappers. `just regen` does the same for the
+the bindings of every Linux and macOS target, the header manifest and the wrappers. `just regen` does the same for the
 host target only, and `just regen-linux` makes one Linux target's bindings in Docker. `just regen`
 needs Java 17 or later and libclang, plus clang on Linux. `just regen-linux` needs Docker, and
-the update needs both.
+the update needs both. For the Windows bindings, push the change to a `feat/*-windows` branch. Commit the
+`bindings` artifact of its Windows workflow, then regenerate the wrappers.
+
+Then put the name and SHA-256 of the new `aeron-all` jar from Maven Central in
+`docker-samples/aeron-media-driver/aeron-all.sha256`. The Docker examples and CI stop until you do.
+
+After the update, run `just check-upstream-faults`. It runs the ignored tests in
+`ergo-aeron/tests/upstream_faults.rs`, one for each known fault in Aeron. For each test that passes,
+remove its `#[ignore]` and do what its `TODO` says.
 
 Two functions work around faults in Aeron 1.54.4. When an Aeron release has the fix, remove `init_client`
 ([aeron#2304](https://github.com/real-logic/aeron/pull/2304)), and only the `aeron_image_release` call in

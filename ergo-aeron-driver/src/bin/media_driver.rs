@@ -15,7 +15,6 @@
 use ergo_aeron::environment::inspect_environment;
 use ergo_aeron::{Aeron, AeronCError, AeronDriver, AeronDriverContext, DriverIdleStrategies};
 use std::ffi::{CString, OsString};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -31,7 +30,7 @@ fn main() -> ExitCode {
         Err(status) => return status,
     };
     for file in properties_files {
-        let Ok(path) = CString::new(file.into_vec()) else {
+        let Ok(path) = CString::new(file.into_encoded_bytes()) else {
             return ExitCode::FAILURE;
         };
         if Aeron::properties_load(&path).is_err() {
@@ -58,7 +57,7 @@ fn apply_command_line(program: &OsString, args: impl Iterator<Item = OsString>) 
     let mut files = Vec::new();
     let mut options_ended = false;
     while let Some(arg) = args.next() {
-        let bytes = arg.as_bytes();
+        let bytes = arg.as_encoded_bytes();
         if options_ended || bytes.len() < 2 || bytes[0] != b'-' {
             files.push(arg);
             continue;
@@ -84,7 +83,7 @@ fn apply_command_line(program: &OsString, args: impl Iterator<Item = OsString>) 
             }
             b'D' => {
                 let value = match &bytes[2..] {
-                    [] => args.next().ok_or_else(usage)?.into_vec(),
+                    [] => args.next().ok_or_else(usage)?.into_encoded_bytes(),
                     rest => rest.to_vec(),
                 };
                 define_property(value)?;
@@ -105,6 +104,10 @@ fn define_property(mut definition: Vec<u8>) -> Result<(), ExitCode> {
     if loaded.is_none() {
         definition.pop();
         eprintln!("malformed define: {}", String::from_utf8_lossy(&definition));
+        if cfg!(windows) {
+            // Says so when the text does not fit in the computer's code page
+            eprintln!("{}", Aeron::errmsg_owned());
+        }
         return Err(ExitCode::FAILURE);
     }
     Ok(())

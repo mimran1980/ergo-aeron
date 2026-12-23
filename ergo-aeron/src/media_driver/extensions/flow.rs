@@ -1,7 +1,9 @@
 use super::*;
 
-// Driver counter type id for flow-control strategy counters
-const STRATEGY_COUNTER_TYPE_ID: i32 = 20001;
+/// The type ID of the counter that a [`FlowControl`] with a `COUNTER_LABEL` allocates, so that a
+/// monitor can find it. Aeron keeps IDs below 1000 for itself, so do not give your own counters
+/// this one.
+pub const STRATEGY_COUNTER_TYPE_ID: i32 = 20001;
 
 /// A nonnegative sender limit. Construction saturates negative values to zero.
 /// Aeron subtracts a nonnegative sender position from this value in signed C arithmetic.
@@ -57,6 +59,9 @@ pub trait FlowControl: Sized + Send + 'static {
     /// Allocate a driver counter for transitions reported through `metrics`.
     const COUNTER_LABEL: Option<&'static CStr> = None;
     fn new(args: &FlowControlArgs<'_>) -> Result<(Self, Self::Shared), AeronCError>;
+    /// Runs when a duty cycle sent no data. Return the position the sender may send up to, or
+    /// `snd_lmt` to leave it unchanged. Too low a position stops the sender. Too high a position
+    /// overruns the receivers.
     fn on_idle(
         &mut self,
         shared: &Self::Shared,
@@ -68,6 +73,9 @@ pub trait FlowControl: Sized + Send + 'static {
     ) -> Position {
         Position::new(snd_lmt)
     }
+    /// Runs for each status message from a receiver. Return the position the sender may send up to,
+    /// or `snd_lmt` to leave it unchanged. Too low a position stops the sender. Too high a position
+    /// overruns the receivers.
     fn on_status_message(
         &mut self,
         shared: &Self::Shared,
@@ -100,6 +108,9 @@ pub trait FlowControl: Sized + Send + 'static {
     }
     /// Return the requested retransmission length. The adapter bounds it to the
     /// request and the remaining term before returning it to C.
+    ///
+    /// Return at least `mtu`. With less, a full-size frame does not fit, so Aeron does not send it
+    /// again and the receiver stays stuck.
     fn max_retransmission_length(
         &mut self,
         shared: &Self::Shared,
@@ -118,6 +129,8 @@ pub trait FlowControl: Sized + Send + 'static {
             )
         }
     }
+    /// While this returns `false`, the publication is not connected and offers fail with
+    /// `NotConnected`, unless spies simulate a connection.
     fn has_required_receivers(shared: &Self::Shared) -> bool {
         true
     }

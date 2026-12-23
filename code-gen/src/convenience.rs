@@ -72,7 +72,7 @@ pub(crate) fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Arg, parse_bindings_with_custom};
+    use crate::{Arg, test_bindings};
 
     #[test]
     fn system_counter_enum_uses_native_constants_and_preserves_variant_names() {
@@ -177,11 +177,8 @@ mod tests {
     /// Every time setting has a raw form, which ends in its unit, and a `Duration` form
     #[test]
     fn each_time_setting_has_a_raw_and_a_duration_form() {
-        let directory =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/regen/bindings/aarch64-apple-darwin");
         let mut found = std::collections::BTreeSet::new();
-        for file in ["client.rs", "archive.rs", "media_driver.rs"] {
-            let bindings = parse_bindings_with_custom(&directory.join(file), &[]);
+        for bindings in test_bindings::all() {
             for wrapper in bindings.wrappers.values() {
                 let forms = methods(duration_methods(wrapper));
                 for method in &wrapper.methods {
@@ -226,15 +223,22 @@ mod tests {
         assert!(duration_methods(&wrapper).is_empty());
     }
 
+    fn uri_builder() -> CWrapper {
+        let mut bindings = test_bindings::declared(
+            "pub struct aeron_builder_stct { _unused: [u8; 0usize] }
+            pub type aeron_builder_t = aeron_builder_stct;
+            extern \"C\" {
+                pub fn aeron_builder_put(
+                    builder: *mut aeron_builder_t, key: *const c_char, value: *const c_char) -> c_int;
+            }",
+        );
+        bindings.wrappers.remove("aeron_builder_t").unwrap()
+    }
+
     #[test]
     fn uri_keys_have_unique_methods_and_use_checked_duration_conversion() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
-        let bindings = parse_bindings_with_custom(&path, &[]);
-        let wrapper = CWrapper {
-            type_name: "aeron_uri_string_builder_t".into(),
-            ..Default::default()
-        };
+        let bindings = test_bindings::client();
+        let wrapper = uri_builder();
         let syntax = syn::parse2::<syn::File>(uri_methods(&wrapper, &bindings.constants)).unwrap();
         let syn::Item::Impl(implementation) = &syntax.items[0] else {
             panic!()
@@ -309,10 +313,7 @@ mod tests {
             c_type: "&[u8; 16]".into(),
             processing: ArgProcessing::Default,
         });
-        let mut wrapper = CWrapper {
-            type_name: "aeron_uri_string_builder_t".into(),
-            ..Default::default()
-        };
+        let mut wrapper = uri_builder();
         let generated = uri_methods(&wrapper, &constants);
         let output = generated.to_string();
         syn::parse2::<syn::File>(generated).unwrap();
@@ -338,9 +339,7 @@ mod tests {
 
     #[test]
     fn destination_helpers_follow_available_native_operations() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin/client.rs");
-        let mut bindings = parse_bindings_with_custom(&path, &[]);
+        let mut bindings = test_bindings::client();
         for (native, expected) in [
             ("aeron_subscription_t", 4),
             ("aeron_publication_t", 6),
@@ -502,21 +501,17 @@ fn has_method(wrapper: &CWrapper, name: &str) -> bool {
 }
 
 fn destination_methods(wrapper: &CWrapper, wrappers: &BTreeMap<String, CWrapper>) -> TokenStream {
-    let Some(destination) = wrappers.get("aeron_async_destination_t") else {
-        return quote! {};
-    };
     let class = format_ident!("{}", wrapper.class_name);
     let mut methods = TokenStream::new();
     for operation in ["add_destination", "remove_destination", "remove_destination_by_id"] {
         let native_name = format!("{}_async_{operation}", wrapper.without_name);
-        let Some(method) = destination.methods.iter().find(|method| method.fn_name == native_name) else {
+        // The operation is a method of the request that it makes
+        let mut native_methods = wrappers.values().flat_map(|request| &request.methods);
+        let Some(method) = native_methods.find(|method| method.fn_name == native_name) else {
             continue;
         };
         // Destination operations retain a client, this handle and one address or id.
-        if method.arguments.len() != 4
-            || method.arguments[1].base_type() != "aeron_t"
-            || method.arguments[2].base_type() != wrapper.type_name
-        {
+        if method.arguments.len() != 4 || method.arguments[2].base_type() != wrapper.type_name {
             continue;
         }
         let argument = &method.arguments[3];
@@ -546,7 +541,12 @@ fn destination_methods(wrapper: &CWrapper, wrappers: &BTreeMap<String, CWrapper>
             });
         }
         if !has_method(wrapper, &blocking.to_string()) {
+            let blocks = format!(
+                " Blocks the thread until the media driver answers, at most for `timeout`. In a loop, call [`Self::{asynchronous}`] and poll the result on each pass."
+            );
             methods.extend(quote! {
+                #[doc = #blocks]
+                ///
                 /// Wait for a destination change or the timeout. Drives an invoker conductor when needed.
                 /// The handle retains its owning client. A timeout does not cancel the native operation.
                 pub fn #blocking(&self, #argument_name: #argument_type, timeout: std::time::Duration)
@@ -571,17 +571,13 @@ fn destination_methods(wrapper: &CWrapper, wrappers: &BTreeMap<String, CWrapper>
 // These pollers retain their reset callback between calls. Archive's internal pollers
 // only borrow storage and can hold callbacks whose Rust owner has already returned.
 pub(crate) fn is_descriptor_poller(wrapper: &CWrapper) -> bool {
-    matches!(
-        wrapper.type_name.as_str(),
-        "aeron_archive_recording_descriptor_poller_t" | "aeron_archive_recording_subscription_descriptor_poller_t"
-    )
+    wrapper.type_name.ends_with("_descriptor_poller_t")
 }
 
 pub(crate) fn replaces_method(wrapper: &CWrapper, method: &Method) -> bool {
     (is_descriptor_poller(wrapper) && matches!(method.struct_method_name.as_str(), "reset" | "poll"))
         // C has one per type of parent, which all do the same. `AeronAsyncDestination::poll` is it
-        || (wrapper.type_name == "aeron_async_destination_t"
-            && method.fn_name.ends_with("_async_destination_poll")
+        || (method.fn_name.ends_with("_async_destination_poll")
             && method.arguments.len() == 1
             && method.return_type.is_c_raw_int())
         || optional_getter_pairs(wrapper).any(|(_, flag, value)| method == flag || method == value)
@@ -758,7 +754,12 @@ fn uri_parameter_name(constant: &crate::Arg) -> Option<String> {
 }
 
 fn uri_methods(wrapper: &CWrapper, constants: &[crate::Arg]) -> TokenStream {
-    if wrapper.type_name != "aeron_uri_string_builder_t" {
+    // A builder of channel URIs sets a parameter by its key: `put(builder, key, value)`
+    let puts_text = |method: &Method| {
+        method.struct_method_name == "put"
+            && matches!(&method.arguments[..], [_, key, value] if key.is_c_string() && value.is_c_string())
+    };
+    if !wrapper.methods.iter().any(puts_text) {
         return quote! {};
     }
     let methods = constants

@@ -44,7 +44,8 @@ codegen-units = 1
 ### 3. Build
 
 Choose the CPU once, with `-Ctarget-cpu`. Leave `ERGO_AERON_SYS_C_MARCH` unset, so that the C code follows Rust. The
-build fails if the two differ.
+build fails if the two differ. **Name the CPU, and do not use `native` here.** On a new CPU, Clang and rustc can disagree
+about what it supports. The program still works, but LLVM then keeps the calls to Aeron. We saw this on a Neoverse V3.
 
 ```bash
 set -eu

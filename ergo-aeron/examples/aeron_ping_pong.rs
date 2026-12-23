@@ -78,6 +78,7 @@ fn image(subscription: &AeronSubscription, running: &AtomicBool) -> Result<Aeron
 fn run_pong(running: &Arc<AtomicBool>, dir: &str) -> Result<(), Box<dyn Error>> {
     let client = client(dir)?;
     let subscription = client
+        // Blocks until the driver answers. That is fine at start-up, before the loop
         .async_add_subscription(PING_CHANNEL, PING_STREAM_ID)?
         .poll_blocking(Duration::from_secs(5))?;
     let publication = client

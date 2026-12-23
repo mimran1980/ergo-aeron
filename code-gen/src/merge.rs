@@ -78,6 +78,9 @@ fn units(file: &syn::File, gate: Gate) -> Vec<Unit> {
     for item in &file.items {
         let key = match item {
             Item::Impl(i) if i.trait_.is_none() => {
+                if i.items.is_empty() && i.attrs.is_empty() {
+                    continue;
+                }
                 if !i.items.is_empty() && i.items.iter().all(|m| matches!(m, ImplItem::Fn(_))) {
                     let name = impl_header(i);
                     let mut header = i.clone();
@@ -111,7 +114,8 @@ fn units(file: &syn::File, gate: Gate) -> Vec<Unit> {
             Item::Static(i) => format!("static {}", i.ident),
             Item::Fn(i) => format!("fn {}", i.sig.ident),
             Item::Mod(i) => format!("mod {}", i.ident),
-            Item::Macro(i) => format!("macro {}", tokens(&i.ident)),
+            // Definitions have a name. Invocations differ by their arguments.
+            Item::Macro(i) if i.ident.is_some() => format!("macro {}", tokens(&i.ident)),
             other => format!("item {}", tokens(other)),
         };
         out.push(Unit::new(key, gate, item.clone()));

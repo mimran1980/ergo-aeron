@@ -119,17 +119,65 @@ fn source_identity_is_bounded_by_the_caller_buffer() {
 
 /// A recording position counter as the Archive allocates it, for an Archive-less driver
 fn recording_counter(client: &Aeron, recording_id: i64, session_id: i32) -> AeronCounter {
-    let mut key = [0u8; 16];
+    stream_counter(client, recording_id, session_id, 5, "aeron:ipc", 1)
+}
+
+/// [`recording_counter`] for a stream, with the label that the Archive writes
+fn stream_counter(
+    client: &Aeron,
+    recording_id: i64,
+    session_id: i32,
+    stream_id: i32,
+    channel: &str,
+    archive_id: i64,
+) -> AeronCounter {
+    let mut key = [0u8; 24];
     key[..8].copy_from_slice(&recording_id.to_ne_bytes());
     key[8..12].copy_from_slice(&session_id.to_ne_bytes());
+    // No source identity, so the Archive ID follows its length
+    key[16..].copy_from_slice(&archive_id.to_ne_bytes());
+    let label = format!("rec-pos: {recording_id} {session_id} {stream_id} {channel} - archiveId={archive_id}");
     client
         .add_counter(
             AeronCounterTypeId::ArchiveRecordingPosition.code(),
             &key,
-            "recording position",
+            &label,
             Duration::from_secs(5),
         )
         .unwrap()
+}
+
+fn set_position(counter: &AeronCounter, position: i64) {
+    counter
+        .addr_atomic()
+        .store(position, std::sync::atomic::Ordering::Release);
+}
+
+/// Programs that choose their session IDs can use one ID on several streams
+#[test]
+fn a_publication_reads_the_position_of_its_own_stream() {
+    let driver = ergo_aeron::testing::EmbeddedDriver::launch().unwrap();
+    let client = Aeron::connect_dir(driver.dir()).unwrap();
+    let publication = client
+        .add_exclusive_publication(c"aeron:ipc?session-id=17|term-length=64k", 6, Duration::from_secs(5))
+        .unwrap();
+
+    let other_stream = stream_counter(&client, 1, 17, 5, "aeron:ipc", 1);
+    set_position(&other_stream, 500);
+    let error = publication.get_archive_position().unwrap_err();
+    assert!(error.to_string().contains("no recording position counter"), "{error}");
+
+    let first_archive = stream_counter(&client, 2, 17, 6, "aeron:ipc?alias=own", 1);
+    set_position(&first_archive, 64);
+    assert_eq!(publication.get_archive_position().unwrap(), 64);
+    // A second Archive that records the same publication is no reason to fail
+    let _second_archive = stream_counter(&client, 2, 17, 6, "aeron:ipc", 2);
+    assert_eq!(publication.get_archive_position().unwrap(), 64);
+
+    // The same IDs on another channel are another publication, and nothing here says which is meant
+    let _other_channel = stream_counter(&client, 3, 17, 6, "aeron:udp?endpoint=localhost:9000", 1);
+    let error = publication.get_archive_position().unwrap_err();
+    assert!(error.to_string().contains("recordings 2 and 3"), "{error}");
 }
 
 fn wait_until_freed(reader: &AeronCountersReader<impl ResourceStorage<bindings::aeron_counters_reader_t>>, id: i32) {

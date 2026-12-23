@@ -16,12 +16,16 @@ Helpers that CI, the release workflow and `just` recipes call. Run them from the
 | --- | --- |
 | `publish-order.txt` | The crates published to crates.io, each after the crates it depends on. The other scripts here read it. |
 | `package-check.sh` | Runs `cargo package` with verification for every listed crate and fails above crates.io's 10 MiB limit. CI and the release workflow run it. |
-| `check-consumer.sh` | Packages the listed crates, unpacks them and patches them in under their crates.io names, then builds and runs the throwaway crate in `consumer/` with the default, `archive`, `media-driver` and both features. Leave `ERGO_AERON_SYS_FROM_SOURCE` empty to link the packaged prebuilt libraries, as CI does. |
+| `check-consumer.sh` | Packages the listed crates, unpacks them and patches them in under their crates.io names, then builds and runs the throwaway crate in `consumer/` with the default, `archive`, `media-driver` and both features. It also compiles the tests of the unpacked `ergo-aeron` and runs those that need no Java. Leave `ERGO_AERON_SYS_FROM_SOURCE` empty to link the packaged prebuilt libraries, as CI does. |
+| `build-prebuilt.sh`, `build-native.sh` | Build the static libraries and driver programs of one target: the first starts Docker where needed, and runs the second. |
+| `check-prebuilt.sh` | Checks the libraries and headers of one Binary crate, or of all before a release. |
+| `test-prebuilt.sh` | Builds and runs a program against the prebuilt x86-64 Linux libraries, without a C compiler on `PATH`. |
 | `package-driver.sh` | Pack the driver programs, unpack the archive and check both driver versions and the help for `aeron-stat`. |
 | `release-check.sh` | Checks that the crates share one version, that it names the bundled Aeron version, that they pin each other, that `CHANGELOG.md` has that version, and that its tag is not on another commit. |
 | `release-notes.sh` | Prints a version's `CHANGELOG.md` entries for the GitHub release. |
 | `crate-published.sh` | Asks the crates.io index whether a crate version is published (exit codes in its header). |
 | `release-publish.sh` | Publishes the listed crates in order; running it again finishes an interrupted release. |
+| `release-github.sh` | Creates the tag and the GitHub release with the driver archives, or finishes an interrupted one. |
 | `test-release-scripts.sh` | Tests `release-check.sh`, `release-notes.sh`, `crate-published.sh` and `release-publish.sh` on fixtures. The Lint job runs it. |
 
 The steps and who runs them are in [RELEASING.md](../RELEASING.md).
@@ -34,6 +38,7 @@ The steps and who runs them are in [RELEASING.md](../RELEASING.md).
 | `test-tsan.sh` | Builds Rust, its standard library and Aeron's C with ThreadSanitizer, runs the thread-safety suites, and requires TSan to report two deliberate races. `just test-tsan`. |
 | `tsan.supp` | TSan suppressions for two Aeron protocols TSan cannot model. |
 | `lsan.supp` | LeakSanitizer suppressions for leaks in Aeron's own C, used by the AddressSanitizer job. |
+| `ubsan.supp` | UBSan suppressions for two places in Aeron's own C, each with its reason. |
 | `valgrind-run.sh` | Run native test binaries under Memcheck. Both `just test-valgrind` and `just valgrind-gen-suppressions` use your UID and keep Gradle and Cargo homes under `target/valgrind`. |
 | `test-valgrind-run.sh` | Checks that `valgrind-run.sh` fails on a failing test, a Valgrind error or a missing summary. The Lint job runs it. |
 
@@ -41,7 +46,12 @@ The steps and who runs them are in [RELEASING.md](../RELEASING.md).
 
 | Script | What it does |
 | --- | --- |
-| `prepare-archive.sh` | Check the JDK and prepare an Archive jar for the checked-out Aeron revision. |
+| `check-rules.py` | Fails on mistakes that must not come back: an example or page that blocks the loop of a service, a check that only catches misuse, a C name in the generator, a download without a pinned version, a fact that the docs lost. `just check-scripts` and `just check-docs-kept` run it. |
+| `docs-dropped.txt` | The facts that the docs dropped on purpose, with the reason. `check-rules.py docs` reads it. |
+| `instructions/` | Counts the instructions of the hot calls next to those of Aeron's C API. `just check-instructions` runs it. |
+| `lto-probe/` | The program in which `just test-lto` looks for inlined C calls. |
+| `test-fast-skips.txt` | The tests that `just test-fast` leaves out, because they start a Java Archive. |
+| `prepare-archive.sh` | Check the JDK and download the Archive jar of the bundled Aeron version. The checksum is in `docker-samples/aeron-media-driver/aeron-all.sha256`. |
 | `install-llvm.sh` | Install the LLVM version that rustc uses for `just test-lto` on Ubuntu. |
 | `require-tests.sh` | Fail a filtered Cargo run if no tests pass. |
 | `test-ci.py` | Test name filters, ASan coverage, book examples and source anchors offline. |

@@ -6,13 +6,16 @@ mod common;
 
 use common::{Driver, TestResult, malformed_properties_file, run};
 use ergo_aeron::Aeron;
+#[cfg(unix)]
 use std::path::Path;
 use std::time::Duration;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_aeronmd");
 
 /// `aeronmd` shuts down cleanly on SIGTERM (deleting its directory when told to) and exits with
-/// the signal number.
+/// the signal number. On Windows `aeronmd.c` handles only Ctrl+C, which a test cannot send to one
+/// process.
+#[cfg(unix)]
 #[test]
 fn sigterm_stops_the_driver_after_a_client_has_used_it() -> TestResult {
     let mut driver = Driver::start(BINARY, &[])?;

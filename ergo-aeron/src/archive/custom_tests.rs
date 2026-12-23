@@ -256,7 +256,8 @@ fn a_native_idle_strategy_runs_directly_and_has_one_owner() -> Result<(), AeronC
     unsafe { aeron_archive_context_set_aeron_directory_name(context.get_inner(), dir.as_ptr()) };
     context.set_control_request_channel(c"aeron:ipc")?;
     context.set_control_response_channel(c"aeron:ipc")?;
-    context.conclude()?;
+    // SAFETY: the context is live.
+    AeronCError::check_status(unsafe { aeron_archive_context_conclude(context.get_inner()) })?;
 
     let subscription_context = AeronArchivePersistentSubscriptionContext::new()?;
     subscription_context.set_archive_context(&context)?;
@@ -276,7 +277,9 @@ fn a_native_idle_strategy_runs_directly_and_has_one_owner() -> Result<(), AeronC
             assert!(!raw.owns_idle_strategy);
             let start = std::time::Instant::now();
             aeron_archive_context_idle(context.get_inner());
-            assert!(start.elapsed() >= sleep);
+            // A Windows timer can end a little early, because it counts from the last clock tick
+            let least = if cfg!(windows) { sleep / 2 } else { sleep };
+            assert!(start.elapsed() >= least, "{:?}", start.elapsed());
         }
     }
 
@@ -304,7 +307,8 @@ fn persistent_subscription_copy_does_not_inherit_native_ownership() -> Result<()
     unsafe { aeron_archive_context_set_aeron_directory_name(source.get_inner(), dir.as_ptr()) };
     source.set_control_request_channel(c"aeron:ipc")?;
     source.set_control_response_channel(c"aeron:ipc")?;
-    source.conclude()?;
+    // SAFETY: the context is live.
+    AeronCError::check_status(unsafe { aeron_archive_context_conclude(source.get_inner()) })?;
     let source_owner = ResourceRef::downgrade(source.inner.as_owned().unwrap());
     // Native conclusion creates both a client and a backoff idle strategy for this context.
     assert!(source.get_owns_aeron_client());
@@ -367,6 +371,14 @@ fn replay_builder_defaults_match_native_defaults_except_the_limit() -> Result<()
     let params = AeronArchiveReplayParams::builder().build()?;
     assert_eq!(*params.get_inner_ref(), native);
     Ok(())
+}
+
+#[test]
+fn default_replay_params_are_what_c_init_gives() {
+    let mut native = aeron_archive_replay_params_t::default();
+    // SAFETY: native init writes only to this live params struct.
+    assert_eq!(unsafe { aeron_archive_replay_params_init(&mut native) }, 0);
+    assert_eq!(*AeronArchiveReplayParams::default().get_inner_ref(), native);
 }
 
 #[test]

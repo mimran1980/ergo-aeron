@@ -60,7 +60,6 @@ mod aeron_c_allocator {
     unsafe extern "C" {
         fn calloc(count: usize, size: usize) -> *mut c_void;
         fn realloc(pointer: *mut c_void, size: usize) -> *mut c_void;
-        fn posix_memalign(out: *mut *mut c_void, alignment: usize, size: usize) -> c_int;
         fn free(pointer: *mut c_void);
     }
 
@@ -82,15 +81,13 @@ mod aeron_c_allocator {
         alignment: usize,
     ) -> c_int {
         count_allocation();
+        // As Aeron does where there is no `posix_memalign`, such as Windows
         // SAFETY: Aeron passes writable output pointers and a power-of-two alignment
         unsafe {
-            if posix_memalign(out, alignment, size) != 0 {
-                return -1;
-            }
-            (*out).write_bytes(0, size);
-            *offset = 0;
+            *out = calloc(1, size + alignment);
+            *offset = alignment - (*out as usize & (alignment - 1));
+            if (*out).is_null() { -1 } else { 0 }
         }
-        0
     }
 
     #[unsafe(no_mangle)]

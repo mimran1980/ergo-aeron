@@ -8,6 +8,11 @@ use std::{
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+fn temp_dir(name: &str) -> String {
+    let name = format!("ergo-aeron-{name}-{}", std::process::id());
+    std::env::temp_dir().join(name).to_string_lossy().into_owned()
+}
+
 #[test]
 fn manual_work_errors_leave_message_capture_to_the_caller() {
     unsafe extern "C" fn fail_work(_: *mut std::ffi::c_void) -> i32 {
@@ -15,9 +20,7 @@ fn manual_work_errors_leave_message_capture_to_the_caller() {
     }
 
     let context = AeronDriverContext::new().unwrap();
-    context
-        .set_dir(&format!("/tmp/ergo-aeron-work-error-{}", std::process::id()).into_c_string())
-        .unwrap();
+    context.set_dir(&temp_dir("work-error").into_c_string()).unwrap();
     context.set_dir_delete_on_start(true).unwrap();
     context.set_dir_delete_on_shutdown(true).unwrap();
     context.set_threading_mode(AeronThreadingMode::Invoker).unwrap();
@@ -304,7 +307,7 @@ impl InterceptorFactory for Out {
 }
 impl OutgoingInterceptor for Out {
     const NOTIFICATIONS: bool = true;
-    fn on_notification(&mut self, notification: InterceptorNotification<'_>) -> i32 {
+    fn on_notification(&mut self, notification: InterceptorNotification<'_>) {
         assert_ne!(notification.transport.identity(), 0);
         match notification.resource {
             NotificationResource::Transport(channel) => assert!(!channel.uri().is_empty()),
@@ -314,10 +317,9 @@ impl OutgoingInterceptor for Out {
             other => panic!("unexpected {other:?}"),
         }
         NOTIFIED.fetch_add(1, Ordering::Relaxed);
-        0
     }
 
-    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> i32 {
+    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> SendResult<'a> {
         assert!(!packet.is_empty());
         assert!(packet.address().to_socket_addr().is_some());
         assert!(packet.datagram(0).is_some());
@@ -340,7 +342,7 @@ impl InterceptorFactory for Incoming {
 }
 impl IncomingInterceptor for Incoming {
     const NOTIFICATIONS: bool = true;
-    fn on_notification(&mut self, notification: InterceptorNotification<'_>) -> i32 {
+    fn on_notification(&mut self, notification: InterceptorNotification<'_>) {
         assert_ne!(notification.transport.identity(), 0);
         match notification.resource {
             NotificationResource::Transport(channel) => assert!(!channel.uri().is_empty()),
@@ -350,7 +352,6 @@ impl IncomingInterceptor for Incoming {
             other => panic!("unexpected {other:?}"),
         }
         NOTIFIED.fetch_add(1, Ordering::Relaxed);
-        0
     }
 
     fn on_datagram<'a>(&mut self, next: IncomingNext<'a>, packet: IncomingPacket<'a>) {
@@ -646,9 +647,7 @@ fn idle_context<T: ergo_aeron::extensions::IdleStrategy>(strategy: impl Fn(usize
 #[serial_test::serial(driver_extensions)]
 fn added_duty_trackers_preserve_native_stall_counters_for_every_role() {
     let context = AeronDriverContext::new().unwrap();
-    context
-        .set_dir(&format!("/tmp/ergo-aeron-duty-observer-{}", std::process::id()).into_c_string())
-        .unwrap();
+    context.set_dir(&temp_dir("duty-observer").into_c_string()).unwrap();
     context.set_dir_delete_on_start(true).unwrap();
     context.set_dir_delete_on_shutdown(true).unwrap();
     context.set_threading_mode(AeronThreadingMode::Invoker).unwrap();
@@ -1041,7 +1040,7 @@ fn bounded_archive_wait_releases_a_healthy_non_group_subscriber_and_records_a_ga
     client
         .counters_reader()
         .foreach_counter_fn(|value, _, type_id, _, label| {
-            if type_id == 20001 && label.starts_with("bounded tagged flow control degradations") {
+            if type_id == STRATEGY_COUNTER_TYPE_ID && label.starts_with("bounded tagged flow control degradations") {
                 degraded += value;
             }
         });

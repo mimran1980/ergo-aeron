@@ -12,10 +12,15 @@ mod manifest;
 
 use cflags::{c_lto_flags, llvm_major, lto_release_c_flags, release_c_flags, staged_c_flags};
 use decide::{
-    Components, Inputs, Source, decide, env_names, link_libs, rustc_target_cpu, system_libs, wants_linker_plugin_lto,
+    Components, Inputs, Source, decide, env_names, library_file, link_libs, rustc_target_cpu, system_libs,
+    wants_linker_plugin_lto,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+
+// Absolute paths, which need a drive on Windows
+const LIB: &str = if cfg!(windows) { "C:/lib" } else { "/lib" };
+const SRC: &str = if cfg!(windows) { "C:/src" } else { "/src" };
 
 struct Case {
     env: HashMap<&'static str, &'static str>,
@@ -24,6 +29,7 @@ struct Case {
     rustflags: &'static str,
     binary_crate_dirs: Vec<(PathBuf, PathBuf)>,
     target_os: &'static str,
+    static_crt: bool,
     release: bool,
 }
 
@@ -36,6 +42,7 @@ impl Case {
             rustflags: "",
             binary_crate_dirs: vec![],
             target_os: "linux",
+            static_crt: false,
             release: false,
         }
     }
@@ -57,6 +64,7 @@ impl Case {
             binary_crate_dirs: &self.binary_crate_dirs,
             target: "x86_64-unknown-linux-gnu",
             target_os: self.target_os,
+            static_crt: self.static_crt,
             release: self.release,
         })
     }
@@ -68,7 +76,7 @@ fn err(case: Case) -> String {
 
 #[test]
 fn docs_rs_needs_no_native_build_whatever_else_is_set() {
-    let mut case = Case::new().env("SANITIZE", "bogus").env("LIB_DIR", "/lib");
+    let mut case = Case::new().env("SANITIZE", "bogus").env("LIB_DIR", LIB);
     case.docs_rs = true;
     assert_eq!(case.run(), Ok(Source::DocsRs));
 }
@@ -80,17 +88,17 @@ fn unknown_sanitiser_is_refused() {
 
 #[test]
 fn lib_dir_needs_source_dir() {
-    assert!(err(Case::new().env("LIB_DIR", "/lib")).contains("also needs ERGO_AERON_SYS_SOURCE_DIR"));
+    assert!(err(Case::new().env("LIB_DIR", LIB)).contains("also needs ERGO_AERON_SYS_SOURCE_DIR"));
 }
 
 #[test]
 fn lib_dir_with_source_dir_links_the_given_libraries() {
-    let case = Case::new().vendored().env("LIB_DIR", "/lib").env("SOURCE_DIR", "/src");
+    let case = Case::new().vendored().env("LIB_DIR", LIB).env("SOURCE_DIR", SRC);
     assert_eq!(
         case.run(),
         Ok(Source::LibDir {
-            lib: "/lib".into(),
-            src: "/src".into()
+            lib: LIB.into(),
+            src: SRC.into()
         })
     );
 }
@@ -98,16 +106,16 @@ fn lib_dir_with_source_dir_links_the_given_libraries() {
 #[test]
 fn lib_dir_cannot_sanitise_or_use_lto() {
     let sanitize = Case::new()
-        .env("LIB_DIR", "/lib")
-        .env("SOURCE_DIR", "/src")
+        .env("LIB_DIR", LIB)
+        .env("SOURCE_DIR", SRC)
         .env("SANITIZE", "address");
     assert!(err(sanitize).contains("cannot apply"));
-    let mut lto = Case::new().env("LIB_DIR", "/lib").env("SOURCE_DIR", "/src");
+    let mut lto = Case::new().env("LIB_DIR", LIB).env("SOURCE_DIR", SRC);
     lto.rustflags = "-Clinker-plugin-lto";
     assert!(err(lto).contains("cannot apply"));
     let debug = Case::new()
-        .env("LIB_DIR", "/lib")
-        .env("SOURCE_DIR", "/src")
+        .env("LIB_DIR", LIB)
+        .env("SOURCE_DIR", SRC)
         .env("C_DEBUG", "1");
     assert!(err(debug).contains("ERGO_AERON_SYS_C_DEBUG"));
 }
@@ -197,11 +205,11 @@ fn every_switch_reads_the_same_values() {
 
 #[test]
 fn source_dir_wins_over_vendored_and_is_checked() {
-    let case = Case::new().vendored().env("SOURCE_DIR", "/src");
+    let case = Case::new().vendored().env("SOURCE_DIR", SRC);
     assert_eq!(
         case.run(),
         Ok(Source::Cmake {
-            external: Some("/src".into()),
+            external: Some(SRC.into()),
             reason: "ERGO_AERON_SYS_SOURCE_DIR"
         })
     );
@@ -355,7 +363,7 @@ fn no_vendor_zero_keeps_vendoring_as_openssl_does() {
 #[test]
 fn relative_override_paths_are_refused() {
     assert!(err(Case::new().env("SOURCE_DIR", "aeron")).contains("absolute"));
-    assert!(err(Case::new().env("LIB_DIR", "lib").env("SOURCE_DIR", "/src")).contains("absolute"));
+    assert!(err(Case::new().env("LIB_DIR", "lib").env("SOURCE_DIR", SRC)).contains("absolute"));
 }
 
 #[test]
@@ -457,6 +465,7 @@ fn staged_libraries_carry_symbols_and_fit_any_linker() {
         " -g -D_POSIX_C_SOURCE=200809L"
     );
     assert_eq!(staged_c_flags("aarch64-apple-darwin", "aarch64"), " -g");
+    assert_eq!(staged_c_flags("x86_64-pc-windows-msvc", "x86_64"), " /Z7");
 }
 
 #[test]
@@ -511,7 +520,39 @@ fn link_order_puts_dependants_first_and_the_driver_replaces_the_client() {
 fn system_libs_per_os() {
     assert_eq!(system_libs("linux"), Ok(&["pthread", "m", "dl"][..]));
     assert_eq!(system_libs("macos"), Ok(&["pthread", "m"][..]));
+    assert_eq!(system_libs("windows"), Ok(&["shell32", "iphlpapi", "ws2_32"][..]));
     assert!(system_libs("freebsd").is_err());
+}
+
+#[test]
+fn library_files_follow_the_platform_naming() {
+    assert_eq!(library_file("linux", "aeron_static"), "libaeron_static.a");
+    assert_eq!(library_file("macos", "aeron_static"), "libaeron_static.a");
+    assert_eq!(library_file("windows", "aeron_static"), "aeron_static.lib");
+}
+
+#[test]
+fn windows_refuses_the_settings_msvc_cannot_apply() {
+    for (name, value) in [("SANITIZE", "address"), ("C_DEBUG", "1"), ("C_MARCH", "x86-64-v3")] {
+        let mut case = Case::new().vendored().env(name, value);
+        case.target_os = "windows";
+        // Not the advice for a release build, which names settings that Windows refuses too
+        case.release = true;
+        assert!(err(case).contains("Windows"), "{name}");
+    }
+    let mut lto = Case::new().vendored();
+    lto.rustflags = "-Clinker-plugin-lto";
+    lto.target_os = "windows";
+    assert!(err(lto).contains("Windows"));
+    let mut plain = Case::new().vendored();
+    plain.target_os = "windows";
+    assert!(matches!(plain.run(), Ok(Source::Cmake { .. })));
+    plain.static_crt = true;
+    assert!(err(plain).contains("crt-static"));
+    // musl links its C library statically by default
+    let mut musl = Case::new().vendored();
+    musl.static_crt = true;
+    assert!(musl.run().is_ok());
 }
 
 #[test]
@@ -536,6 +577,21 @@ fn manifest_round_trips_and_names_each_difference() {
 fn fnv1a_matches_the_reference_values() {
     assert_eq!(manifest::fnv1a(b""), 0xcbf2_9ce4_8422_2325);
     assert_eq!(manifest::fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+}
+
+/// Git for Windows checks text out with CRLF by default. Elsewhere other line endings are a change.
+#[test]
+fn manifest_ignores_crlf_line_endings_on_windows_only() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("ergo-aeron-sys-crlf-{}", std::process::id()));
+    std::fs::create_dir_all(&root)?;
+    let mut hashes = Vec::new();
+    for text in ["1.54.4\n", "1.54.4\r\n"] {
+        std::fs::write(root.join("version.txt"), text)?;
+        hashes.push(manifest::compute(&root)?);
+    }
+    std::fs::remove_dir_all(&root)?;
+    assert_eq!(hashes[0] == hashes[1], cfg!(windows));
+    Ok(())
 }
 
 #[test]

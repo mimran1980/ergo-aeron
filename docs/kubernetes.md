@@ -10,7 +10,7 @@ One image can hold both programs:
 
 ```dockerfile
 FROM rust:1-trixie AS build
-RUN cargo install --locked --version 0.1.0 ergo-aeron-driver
+RUN cargo install --locked --version 0.1.1 ergo-aeron-driver
 COPY . /src
 RUN cargo install --path /src
 
@@ -41,7 +41,7 @@ It runs without root and meets the `restricted` Pod Security Standard. Put your 
 - **Crash.** Kubernetes starts the driver again. The first start can fail with `Active media driver detected`, and a
   later one works. In our tests that took 15 to 35 seconds. After each further crash Kubernetes waits longer, up to 5
   minutes (`CrashLoopBackOff`). Your application must [connect
-  again](client-guide.md#driver-failure-and-reconnecting), or end with an error so that Kubernetes restarts it.
+  again](failure-recovery.md), or end with an error so that Kubernetes restarts it.
 - **Access.** A process that can open the `shm` volume can read and send on every stream. Mount it only in containers
   that you trust.
 - **Statistics.** `kubectl exec my-app -c aeronmd -- aeron-stat` prints the driver's counters, errors and losses.
@@ -52,8 +52,9 @@ This makes the flag that SIGTERM clears:
 {{#include ../ergo-aeron/tests/book_snippets.rs:stop_on_sigterm}}
 ```
 
-Check it in your message loop and in the loop that [connects again](client-guide.md#driver-failure-and-reconnecting). If
-the driver is down, an attempt to connect can delay the stop by the driver timeout, 10 seconds by default.
+Check it in your message loop, also while the program [connects again](failure-recovery.md). If
+the driver is down, creating a client blocks for the driver timeout, 10 seconds by default, and delays the stop. So first
+check that `Aeron::is_driver_active` returns `true`, as the `failure_recovery` example does.
 
 If you use only `aeron:ipc`, the sender and receiver have nothing to do. Set `AERON_THREADING_MODE=SHARED`, leave out the
 `AFFINITY` and `IDLE_STRATEGY` settings, and give the driver `cpu: "1"`.
@@ -90,6 +91,15 @@ With whole cores, the first half of the container's CPUs are usually on differen
 9, 10, 11. The affinities 0, 1 and 2 are then right, and so are the first two CPUs in your program. If `lscpu -e` on
 the node shows neighbours on one core, use 0, 2 and 4. `AERON_THREAD_AFFINITY_USE_CPUSET_OFFSETS` needs cgroup v2.
 Without it, the driver does not start with this setting.
+
+**On a node with more than 256 CPUs, use `media_driver` instead of `aeronmd`.** Copy it into the image too, and start it
+in the pod. Aeron can pin a thread only to CPUs 0 to 255, and your container can get a higher one:
+
+- `media_driver` does not start, and its error names the thread and the CPU.
+- `aeronmd` starts. It keeps the last 8 bits of the number, so 260 becomes 4. The thread runs on CPU 4, or unpinned if
+  the container does not have that CPU.
+
+`grep Cpus_allowed_list /proc/<pid>/task/*/status` shows where the threads of a running driver may run.
 
 If a container uses up its CPU limit, Linux pauses all of it. The file `cpu.stat` in its cgroup counts that.
 

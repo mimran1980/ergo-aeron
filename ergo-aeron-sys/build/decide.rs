@@ -38,6 +38,8 @@ pub struct Inputs<'a> {
     pub target: &'a str,
     /// `CARGO_CFG_TARGET_OS`.
     pub target_os: &'a str,
+    /// Whether `CARGO_CFG_TARGET_FEATURE` has `crt-static`.
+    pub static_crt: bool,
     /// Whether the build uses a release profile (`PROFILE` is `release`).
     pub release: bool,
 }
@@ -105,6 +107,27 @@ pub fn decide(inputs: &Inputs) -> Result<Source, String> {
     let c_debug = wants_c_debug(inputs.var)?;
     let from_source = switch(inputs.var, "FROM_SOURCE")?;
     let no_vendor = switch(inputs.var, "NO_VENDOR")?;
+    let sanitize = var("SANITIZE");
+    let lto = wants_linker_plugin_lto(inputs.encoded_rustflags);
+    // Before the other checks, whose advice does not apply on Windows
+    if inputs.target_os == "windows" {
+        if inputs.static_crt {
+            return Err(
+                "Aeron's C code links the C runtime as a DLL on Windows: remove -Ctarget-feature=+crt-static \
+                 from RUSTFLAGS and ship the Visual C++ runtime with your program"
+                    .into(),
+            );
+        }
+        // C_DEBUG would also link the debug C runtime, and Rust links the release one.
+        if lto || sanitize.is_some() || c_debug || var("C_MARCH").is_some() {
+            return Err(
+                "on Windows, Aeron builds with MSVC's default Release options only: unset \
+                 ERGO_AERON_SYS_SANITIZE, ERGO_AERON_SYS_C_DEBUG and ERGO_AERON_SYS_C_MARCH, and remove \
+                 -Clinker-plugin-lto from RUSTFLAGS"
+                    .into(),
+            );
+        }
+    }
     if c_debug && inputs.release {
         return Err(
             "ERGO_AERON_SYS_C_DEBUG=1 in a release build would leave Aeron's C code unoptimised, and cargo hides \
@@ -112,14 +135,12 @@ pub fn decide(inputs: &Inputs) -> Result<Source, String> {
                 .into(),
         );
     }
-    let sanitize = var("SANITIZE");
     if let Some(s) = &sanitize
         && s != "address"
         && s != "thread"
     {
         return Err(format!("ERGO_AERON_SYS_SANITIZE={s}: use `address` or `thread`"));
     }
-    let lto = wants_linker_plugin_lto(inputs.encoded_rustflags);
     if lto && inputs.target_os == "macos" {
         return Err(
             "-Clinker-plugin-lto is not supported on macOS: Apple's linker rejects rustc's LTO flags \
@@ -220,6 +241,15 @@ pub fn link_libs(components: Components) -> Vec<&'static str> {
         "aeron_static"
     });
     libs
+}
+
+/// The file name of the static library `lib` on `target_os`.
+pub fn library_file(target_os: &str, lib: &str) -> String {
+    if target_os == "windows" {
+        format!("{lib}.lib")
+    } else {
+        format!("lib{lib}.a")
+    }
 }
 
 /// System libraries the static Aeron libraries need, after them on the link line.

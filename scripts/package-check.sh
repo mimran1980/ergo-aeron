@@ -3,7 +3,7 @@
 # verification build of each package, then prints the size of each .crate file: a warning above
 # 8 MiB, a failure above 10 MiB (crates.io's upload limit). The crates are packaged together, so
 # each resolves the others from this workspace and not from crates.io.
-# PRs require all three Linux payloads. Dispatched CI and Release require all four.
+# PRs require all three Linux payloads. Dispatched CI and Release require all five.
 set -euo pipefail
 export ERGO_AERON_SYS_FROM_SOURCE=1
 
@@ -65,7 +65,7 @@ for crate in "${crates[@]}"; do
     tar -xzf "$package_dir/$crate-$version.crate" -C "$work"
     packed=$work/$crate-$version
     scripts/check-prebuilt.sh "$packed"
-    for archive in "$crate"/lib/*.a; do
+    for archive in "$crate"/lib/*; do
       cmp "$archive" "$packed/lib/${archive##*/}"
     done
     if [[ $(jq -r '.git.sha1' "$packed/.cargo_vcs_info.json") != "$sha" ]]; then

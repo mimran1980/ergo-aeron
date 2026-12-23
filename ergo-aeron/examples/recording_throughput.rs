@@ -5,6 +5,9 @@
 //! archiver catches up, then enumerate the recordings (`list_recordings`) like the
 //! `RecordingDescriptorCollector` utilities do.
 //!
+//! This is a tool: it does one thing after the other, and waits for each. The loop of a service must
+//! not wait, so start from the `non_blocking_recording` example there.
+//!
 //! Requires `java` on PATH (an embedded Java Archive is started for you). Outside the repository,
 //! set `ERGO_AERON_ARCHIVE_JAR` to an `aeron-all` jar.
 //!
@@ -12,12 +15,8 @@
 //! cargo run --release --features archive,media-driver --example recording_throughput
 //! ```
 
-use ergo_aeron::testing::{
-    EmbeddedArchiveMediaDriverProcess, find_counter_id_by_session_blocking, find_unused_udp_ports,
-    get_recording_id_blocking,
-};
+use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports};
 use ergo_aeron::*;
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const STREAM_ID: i32 = 1050;
@@ -37,6 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let aeron = Aeron::connect_dir(process.aeron_dir())?;
 
     let archive_context = process.archive_context(&aeron)?;
+    // Everything up to the measurement may block
     let archive = archive_context.connect(Duration::from_secs(20))?;
     println!("connected to archive");
 
@@ -46,10 +46,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let publication = aeron
         .async_add_exclusive_publication(AERON_IPC_STREAM, STREAM_ID)?
         .poll_blocking(Duration::from_secs(5))?;
-    let start_wait = Instant::now();
-    while !publication.is_connected() && start_wait.elapsed() < Duration::from_secs(5) {
-        sleep(Duration::from_millis(10));
-    }
+    // Look once a pass until the Archive records. The clock starts after that
+    let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
+    let recording = loop {
+        let work = archive.do_work()?;
+        if let Some(recording) = archive.poll_for_recording(STREAM_ID, publication.session_id())? {
+            break recording;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            return Err("the Archive does not record the stream".into());
+        }
+        idle.idle(work);
+    };
 
     let message = vec![7u8; MESSAGE_LENGTH];
     let mut back_pressure = 0u64;
@@ -59,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while sent < MESSAGES {
         match publication.offer(&message) {
             Ok(_) => sent += 1,
-            Err(e) if e.is_retryable() => {
+            Err(e) if e.is_retryable() && publish_start.elapsed() < Duration::from_secs(60) => {
                 back_pressure += 1;
                 idle.idle(0);
             }
@@ -75,22 +84,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // how long until the archiver has everything on disk?
-    let session_id = publication.get_constants()?.session_id();
-    let counters = aeron.counters_reader();
-    let counter_id = find_counter_id_by_session_blocking(
-        &counters,
-        session_id,
-        Some(archive.get_archive_id()),
-        Duration::from_secs(5),
-    )?;
-    let recording_id = get_recording_id_blocking(&counters, counter_id, Duration::from_secs(5))?;
     let target = publication.position();
     let catchup_start = Instant::now();
-    while counters.get_counter_value(counter_id)? < target {
+    while recording.check()? != RecordingState::Recording(target) {
         if catchup_start.elapsed() > Duration::from_secs(30) {
             return Err("archiver did not catch up".into());
         }
-        sleep(Duration::from_millis(1));
+        idle.idle(0);
     }
     println!(
         "archiver caught up to position {target} {:.2?} after publishing finished",
@@ -114,7 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     })?;
     assert!(count >= 1, "expected at least our recording to be listed");
-    assert_eq!(recording_id, 0, "first recording in a fresh archive");
+    assert_eq!(recording.recording_id(), 0, "first recording in a fresh archive");
     println!("({count} recording(s))");
 
     drop(publication);

@@ -45,7 +45,7 @@ mod tests {
     #[serial]
     fn test_live_source_subscription() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -144,7 +144,7 @@ mod tests {
     #[serial]
     fn test_replay_to_live_transition() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -295,7 +295,7 @@ mod tests {
     #[serial]
     fn test_persistent_connection_recovery() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -381,35 +381,7 @@ mod tests {
         archive_context_reconnect
             .set_recording_events_channel(&archive_context.get_recording_events_channel_owned().into_c_string())?;
 
-        // Retry reconnection with exponential backoff to handle the CLOSING
-        // state race: close() is async and the channel endpoint may still be
-        // shutting down. Matches the pattern in test_archive_reconnect_after_close.
-        let mut retry_delay = Duration::from_millis(200);
-        let max_retries = 10;
-        let mut archive_reconnected = None;
-        for attempt in 0..max_retries {
-            let archive_connector = archive_context_reconnect.async_connect()?;
-            match archive_connector.poll_blocking(valgrind_timeout(20)) {
-                Ok(a) => {
-                    archive_reconnected = Some(a);
-                    break;
-                }
-                Err(e) if attempt < max_retries - 1 => {
-                    let msg = e.to_string();
-                    if msg.contains("CLOSING") || msg.contains("temporarily unavailable") {
-                        info!("Reconnect got CLOSING/temporarily-unavailable, retrying in {retry_delay:?}");
-                        std::thread::sleep(retry_delay);
-                        retry_delay = retry_delay.saturating_mul(2);
-                        continue;
-                    }
-                    return Err(format!("Failed to reconnect to archive: {msg}").into());
-                }
-                Err(e) => {
-                    return Err(format!("Failed to reconnect to archive after {max_retries} retries: {e}").into());
-                }
-            }
-        }
-        let archive_reconnected = archive_reconnected.expect("failed to reconnect to archive after retries");
+        let archive_reconnected = reconnect(&archive_context_reconnect)?;
 
         info!("Successfully reconnected to archive");
 
@@ -434,7 +406,7 @@ mod tests {
     #[serial]
     fn test_media_driver_lifecycle() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -504,7 +476,7 @@ mod tests {
     #[serial]
     fn test_archiver_integration() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -583,7 +555,7 @@ mod tests {
     #[serial]
     fn test_data_write_read_verification() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -724,7 +696,7 @@ mod tests {
     #[serial]
     fn test_invalid_channel_configuration() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -770,7 +742,7 @@ mod tests {
     #[serial]
     fn test_subscription_failure_handling() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -814,7 +786,7 @@ mod tests {
     #[serial]
     fn test_recording_position_validation() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -897,7 +869,7 @@ mod tests {
     #[serial]
     fn test_concurrent_subscriptions() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -1029,7 +1001,7 @@ mod tests {
     #[serial]
     fn test_persistent_subscription_listener_live_joined() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -1175,7 +1147,7 @@ mod tests {
     #[serial]
     fn new_with_aeron_gives_the_subscription_and_context_one_client() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -1212,7 +1184,7 @@ mod tests {
     #[serial]
     fn building_leaves_the_callers_archive_context_on_its_own_client() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -1243,7 +1215,7 @@ mod tests {
     #[serial]
     fn replacing_a_builder_counter_closes_the_replaced_one() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -1288,7 +1260,7 @@ mod tests {
     #[serial]
     fn persistent_subscription_keeps_its_archive_context_open() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -1326,7 +1298,7 @@ mod tests {
     #[serial]
     fn persistent_subscription_keeps_its_aeron_client_open() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -1487,6 +1459,58 @@ mod tests {
         });
         assert_eq!(*outage.events.errors.borrow(), [(code, message)]);
         assert_eq!(outage.events.joined.get(), 1);
+        Ok(())
+    }
+
+    /// An Archive that stops recording while the publisher goes on, for example after a crash or
+    /// with a full disk, leaves a recording that ends before the live stream. C tells the listener
+    /// why the subscription fails, and stores no reason.
+    #[test]
+    #[serial]
+    fn a_recording_that_ends_before_the_live_stream_gives_a_failure_reason() -> Result<(), Box<dyn Error>> {
+        crate::skip_unless_java!();
+        let (aeron, archive_context, _process, _errors) = start_aeron_archive_with_config("ps_no_reason", 9900)?;
+        let archive = archive_context.connect(valgrind_timeout(30))?;
+        let channel = LIVE_CHANNEL.into_c_string();
+        let recording_request = archive.start_recording(&channel, 3121, SourceLocation::Local, AutoStop::Enabled)?;
+        let publication = aeron.add_exclusive_publication(&channel, 3121, valgrind_timeout(30))?;
+        let live = aeron.add_subscription(&channel, 3121, valgrind_timeout(30))?;
+        let recording_id = recording_of(&aeron, &archive, publication.session_id())?;
+        for number in 0..10 {
+            publish(&publication, &numbered(number));
+        }
+        wait_recorded(&archive, recording_id, publication.position());
+        archive.stop_recording_subscription(recording_request)?;
+        wait_stopped(&archive, recording_id, publication.position());
+        for number in 10..20 {
+            publish(&publication, &numbered(number));
+            live.poll_fragments(|_, _| {}, 10)?;
+        }
+
+        let ps = PersistentSubscriptionBuilder::new_with_aeron(&archive_context, &aeron)?
+            .recording_id(recording_id)
+            .live_channel(LIVE_CHANNEL)?
+            .live_stream_id(3121)
+            .replay_channel("aeron:udp?endpoint=localhost:0")?
+            .replay_stream_id(3122)
+            .start_position(StartPosition::Beginning)
+            .build()?;
+        wait_for("the subscription to fail", || {
+            ps.poll_messages(|_, _| {}, 100).unwrap();
+            live.poll_fragments(|_, _| {}, 10).unwrap();
+            ps.has_failed().then_some(())
+        });
+        let (code, reason) = ps.get_failure_reason_owned().ok_or("missing terminal failure")?;
+        // Ours, or the text that Aeron gives only to the listener so far
+        let known = [
+            "the live stream went past the end of the recording",
+            "which is earlier than last observed live position",
+        ];
+        assert!(
+            code == 22 && known.iter().any(|text| reason.contains(text)),
+            "{code} {reason:?}"
+        );
+        assert_eq!(ps.with_failure_reason(|text| text == reason), Some((22, true)));
         Ok(())
     }
 }

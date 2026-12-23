@@ -9,6 +9,9 @@ case "$target" in
     aarch64-apple-darwin)
         [[ $(uname -sm) == "Darwin arm64" ]] || { echo "build $target on Apple silicon" >&2; exit 1; }
         ;;
+    x86_64-pc-windows-msvc)
+        [[ $(uname -sm) == MINGW64_NT*x86_64 ]] || { echo "build $target in Git Bash on x86-64 Windows" >&2; exit 1; }
+        ;;
     # manylinux2014 2026.06.28-1 from cibuildwheel's pinned_docker_images.cfg.
     x86_64-unknown-linux-gnu)
         platform=linux/amd64
@@ -26,9 +29,11 @@ esac
 mkdir -p target
 stage=$(mktemp -d "$PWD/target/prebuilt-$target.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
+# Cargo and CMake need a path that Windows programs can read, such as D:/a/target.
+if [[ $target == *-windows-msvc ]]; then stage=$(cygpath -m "$stage"); fi
 mkdir "$stage/lib" "$stage/bin" "$stage/include"
-if [[ $target == aarch64-apple-darwin ]]; then
-    export MACOSX_DEPLOYMENT_TARGET=11.0
+if [[ $target == aarch64-apple-darwin ]]; then export MACOSX_DEPLOYMENT_TARGET=11.0; fi
+if [[ -z ${image:-} ]]; then
     scripts/build-native.sh "$target" "$stage"
 else
     docker buildx build --platform "$platform" -f scripts/prebuilt.Dockerfile \

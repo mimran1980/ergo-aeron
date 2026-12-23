@@ -398,6 +398,195 @@ fn recording_progress_follows_an_archived_recording_to_its_stop() {
     eventually(|| (archive.get_stop_position(id).unwrap() == Some(end)).then_some(()));
 }
 
+/// Programs that choose their session IDs can use one ID on several streams
+#[test]
+#[serial]
+fn waiting_for_a_recording_tells_streams_with_one_session_id_apart() {
+    let running = start_archive();
+    let (archive, aeron) = (&running.archive, &running.aeron);
+    let channel = c"aeron:ipc?session-id=17|term-length=64k";
+    let publications = [7420, 7421].map(|stream_id| {
+        archive
+            .start_recording(channel, stream_id, SourceLocation::Local, AutoStop::Enabled)
+            .unwrap();
+        aeron.add_exclusive_publication(channel, stream_id, TIMEOUT).unwrap()
+    });
+    let recordings = publications.each_ref().map(|publication| {
+        testing::wait_for_recording(archive, publication.stream_id(), publication.session_id(), TIMEOUT).unwrap()
+    });
+    let [first, second] = &recordings;
+    assert_ne!(first.recording_id(), second.recording_id());
+    let by_id = testing::wait_for_recording_id(archive, second.recording_id(), TIMEOUT).unwrap();
+    assert_eq!(by_id.recording_id(), second.recording_id());
+
+    eventually(|| publications[1].offer(b"only on the second stream").ok());
+    let end = publications[1].position();
+    eventually(|| (second.check().unwrap() == RecordingState::Recording(end)).then_some(()));
+    assert_eq!(first.check().unwrap(), RecordingState::Recording(0));
+    assert_eq!(publications[0].get_archive_position().unwrap(), 0);
+    assert_eq!(publications[1].get_archive_position().unwrap(), end);
+
+    // The same IDs on another channel: only the recording ID says which one is meant
+    let [port] = find_unused_udp_ports(17600).unwrap();
+    let other_channel = format!("aeron:udp?endpoint=localhost:{port}|session-id=17|term-length=64k").into_c_string();
+    archive
+        .start_recording(&other_channel, 7421, SourceLocation::Local, AutoStop::Enabled)
+        .unwrap();
+    let _other = aeron.add_exclusive_publication(&other_channel, 7421, TIMEOUT).unwrap();
+    let error = eventually(|| testing::wait_for_recording(archive, 7421, 17, TIMEOUT).err());
+    assert!(error.to_string().contains("on different channels"), "{error}");
+    assert!(publications[1].get_archive_position().is_err());
+    assert!(testing::wait_for_recording_id(archive, second.recording_id(), TIMEOUT).is_ok());
+}
+
+#[test]
+#[serial]
+fn waiting_for_a_recording_says_why_there_is_none() {
+    let running = start_archive();
+    let (archive, aeron) = (&running.archive, &running.aeron);
+    // The last quarter is for the Archive's answer
+    let short = Duration::from_secs(1);
+    let timed_out = |result: Result<RecordingProgress, AeronCError>, reason: &str| {
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), AeronErrorType::TimedOut, "{error}");
+        assert!(error.to_string().contains(reason), "{error}");
+    };
+
+    timed_out(
+        testing::wait_for_recording(archive, 7430, 99, short),
+        "no recording of session 99 on stream 7430",
+    );
+    timed_out(
+        testing::wait_for_recording_id(archive, 12345, short),
+        "no recording 12345",
+    );
+
+    let Recorded { recording_id, end, .. } = record(archive, aeron, &[b"message"], false);
+    let stopped = format!("recording {recording_id} stopped at position {end}");
+    timed_out(testing::wait_for_recording_id(archive, recording_id, short), &stopped);
+
+    // The Archive accepts the request, and refuses once it sees that the publication starts at 0
+    let channel = c"aeron:ipc?term-length=64k";
+    let stopped = archive.find_recording(|recording| recording.recording_id() == recording_id);
+    let stream_id = stopped.unwrap().unwrap().stream_id;
+    archive
+        .extend_recording(
+            recording_id,
+            channel,
+            stream_id,
+            SourceLocation::Local,
+            AutoStop::Enabled,
+        )
+        .unwrap();
+    let _publication = aeron.add_exclusive_publication(channel, stream_id, TIMEOUT).unwrap();
+    let error = testing::wait_for_recording_id(archive, recording_id, TIMEOUT).unwrap_err();
+    assert!(error.to_string().contains("cannot extend recording"), "{error}");
+}
+
+#[test]
+#[serial]
+fn waiting_for_a_recording_needs_a_client_of_the_archives_driver() {
+    let running = start_archive();
+    let recorded = record(&running.archive, &running.aeron, &[b"message"], true);
+
+    // Nothing but the wait runs this client's conductor
+    let context = AeronContext::new().unwrap();
+    context.set_dir(&running.process.aeron_dir().into_c_string()).unwrap();
+    // SAFETY: this thread makes all calls of the client and its archive, and drops them.
+    unsafe { context.set_use_conductor_agent_invoker(true).unwrap() };
+    let invoker_client = Aeron::new(&context).unwrap();
+    invoker_client.start().unwrap();
+    let archive = running
+        .process
+        .archive_context(&invoker_client)
+        .unwrap()
+        .connect(TIMEOUT)
+        .unwrap();
+    let progress = testing::wait_for_recording_id(&archive, recorded.recording_id, TIMEOUT).unwrap();
+    assert_eq!(progress.check().unwrap(), RecordingState::Recording(recorded.end));
+
+    let other_driver = ergo_aeron::testing::EmbeddedDriver::launch().unwrap();
+    let client = Aeron::connect_dir(other_driver.dir()).unwrap();
+    let archive = running
+        .process
+        .archive_context(&client)
+        .unwrap()
+        .connect(TIMEOUT)
+        .unwrap();
+    let error = testing::wait_for_recording_id(&archive, recorded.recording_id, Duration::from_millis(50)).unwrap_err();
+    assert!(
+        error.to_string().contains("not on this client's media driver"),
+        "{error}"
+    );
+}
+
+#[test]
+#[serial]
+fn one_look_finds_a_recording_only_while_it_runs() {
+    let running = start_archive();
+    let (archive, aeron) = (&running.archive, &running.aeron);
+    let channel = c"aeron:ipc?term-length=64k";
+    let publication = aeron.add_exclusive_publication(channel, 7440, TIMEOUT).unwrap();
+    let look = || archive.poll_for_recording(7440, publication.session_id()).unwrap();
+    assert!(look().is_none(), "nothing has asked for a recording");
+    assert!(archive.poll_for_recording_id(0).unwrap().is_none());
+
+    let subscription_id = archive
+        .start_recording(channel, 7440, SourceLocation::Local, AutoStop::Enabled)
+        .unwrap();
+    let recording = eventually(look);
+    let recording_id = recording.recording_id();
+    let by_id = archive.poll_for_recording_id(recording_id).unwrap().unwrap();
+    assert_eq!(by_id.recording_id(), recording_id);
+    assert_eq!(by_id.check().unwrap(), RecordingState::Recording(0));
+
+    archive.stop_recording_subscription(subscription_id).unwrap();
+    eventually(|| (recording.check().unwrap() == RecordingState::Stopped).then_some(()));
+    assert!(look().is_none(), "the recording has stopped");
+    assert!(archive.poll_for_recording_id(recording_id).unwrap().is_none());
+}
+
+#[test]
+#[serial]
+fn one_look_does_not_choose_between_two_recordings() {
+    let running = start_archive();
+    let (archive, aeron) = (&running.archive, &running.aeron);
+    let [port] = find_unused_udp_ports(17650).unwrap();
+    let udp = format!("aeron:udp?endpoint=localhost:{port}|session-id=18|term-length=64k").into_c_string();
+    let _publications = [c"aeron:ipc?session-id=18|term-length=64k", udp.as_c_str()].map(|channel| {
+        archive
+            .start_recording(channel, 7441, SourceLocation::Local, AutoStop::Enabled)
+            .unwrap();
+        aeron.add_exclusive_publication(channel, 7441, TIMEOUT).unwrap()
+    });
+    let error = eventually(|| archive.poll_for_recording(7441, 18).err());
+    assert!(error.to_string().contains("on different channels"), "{error}");
+    for recording_id in [0, 1] {
+        let recording = archive.poll_for_recording_id(recording_id).unwrap().unwrap();
+        assert_eq!(recording.recording_id(), recording_id);
+    }
+}
+
+#[test]
+#[serial]
+fn one_look_from_another_driver_is_an_error() {
+    let running = start_archive();
+    let recorded = record(&running.archive, &running.aeron, &[b"message"], true);
+    let other_driver = ergo_aeron::testing::EmbeddedDriver::launch().unwrap();
+    let client = Aeron::connect_dir(other_driver.dir()).unwrap();
+    let context = running.process.archive_context(&client).unwrap();
+    let archive = context.connect(TIMEOUT).unwrap();
+    for error in [
+        archive.poll_for_recording(7311, 1).unwrap_err(),
+        archive.poll_for_recording_id(recorded.recording_id).unwrap_err(),
+    ] {
+        assert!(
+            error.to_string().contains("not on this client's media driver"),
+            "{error}"
+        );
+    }
+}
+
 /// The test Archive keeps Aeron's default, so a test sees what production would: the spy that
 /// records a UDP publication does not connect it. `ssc=true` on the channel asks for that
 #[test]

@@ -61,7 +61,6 @@ benchmark-ipc-throughput-rust:
   AERON_CONDUCTOR_IDLE_STRATEGY=spin \
   AERON_SENDER_IDLE_STRATEGY=noop \
   AERON_RECEIVER_IDLE_STRATEGY=noop \
-  AERON_DIR=target/aeron \
   AERON_TERM_BUFFER_SPARSE_FILE=false \
   cargo run --release --package ergo-aeron --features examples --example embedded_exclusive_ipc_throughput
 
@@ -99,6 +98,38 @@ benchmark-embedded-ping-pong-rust:
   AERON_CONDUCTOR_IDLE_STRATEGY=spin \
   AERON_SENDER_IDLE_STRATEGY=noop \
   AERON_RECEIVER_IDLE_STRATEGY=noop \
-  AERON_DIR=target/aeron \
   AERON_TERM_BUFFER_SPARSE_FILE=false \
   cargo run --release --package ergo-aeron --features examples --example embedded_ping_pong
+
+# While it runs, attach the Time Profiler of Instruments to embedded_ping_pong. The entitlement allows that.
+# To run longer, add for example `--messages 20000000`.
+
+# Run the Rust embedded ping-pong benchmark signed and with symbols, for Instruments on macOS
+[group('bench')]
+[macos]
+benchmark-embedded-ping-pong-rust-profiler *args:
+  CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+  cargo build --release --package ergo-aeron --features examples --example embedded_ping_pong
+  codesign --force --sign - --entitlements scripts/instruments.plist target/release/examples/embedded_ping_pong
+  AERON_THREADING_MODE=DEDICATED \
+  AERON_CONDUCTOR_IDLE_STRATEGY=spin \
+  AERON_SENDER_IDLE_STRATEGY=noop \
+  AERON_RECEIVER_IDLE_STRATEGY=noop \
+  AERON_TERM_BUFFER_SPARSE_FILE=false \
+  target/release/examples/embedded_ping_pong {{args}}
+
+# Needs perf, and kernel.perf_event_paranoid at 2 or lower.
+
+# Profile the Rust IPC throughput example for 10 seconds on Linux
+[group('bench')]
+[linux]
+benchmark-ipc-throughput-rust-profiler:
+  CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+  RUSTFLAGS="-Ctarget-cpu=native -Cforce-frame-pointers=yes" \
+  cargo build --release --package ergo-aeron --features examples --example embedded_exclusive_ipc_throughput
+  AERON_THREADING_MODE=SHARED \
+  AERON_CONDUCTOR_IDLE_STRATEGY=spin \
+  AERON_TERM_BUFFER_SPARSE_FILE=false \
+  perf record --call-graph fp --output target/ipc-throughput.perf \
+    timeout --preserve-status --signal=INT 10 target/release/examples/embedded_exclusive_ipc_throughput
+  perf report --input target/ipc-throughput.perf

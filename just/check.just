@@ -1,12 +1,21 @@
 # Check compilation, formatting and Clippy warnings
 [group('check')]
 check:
-  cargo check --workspace
+  cargo check --workspace --all-targets
   cargo fmt --all -- --check
   cargo clippy --all-targets --all-features --all -- --deny warnings
   cargo clippy --workspace -- --deny warnings
   cargo clippy -p ergo-aeron --features archive -- --deny warnings
   cargo clippy -p ergo-aeron --features media-driver -- --deny warnings
+  just check-samples
+
+# The samples are outside the workspace, so that they build as a user's own program does.
+
+# Compile the Docker samples against this checkout
+[group('check')]
+check-samples:
+  cargo check --manifest-path docker-samples/ticker-example/Cargo.toml --target-dir target/samples
+  cargo check --manifest-path docker-samples/compat/compat-smoke/Cargo.toml --target-dir target/samples
 
 # Dev dependencies enable archive and media-driver for tests. Run cargo-hack without them.
 # The client crate requires client. Check archive and media-driver separately as well
@@ -46,6 +55,13 @@ fix:
   cargo fmt --all
   cd docker-samples/ticker-example && just fix
 
+# Needs origin/main. A dropped fact is a README section, a setting or an outside link that no page names any more.
+
+# Fail when a change drops a fact from the README, the book or the guides
+[group('check')]
+check-docs-kept base="origin/main":
+  python3 -I scripts/check-rules.py docs {{base}}
+
 [group('check')]
 check-scripts:
   #!/usr/bin/env bash
@@ -55,6 +71,10 @@ check-scripts:
   git ls-files -z '*.sh' | xargs -0 shellcheck
   git ls-files -z '*.py' | xargs -0 python3 -I -c 'import pathlib,sys; [compile(pathlib.Path(p).read_bytes(), p, "exec") for p in sys.argv[1:]]'
   rustfmt --edition 2024 --check scripts/lto-probe/src/main.rs scripts/instructions/src/main.rs
+  python3 -I scripts/check-rules.py guards
+  python3 -I scripts/check-rules.py names
+  python3 -I scripts/check-rules.py ci
+  python3 -I scripts/check-rules.py blocking
   python3 -I scripts/test-ci.py
   bash scripts/test-valgrind-run.sh
   bash scripts/test-release-scripts.sh
@@ -82,7 +102,7 @@ check-generated target:
     x86_64-unknown-linux-gnu) just regen-linux ubuntu linux/amd64 ;;
     aarch64-unknown-linux-gnu) just regen-linux ubuntu linux/arm64 ;;
     x86_64-unknown-linux-musl) just regen-linux alpine linux/amd64 ;;
-    aarch64-apple-darwin) cargo run -p ergo-aeron-regen ;;
+    aarch64-apple-darwin | x86_64-pc-windows-msvc) cargo run -p ergo-aeron-regen ;;
     *) echo "unsupported target: $target" >&2; exit 1 ;;
   esac
   # A no-op or the wrong host would also leave Git clean.

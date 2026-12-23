@@ -136,10 +136,7 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
         // Reading the field saves a second C call.
         let max_counter_id = unsafe { (*self.get_inner()).max_counter_id };
         if counter_id < 0 || counter_id > max_counter_id {
-            return Err(AeronCError::with_message(
-                -1,
-                "get_counter_value: counter id is outside the reader's range",
-            ));
+            return Err(counter_id_out_of_range(counter_id));
         }
         // SAFETY: the reader is live and the id is in its range, so the address is an aligned
         // counter value in the mapped values buffer. The driver writes counters while we read
@@ -203,7 +200,7 @@ mod initialization_tests;
 #[cfg(test)]
 mod panic_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "internals"))]
 mod aeron_version_tests {
     //! Tests for the C URI changes and builder options in Aeron 1.54.
 
@@ -1350,17 +1347,7 @@ mod tests {
         let alloc_count = thread_allocs();
 
         {
-            let major = unsafe { crate::aeron_version_major() };
-            let minor = unsafe { crate::aeron_version_minor() };
-            let patch = unsafe { crate::aeron_version_patch() };
-
-            let cargo_version = include_str!("../../../ergo-aeron-src/aeron/version.txt")
-                .trim()
-                .split('-')
-                .next()
-                .unwrap();
-            let aeron_version = format!("{}.{}.{}", major, minor, patch);
-            assert_eq!(aeron_version, cargo_version);
+            crate::assert_bundled_aeron_version();
 
             let ctx = AeronContext::new()?;
             let handler = SharedHandler::new_shared(ErrorCount::default());
@@ -1383,7 +1370,7 @@ mod tests {
     #[test]
     #[serial]
     fn async_publication_invalid_interface_poll_then_drop() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
@@ -1478,7 +1465,7 @@ mod tests {
     #[test]
     #[serial]
     fn offer_result_and_claim_roundtrip_with_header_accessors() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
@@ -1634,7 +1621,7 @@ mod tests {
     #[test]
     #[serial]
     fn aeron_claim_commit_roundtrip_is_received() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
@@ -1744,7 +1731,7 @@ mod tests {
     #[test]
     #[serial]
     fn aeron_claim_dropped_without_commit_is_aborted() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
@@ -1880,7 +1867,7 @@ mod tests {
     #[test]
     #[serial]
     fn try_claim_failure_is_clean() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
@@ -2023,7 +2010,7 @@ mod tests {
     #[test]
     #[serial]
     fn async_pub_sub_invalid_endpoint_create_drop_stress() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
@@ -2108,7 +2095,7 @@ mod tests {
     #[test]
     #[serial]
     fn async_subscription_invalid_interface_poll_then_drop() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
@@ -2142,7 +2129,7 @@ mod tests {
     #[test]
     #[serial]
     fn blocking_add_subscription_invalid_interface_timeout() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
@@ -2170,7 +2157,7 @@ mod tests {
     #[test]
     #[serial]
     fn async_publication_invalid_bind_poll_then_drop() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
@@ -2202,7 +2189,7 @@ mod tests {
     #[test]
     #[serial]
     pub fn simple_large_send() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
         media_driver_ctx.set_dir_delete_on_start(true)?;
@@ -2435,7 +2422,7 @@ mod tests {
     #[test]
     #[serial]
     pub fn try_claim() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
         media_driver_ctx.set_dir_delete_on_start(true)?;
@@ -2578,7 +2565,7 @@ mod tests {
     #[test]
     #[serial]
     pub fn counters() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
         media_driver_ctx.set_dir_delete_on_start(true)?;
@@ -2648,8 +2635,15 @@ mod tests {
 
         info!("stopping client");
 
-        #[cfg(not(target_os = "windows"))] // not sure why windows version doesn't fire event
-        assert!(available_counter_handler.lock().found_counter);
+        // The conductor hands out the counter before it calls the handlers
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !available_counter_handler.lock().found_counter {
+            assert!(
+                Instant::now() < deadline,
+                "the available counter handler was not called"
+            );
+            sleep(Duration::from_millis(1));
+        }
 
         let reader = aeron.counters_reader();
         assert_eq!(reader.get_counter_label_owned(counter_id, 256)?, "label_buffer");
@@ -2727,7 +2721,7 @@ mod tests {
     #[test]
     #[serial]
     pub fn multi_subscription_test() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
@@ -2799,7 +2793,7 @@ mod tests {
     #[test]
     #[serial]
     pub fn should_be_able_to_drop_after_close_manually_being_closed() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
@@ -2843,7 +2837,7 @@ mod tests {
     pub fn structural_close_safety_test() -> Result<(), Box<dyn error::Error>> {
         // close(self) consumes the handle, so use-after-close is a compile error.
         // Dropping a ManagedCResource must free the C resource without errors.
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
@@ -2875,7 +2869,7 @@ mod tests {
     #[test]
     #[serial]
     pub fn empty_message_test() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
         media_driver_ctx.set_dir_delete_on_shutdown(true)?;
@@ -3009,7 +3003,7 @@ mod tests {
     #[serial]
     #[ignore = "prints a 5-minute report of packet loss that macOS injects; run it with `just mdc-loss-run`"]
     pub fn mdc_unreliable_gap_latency_histogram_report() -> Result<(), Box<dyn error::Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         const STREAM_ID: i32 = 32931;
         const CONTROL_PORT: u16 = 32929;
@@ -3472,7 +3466,7 @@ mod tests {
         #[cfg_attr(feature = "log-c-bindings", ignore = "log-c-bindings allocates on each C call")]
         #[serial]
         fn poll_fragments_receives_all_messages_no_alloc() -> Result<(), Box<dyn error::Error>> {
-            ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+            crate::test_logger::init(log::LevelFilter::Info);
 
             let media_driver_ctx = AeronDriverContext::new()?;
             media_driver_ctx.set_dir_delete_on_shutdown(true)?;
@@ -3805,7 +3799,7 @@ mod tests {
         ergo_aeron::testing::EmbeddedDriver,
         SharedHandler<TestErrorCount>,
     ) {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(configure).unwrap();
 
@@ -4306,7 +4300,7 @@ mod tests {
     #[test]
     #[serial]
     fn complex_object_graph_close_is_safe_in_any_order() {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = AeronDriverContext::new().unwrap();
         media_driver_ctx.set_dir_delete_on_shutdown(true).unwrap();
@@ -5703,7 +5697,7 @@ mod tests {
     #[test]
     #[serial]
     fn close_now_after_all_children_dropped_is_safe() {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
 
         // Build a complex object graph: publications, subscriptions, exclusive publications
@@ -5756,7 +5750,7 @@ mod tests {
     #[serial]
     #[ignore = "this test WILL segfault - it documents the UB scenario"]
     fn close_now_with_surviving_children_is_ub_and_segfaults() {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
 
         let pub2 = aeron
@@ -5783,7 +5777,7 @@ mod tests {
     #[test]
     #[serial]
     fn context_drop_while_client_alive_is_safe() {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = AeronDriverContext::new().unwrap();
         media_driver_ctx.set_dir_delete_on_shutdown(true).unwrap();
@@ -5847,7 +5841,7 @@ mod tests {
     #[test]
     #[serial]
     fn media_driver_shutdown_surfaces_errors_and_client_stays_safe() {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         let media_driver_ctx = AeronDriverContext::new().unwrap();
         media_driver_ctx.set_dir_delete_on_shutdown(true).unwrap();
@@ -5969,7 +5963,7 @@ mod tests {
     #[test]
     #[serial]
     fn subscription_handler_dependency_tracking() {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         let (aeron, driver, _error_handler) = setup_aeron_for_uaf_test();
 
         let avail_handler = SharedHandler::new_shared(
@@ -6017,7 +6011,7 @@ mod tests {
     #[test]
     #[serial]
     fn handler_dependencies_on_client_grow_linearly_and_never_shrink_until_client_drops() {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
 
         let baseline = aeron.inner.dependency_len();
@@ -6064,7 +6058,7 @@ mod tests {
     #[test]
     #[serial]
     fn invoker_mode_on_available_image_fires_safely_around_close() -> Result<(), AeronCError> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         let driver = ergo_aeron::testing::EmbeddedDriver::launch().unwrap();
 
         let ctx = AeronContext::new().unwrap();
@@ -6213,7 +6207,7 @@ mod tests {
     // `mprotect` works at page level on malloc'd heap memory on Linux/macOS. The test
     // forks so the mprotect runs in a child and the parent test runner is never at risk.
     //
-    // The test passes when the child exits with SIGABRT.
+    // The test passes when the child exits with SIGABRT. Windows has no `fork`, so it runs on Unix.
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     const PROT_NONE: i32 = 0;
@@ -6223,6 +6217,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     const SYS_PAGESIZE: i32 = 30;
 
+    #[cfg(unix)]
     unsafe extern "C" {
         fn mprotect(addr: *mut core::ffi::c_void, len: usize, prot: i32) -> i32;
         fn sysconf(name: i32) -> isize;
@@ -6230,12 +6225,14 @@ mod tests {
     }
 
     /// Async-signal-safe write of a fixed message to stderr.
+    #[cfg(unix)]
     unsafe fn uaf_write_msg(msg: &[u8]) {
         write(2, msg.as_ptr() as *const core::ffi::c_void, msg.len());
     }
 
     /// Signal handler for SIGBUS / SIGSEGV caught during the mprotect test.
     /// Converts the crash into a clean abort with a diagnostic message.
+    #[cfg(unix)]
     extern "C" fn uaf_sigbus_handler(_sig: i32) {
         unsafe {
             uaf_write_msg(b"\n\n*** CORRECT TEARDOWN *** aeron_close() freed the publication memory\n");
@@ -6262,6 +6259,7 @@ mod tests {
     /// | `_exit(0)` | `mprotect` unsupported on this platform | pass (skip) |
     /// | SIGABRT | freed memory detected via signal handler | **pass (teardown proven)** |
     /// | other signal or non-zero exit | unexpected failure | fail |
+    #[cfg(unix)]
     #[test]
     #[serial]
     fn prove_rc_teardown_frees_via_mprotect() {

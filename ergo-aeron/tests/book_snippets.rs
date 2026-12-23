@@ -189,7 +189,7 @@ fn share_publication(client: &Aeron) -> Result<(), Box<dyn std::error::Error>> {
         Ok(received)
     });
     for producer in producers {
-        producer.join().map_err(|_| "producer panicked")??;
+        producer.join().map_err(|_| "producer panicked")??; // blocks: each thread ends by itself
     }
     let received = consumer.join().map_err(|_| "consumer panicked")??;
     assert_eq!(received, 4);
@@ -215,6 +215,44 @@ fn channels(id: i64) -> Result<(), AeronCError> {
     Ok(())
 }
 // ANCHOR_END: channels
+
+// ANCHOR: read_channel
+/// The endpoint of a channel, or `None` if it has none, such as `aeron:ipc`.
+fn endpoint(channel: &str) -> Result<Option<String>, AeronCError> {
+    let settings: AeronUriStringBuilder = channel.parse()?;
+    Ok(settings.param_owned(c"endpoint"))
+}
+// ANCHOR_END: read_channel
+
+#[test]
+fn a_channel_from_elsewhere_can_be_read() -> Result<(), Box<dyn std::error::Error>> {
+    let udp = "aeron:udp?endpoint=localhost:20121|alias=orders";
+    assert_eq!(endpoint(udp)?.as_deref(), Some("localhost:20121"));
+    assert_eq!(endpoint("aeron:ipc")?, None);
+    for bad in [
+        "",
+        "junk",
+        "udp:endpoint",
+        "aeron-spy:udp?endpoint=localhost:20121",
+        "aeron:udp?endpoint",
+    ] {
+        assert!(endpoint(bad).is_err(), "{bad}");
+    }
+
+    let spy = "aeron-spy:aeron:udp?endpoint=localhost:20121";
+    assert_eq!(endpoint(spy)?.as_deref(), Some("localhost:20121"));
+    let settings: AeronUriStringBuilder = spy.parse()?;
+    let prefix = CStr::from_bytes_with_nul(bindings::AERON_URI_STRING_BUILDER_PREFIX_KEY)?;
+    assert_eq!(settings.param_owned(prefix).as_deref(), Some("aeron-spy"));
+    assert_eq!(settings.build()?.to_str()?, spy);
+
+    // A builder that is there already
+    settings.init_on_string(c"aeron:ipc?alias=trades")?;
+    assert_eq!(settings.param_owned(c"alias").as_deref(), Some("trades"));
+    assert_eq!(settings.param_owned(c"endpoint"), None);
+    assert_eq!(settings.param_owned(prefix), None);
+    Ok(())
+}
 
 // ANCHOR: hot_loop
 /// Runs on a core of its own until `running` turns false.
@@ -814,6 +852,10 @@ fn the_pinned_loop_gets_whole_messages_and_stops() -> TestResult {
 fn sigterm_clears_the_running_flag() -> TestResult {
     let running = running_until_sigterm()?;
     assert!(running.load(Ordering::Relaxed));
+    if cfg!(windows) {
+        // Windows has no SIGTERM to send. Ctrl+C would also reach the test's parents
+        return Ok(());
+    }
     let pid = std::process::id().to_string();
     std::process::Command::new("kill").args(["-TERM", &pid]).status()?;
     let start = Instant::now();

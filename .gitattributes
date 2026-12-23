@@ -1,0 +1,6 @@
+# Written by `just regen`. GitHub folds these files in a pull request.
+ergo-aeron/src/generated/** linguist-generated
+ergo-aeron-sys/src/bindings/** linguist-generated
+ergo-aeron-sys/build/headers.manifest linguist-generated
+ergo-aeron-sys/codecs/** linguist-generated
+tools/regen/bindings/** linguist-generated

@@ -61,6 +61,9 @@ impl ManualAeronDriver {
     /// # Errors
     ///
     /// The duty cycle failed. The driver can go on: `aeronmd` ignores this and keeps looping.
+    // C runs the main loop of any driver, however it started and on any thread. The handle that a
+    // start returns has the main loop only if the caller asked to run it
+    #[doc(alias = "aeron_driver_main_do_work")]
     #[inline]
     pub fn do_work(&self) -> Result<i32, AeronCError> {
         // SAFETY: the driver was started with a manual main loop, and this handle, which stays on
@@ -69,6 +72,7 @@ impl ManualAeronDriver {
     }
 
     /// Waits as the conductor's idle strategy does after a cycle that did `work_count` work.
+    #[doc(alias = "aeron_driver_main_idle_strategy")]
     #[inline]
     pub fn idle(&self, work_count: i32) {
         // SAFETY: as for `do_work`.
@@ -99,7 +103,8 @@ impl ManualAeronDriver {
         if naming != aeron_thread_naming_t::AERON_THREAD_NAMING_NEW {
             return Ok(());
         }
-        Aeron::thread_set_name(role).map(|_| ())
+        // SAFETY: C only reads the name.
+        AeronCError::check_status(unsafe { aeron_thread_set_name(role.as_ptr()) }).map(|_| ())
     }
 
     /// Stops the driver, as a drop does, and returns the failure if it could not close.
@@ -191,16 +196,17 @@ impl Drop for EmbeddedMediaDriver {
 }
 
 impl Aeron {
-    /// Whether a media driver runs in `aeron_dir`: it wrote its heartbeat at most `timeout` ago.
-    ///
-    /// Returns `false` for a live driver when this process cannot write to `cnc.dat`, as in a
-    /// sidecar with a read-only mount. There, open [`AeronCnc`] and check that
-    /// [`AeronCnc::driver_heartbeat_ms`] is recent. The driver updates it about once a second.
-    pub fn is_driver_active(aeron_dir: &CStr, timeout: Duration) -> bool {
-        // C calls the log function without a check for null
-        unsafe extern "C" fn ignore(_: *const std::os::raw::c_char) {}
-        // SAFETY: C reads the directory name and calls the function only during this call.
-        unsafe { aeron_is_driver_active(aeron_dir.as_ptr(), duration_to_millis(timeout) as i64, Some(ignore)) }
+    #[cfg(feature = "internals")]
+    #[doc(alias = "aeron_bind")]
+    #[inline]
+    pub fn socket_bind(fd: aeron_socket_t, address: &Sockaddr) -> Result<i32, AeronCError> {
+        let length = std::mem::size_of::<sockaddr>() as socklen_t;
+        // SAFETY: C only reads the address, which has this length.
+        let result = unsafe { aeron_bind(fd, address.get_inner(), length) };
+        let outcome = AeronCError::check_status(result);
+        #[cfg(feature = "log-c-bindings")]
+        log::info!("aeron_bind() -> {result}");
+        outcome
     }
 }
 
@@ -385,13 +391,16 @@ fn check_cpus(set: [i32; 4], resolved: [i32; 4]) -> Result<(), AeronCError> {
 /// The thread could not start.
 fn can_pin_to(cpu: u8) -> std::io::Result<bool> {
     use std::os::raw::{c_int, c_void};
+    // Aeron defines both for Windows, under its own names.
     unsafe extern "C" {
+        #[cfg_attr(windows, link_name = "aeron_thread_create")]
         fn pthread_create(
             thread: *mut aeron_thread_t,
             attributes: *const c_void,
             start: extern "C" fn(*mut c_void) -> *mut c_void,
             argument: *mut c_void,
         ) -> c_int;
+        #[cfg_attr(windows, link_name = "aeron_thread_join")]
         fn pthread_join(thread: aeron_thread_t, result: *mut *mut c_void) -> c_int;
     }
     /// Returns null when the thread was pinned.
@@ -432,6 +441,7 @@ impl AeronDriver {
     ///
     /// A thread did not start, or the threading mode is [`AeronThreadingMode::Invoker`], which needs
     /// [`Self::start_manual`]. The driver has closed by the time you get the error.
+    #[doc(alias = "aeron_driver_start")]
     pub fn start(self) -> Result<RunningAeronDriver, AeronCError> {
         self.start_native(false)?;
         Ok(RunningAeronDriver { driver: self })
@@ -629,16 +639,6 @@ mod tests {
         Ok(())
     }
 
-    /// `aeron_is_driver_active` is declared by the client's header but defined by the driver, so
-    /// its wrapper comes with `media-driver` and links.
-    #[test]
-    fn is_driver_active_links_and_finds_no_driver_in_a_missing_dir() {
-        assert!(!Aeron::is_driver_active(
-            c"/nonexistent/ergo-aeron-test",
-            Duration::ZERO
-        ));
-    }
-
     /// `wait` leaves the driver running, and another thread can end it
     #[test]
     fn a_driver_runs_until_its_stop_flag_is_set_elsewhere() -> Result<(), AeronCError> {
@@ -719,12 +719,18 @@ mod tests {
         assert_eq!(seen, [(0, 7, b"abc".to_vec()), (1, 8, b"de".to_vec())]);
     }
 
+    #[cfg(feature = "internals")]
     #[test]
     fn ipv4_prefix_comparison_uses_both_addresses() {
-        // SAFETY: in_addr contains one initialized integer and owns no external storage.
-        let first = unsafe { InAddr::new(u32::from_ne_bytes([192, 168, 1, 10])).unwrap() };
-        let same_subnet = unsafe { InAddr::new(u32::from_ne_bytes([192, 168, 1, 11])).unwrap() };
-        let other_subnet = unsafe { InAddr::new(u32::from_ne_bytes([192, 168, 2, 10])).unwrap() };
+        let address = |octets: [u8; 4]| {
+            let address = InAddr::new_zeroed_on_heap();
+            // SAFETY: in_addr is four bytes: an integer, which Windows wraps in a union.
+            unsafe { address.get_inner().cast::<[u8; 4]>().write(octets) };
+            address
+        };
+        let first = address([192, 168, 1, 10]);
+        let same_subnet = address([192, 168, 1, 11]);
+        let other_subnet = address([192, 168, 2, 10]);
         assert!(first.aeron_ipv4_does_prefix_match(&same_subnet, 24).unwrap());
         assert!(!first.aeron_ipv4_does_prefix_match(&same_subnet, 32).unwrap());
         assert!(!first.aeron_ipv4_does_prefix_match(&other_subnet, 24).unwrap());
@@ -736,6 +742,7 @@ mod tests {
 
     /// `getifaddrs` leaves some records' netmask null (most `utun` and `awdl` interfaces on
     /// macOS); the handler gets those as `None` instead of a null reference
+    #[cfg(feature = "internals")]
     #[test]
     fn interface_lookup_passes_a_missing_netmask_as_none() -> Result<(), Box<dyn std::error::Error>> {
         #[derive(Default)]
@@ -774,14 +781,24 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "internals")]
     #[test]
     fn realpath_reports_a_missing_path_as_an_error() -> Result<(), Box<dyn std::error::Error>> {
         let mut resolved = vec![0u8; 4096];
+        if cfg!(windows) {
+            // Aeron calls `_fullpath` there, which does not check that the path exists
+            assert!(Path::new(&Aeron::realpath(c"/", &mut resolved)?).is_absolute());
+            let error = Aeron::realpath(&"a".repeat(5000).into_c_string(), &mut resolved).unwrap_err();
+            const ERANGE: i32 = 34;
+            assert_eq!(error.kind(), AeronErrorType::Native(ERANGE), "{error}");
+            return Ok(());
+        }
         assert!(Aeron::realpath(c"/no/such/ergo-aeron/path", &mut resolved).is_err());
         assert_eq!(Aeron::realpath(c"/", &mut resolved)?, "/");
         Ok(())
     }
 
+    #[cfg(feature = "internals")]
     #[test]
     fn temp_dir_returns_the_created_directory() -> Result<(), Box<dyn std::error::Error>> {
         let dir = Aeron::temp_dir(c"ergo-aeron-temp-dir-XXXXXX");
@@ -794,9 +811,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "internals")]
     #[test]
     fn invalid_ip_prefixes_are_rejected_before_calling_native_code() {
-        let ipv4 = InAddr::new(0).unwrap();
+        let ipv4 = InAddr::new_zeroed_on_heap();
         let ipv6 = In6Addr::new_zeroed_on_heap();
         for prefix in [33, usize::MAX] {
             assert!(ipv4.aeron_ipv4_does_prefix_match(&ipv4, prefix).is_err());
@@ -905,20 +923,10 @@ mod tests {
 
     #[test]
     fn version_check() {
-        let major = unsafe { crate::aeron_version_major() };
-        let minor = unsafe { crate::aeron_version_minor() };
-        let patch = unsafe { crate::aeron_version_patch() };
-
-        let aeron_version = format!("{}.{}.{}", major, minor, patch);
-        let cargo_version = include_str!("../../../ergo-aeron-src/aeron/version.txt")
-            .trim()
-            .split('-')
-            .next()
-            .unwrap();
-        assert_eq!(aeron_version, cargo_version);
+        crate::assert_bundled_aeron_version();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "internals"))]
     #[test]
     fn socket_bindings_match_the_native_library() {
         let address = SockaddrStorage::new_zeroed_on_heap();
@@ -930,11 +938,13 @@ mod tests {
 
     #[test]
     fn send_message() -> Result<(), AeronCError> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         let topic = AERON_IPC_STREAM;
         let stream_id = 32;
 
         let aeron_context = AeronDriverContext::new()?;
+        // The default directory may be that of a driver in use, so it is never deleted
+        aeron_context.set_dir(&crate::media_driver::testing::unique_dir(&aeron_context).into_c_string())?;
         aeron_context.set_dir_delete_on_shutdown(true)?;
         aeron_context.set_dir_delete_on_start(true)?;
 
@@ -1168,7 +1178,9 @@ mod tests {
         const EINVAL: i32 = 22;
         let context = AeronDriverContext::new()?;
         context.set_client_liveness_timeout_ns(1)?;
-        let timeout = context.aeron_driver_validate_unblock_timeout().unwrap_err();
+        // SAFETY: the context is live.
+        let status = unsafe { aeron_driver_validate_unblock_timeout(context.get_inner()) };
+        let timeout = AeronCError::check_status(status).unwrap_err();
         assert_eq!(timeout.kind(), AeronErrorType::Native(EINVAL), "{timeout}");
         assert!(timeout.message().is_some_and(|text| !text.is_empty()));
 

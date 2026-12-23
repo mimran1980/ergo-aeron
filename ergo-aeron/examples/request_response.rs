@@ -18,7 +18,6 @@ use ergo_aeron::testing::{EmbeddedDriver, find_unused_udp_ports};
 use ergo_aeron::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const REQUEST_STREAM_ID: i32 = 10001;
@@ -64,6 +63,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 },
             );
+            // Blocks until the driver answers. That is fine at start-up. The loop below never waits:
+            // it adds the publication of each new client with a call that it polls
             let server_subscription = aeron
                 .async_add_subscription_with_handlers(
                     &request_channel,
@@ -75,10 +76,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // declared after the subscription, so the retained images drop before it closes
             let mut clients: Vec<Client> = Vec::new();
-            let mut reply = Vec::new();
             // One assembler serves every image: it keeps the half-received message of each session
             let mut assembler = AeronFragmentClosureAssembler::new()?;
+            let mut idle = BackoffIdleStrategy::new();
             while running.load(Ordering::Acquire) {
+                let mut work = 0;
                 aeron.check_open()?;
                 let arrived = std::mem::take(&mut *new_clients.lock().unwrap());
                 for (session_id, correlation_id) in arrived {
@@ -95,6 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         image,
                         pending: Some(pending),
                         publication: None,
+                        reply: None,
                     });
                 }
 
@@ -117,36 +120,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !publication.is_connected() {
                         continue;
                     }
-                    // the poll callback cannot return an error, so it parks the first one here
-                    let mut failure = None;
-                    client.image.poll(
+                    // offer each reply once a pass, so a slow client does not hold up the others
+                    if let Some(reply) = &client.reply {
+                        match publication.offer(reply) {
+                            Ok(_) => client.reply = None,
+                            Err(e) if e.is_retryable() => continue,
+                            Err(e) => return Err(format!("server reply failed: {e}").into()),
+                        }
+                    }
+                    // one fragment, so at most one request: its reply must go before the next one
+                    let reply = &mut client.reply;
+                    work += client.image.poll(
                         &mut assembler.with(|request, _header| {
-                            if failure.is_some() {
-                                return;
-                            }
-                            reply.clear();
-                            reply.extend(request.iter().map(u8::to_ascii_uppercase));
+                            let answer = request.to_ascii_uppercase();
                             println!(
                                 "[server] request {:?} -> reply {:?}",
                                 String::from_utf8_lossy(request),
-                                String::from_utf8_lossy(&reply)
+                                String::from_utf8_lossy(&answer)
                             );
-                            failure = offer(publication, &reply).err();
+                            *reply = Some(answer);
                         }),
-                        16,
+                        1,
                     )?;
-                    if let Some(e) = failure {
-                        return Err(format!("server reply failed: {e}").into());
-                    }
                 }
                 clients.retain(|client| !client.image.is_closed());
-                sleep(Duration::from_millis(1));
+                idle.idle(work);
             }
             Ok(())
         })
     };
 
     // client
+    // Steps 1 and 2 block until the driver answers. That is fine at start-up
     // 1. subscribe for responses on a control-mode=response channel
     let response_subscription = aeron
         .async_add_subscription(
@@ -175,8 +180,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut reply = None;
     let mut assembler = AeronFragmentClosureAssembler::new()?;
     let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
     while reply.is_none() && start.elapsed() < Duration::from_secs(10) {
-        assembler.poll(
+        let fragments = assembler.poll(
             &response_subscription,
             |buf, header| {
                 assert_eq!(header.session_id(), RESPONSE_SESSION_ID);
@@ -184,7 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             16,
         )?;
-        sleep(Duration::from_millis(1));
+        idle.idle(fragments);
     }
     let reply = reply.ok_or("no response received")?;
     println!("[client] got response {reply:?}");
@@ -205,6 +211,8 @@ struct Client {
     image: AeronImage,
     pending: Option<AeronAsyncAddPublication>,
     publication: Option<AeronPublication>,
+    /// A reply that the publication has not taken yet.
+    reply: Option<Vec<u8>>,
 }
 
 /// Offers `message`, trying again for up to 10 s while the publication refuses it.

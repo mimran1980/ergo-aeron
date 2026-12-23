@@ -20,6 +20,7 @@ pub fn publish_message(publication: &AeronPublication, data: &[u8]) -> Result<i6
 
 // ANCHOR: ipc_hello
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // These three calls block until the driver answers. Make them at start-up, before your loop
     let client = Aeron::connect_default()?;
     let timeout = Duration::from_secs(5);
     let subscription = client.add_subscription(c"aeron:ipc", 123, timeout)?;

@@ -1,6 +1,6 @@
 [package]
 name = "ergo-aeron-sys"
-version = "0.1.0+aeron.1.54.4"
+version = "0.1.1+aeron.1.54.4"
 authors.workspace = true
 edition = "2024"
 rust-version.workspace = true
@@ -24,8 +24,8 @@ test-loss = ["media-driver"]
 vendored = []
 
 # docs.rs builds default features only: without these, its pages lack the archive and media_driver modules.
-# Its default targets include Windows, which has no bindings (src/bindings/<target>), so the targets are the ones
-# that do, with the first as the landing page. ergo-aeron and ergo-aeron-driver list the same targets.
+# Some of its default targets have no bindings (src/bindings/<target>), so the targets are the ones that do, with
+# the first as the landing page. ergo-aeron and ergo-aeron-driver list the same targets.
 [package.metadata.docs.rs]
 features = ["archive", "media-driver"]
 targets = [
@@ -33,21 +33,25 @@ targets = [
     "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
     "x86_64-unknown-linux-musl",
+    "x86_64-pc-windows-msvc",
 ]
 
 [build-dependencies]
 cc = { workspace = true }
 cmake = { workspace = true }
-ergo-aeron-src = { version = "=0.1.0", path = "../ergo-aeron-src" }
+ergo-aeron-src = { workspace = true }
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
-ergo-aeron-sys-aarch64-apple-darwin = { version = "=0.1.0", path = "../ergo-aeron-sys-aarch64-apple-darwin" }
+ergo-aeron-sys-aarch64-apple-darwin = { version = "=0.1.1", path = "../ergo-aeron-sys-aarch64-apple-darwin" }
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"))'.dependencies]
-ergo-aeron-sys-aarch64-unknown-linux-gnu = { version = "=0.1.0", path = "../ergo-aeron-sys-aarch64-unknown-linux-gnu" }
+ergo-aeron-sys-aarch64-unknown-linux-gnu = { version = "=0.1.1", path = "../ergo-aeron-sys-aarch64-unknown-linux-gnu" }
 
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))'.dependencies]
-ergo-aeron-sys-x86_64-unknown-linux-gnu = { version = "=0.1.0", path = "../ergo-aeron-sys-x86_64-unknown-linux-gnu" }
+ergo-aeron-sys-x86_64-unknown-linux-gnu = { version = "=0.1.1", path = "../ergo-aeron-sys-x86_64-unknown-linux-gnu" }
 
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "musl"))'.dependencies]
-ergo-aeron-sys-x86_64-unknown-linux-musl = { version = "=0.1.0", path = "../ergo-aeron-sys-x86_64-unknown-linux-musl" }
+ergo-aeron-sys-x86_64-unknown-linux-musl = { version = "=0.1.1", path = "../ergo-aeron-sys-x86_64-unknown-linux-musl" }
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc"))'.dependencies]
+ergo-aeron-sys-x86_64-pc-windows-msvc = { version = "=0.1.1", path = "../ergo-aeron-sys-x86_64-pc-windows-msvc" }

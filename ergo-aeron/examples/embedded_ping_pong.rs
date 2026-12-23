@@ -84,6 +84,7 @@ fn connected(publication: &AeronPublication) -> Result<(), Box<dyn Error>> {
 
 fn run_pong(running: &AtomicBool, dir: &str) -> Result<(), Box<dyn Error>> {
     let client = client(dir)?;
+    // Both calls block until the driver answers. That is fine at start-up, before the loop
     let subscription = client
         .async_add_subscription(PONG_CHANNEL, PONG_STREAM_ID)?
         .poll_blocking(Duration::from_secs(5))?;

@@ -1,6 +1,5 @@
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -34,7 +33,9 @@ fn write_driver_files(dir: &Path) -> std::io::Result<()> {
     for (name, data) in [("cnc.dat", &cnc[..]), ("loss-report.dat", &loss[..])] {
         let path = dir.join(name);
         fs::write(&path, data)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o444))?;
+        let mut permissions = fs::metadata(&path)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(path, permissions)?;
     }
     Ok(())
 }
@@ -106,7 +107,13 @@ fn repeat_retries_missing_directory_and_stops_on_closed_pipe() -> Result<(), Box
 #[test]
 fn without_a_directory_it_reads_aerons_default_one() -> Result<(), Box<dyn std::error::Error>> {
     // Aeron names its default directory after the user, so no driver is there
-    let user = format!("aeron-stat-test-{}", std::process::id());
+    // Windows' code page decides whether Aeron can use a letter that is not ASCII
+    let accepted = ergo_aeron::AeronContext::new()?.set_dir(c"tést").is_ok();
+    let user = format!(
+        "aeron-stat {}-{}",
+        if accepted { "tést" } else { "test" },
+        std::process::id()
+    );
     let output = Command::new(BINARY)
         .env_remove("AERON_DIR")
         .env("USER", &user)

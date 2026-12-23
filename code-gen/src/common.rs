@@ -277,6 +277,39 @@ pub(crate) trait ResourceStorageExt<T: NativeResource>: ResourceStorage<T> {
 
 impl<T: NativeResource, S: ResourceStorage<T>> ResourceStorageExt<T> for S {}
 
+// Only the generated wrappers use this macro.
+#[allow(unused_macros)]
+macro_rules! impl_resource_handle {
+    ($class:ident, $native:ident, $owner:ty) => {
+        impl<S: ResourceStorage<$native>> resource_sealed::Handle for $class<S> {}
+        impl<S: ResourceStorage<$native>> ResourceHandle for $class<S> {
+            type Native = $native;
+            type Storage = S;
+            type Borrowed = $class<Borrowed<$native>>;
+        }
+        impl<S: ResourceStorage<$native>> ResourceHandleExt for $class<S> {
+            #[inline]
+            fn resource(&self) -> &S {
+                &self.inner
+            }
+            #[inline]
+            fn from_resource(inner: S) -> Self {
+                Self { inner }
+            }
+            #[inline]
+            fn from_borrowed(inner: Borrowed<$native>) -> Self::Borrowed {
+                $class { inner }
+            }
+        }
+        impl OwnedResourceHandle for $class<$owner> {
+            #[inline]
+            fn from_owned(inner: CResource<$native>) -> Self {
+                Self { inner: inner.into() }
+            }
+        }
+    };
+}
+
 /// Shared ownership of a native allocation. Clone retains the allocation; it
 /// never copies the native object. Rust-owned values cache one additional pointer;
 /// resources that native calls can invalidate retain the shared pointer load.
@@ -1376,8 +1409,15 @@ pub struct MessageTooLong {
 }
 
 impl MessageTooLong {
-    #[allow(dead_code)] // the generator, which also compiles this file, publishes nothing
-    fn new(length: usize, max_length: usize) -> Self {
+    /// Makes the lengths for an [`AeronOfferError::MessageTooLong`] of your own, to test how your
+    /// program handles that error.
+    ///
+    /// ```
+    /// # use ergo_aeron_code_gen::{AeronOfferError, MessageTooLong};
+    /// let error = AeronOfferError::MessageTooLong(MessageTooLong::new(2_000, 1_408));
+    /// assert!(!error.is_retryable());
+    /// ```
+    pub fn new(length: usize, max_length: usize) -> Self {
         let narrow = |length| u32::try_from(length).unwrap_or(u32::MAX);
         Self {
             length: narrow(length),
@@ -2001,6 +2041,14 @@ pub(crate) mod test_alloc {
 
     #[global_allocator]
     static GLOBAL: TrackingAllocator = TrackingAllocator;
+
+    pub(crate) fn check_constructor<T>(new: impl Fn() -> T) {
+        assert_no_allocation(|| {
+            for _ in 0..100 {
+                let _ = new();
+            }
+        });
+    }
 
     /// Asserts that the closure leaves no allocation behind on this thread. A few allocations
     /// are tolerated for one-time setup; a leak in each of the loop's iterations is not.

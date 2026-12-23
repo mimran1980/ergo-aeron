@@ -12,6 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let timeout = Duration::from_secs(5);
     let mdc = AeronUriStringBuilder::udp_control("127.0.0.1:20200", ControlMode::Dynamic)?.build()?;
+    // Both calls block until the driver answers. That is fine at start-up, before the loop
     let publication = aeron.add_publication(&mdc, 1004, timeout)?;
     let subscription = aeron.add_subscription(
         c"aeron:udp?endpoint=127.0.0.1:20201|control=127.0.0.1:20200",

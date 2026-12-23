@@ -1,4 +1,5 @@
-use crate::generator::{CBinding, CWrapper, Method, parse_custom_methods};
+use crate::c_facts::{TypeFact, family, type_has};
+use crate::generator::{CBinding, CWrapper, Method, parse_custom_methods, parse_replaced_functions};
 use crate::{Arg, ArgProcessing, CHandler};
 use itertools::Itertools;
 use quote::ToTokens;
@@ -25,7 +26,7 @@ pub fn parse_bindings(out: &PathBuf) -> CBinding {
     if let Some(bindings) = test_fixture(out) {
         return bindings;
     }
-    read_bindings(out)
+    bindings_in(&fs::read_to_string(out).expect("Unable to read file"))
 }
 
 /// Each test gets its own copy of the checked-in bindings. Handler token streams
@@ -46,7 +47,7 @@ fn test_fixture(path: &PathBuf) -> Option<CBinding> {
     static ARCHIVE: OnceLock<Fixture> = OnceLock::new();
     static DRIVER: OnceLock<Fixture> = OnceLock::new();
 
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/regen/bindings/aarch64-apple-darwin");
+    let dir = crate::test_bindings::directory("aarch64-apple-darwin");
     let slot = match path.strip_prefix(dir).ok()?.to_str()? {
         "client.rs" => &CLIENT,
         "archive.rs" => &ARCHIVE,
@@ -54,7 +55,7 @@ fn test_fixture(path: &PathBuf) -> Option<CBinding> {
         _ => return None,
     };
     let fixture = slot.get_or_init(|| {
-        let parsed = read_bindings(path);
+        let parsed = bindings_in(&fs::read_to_string(path).unwrap());
         Fixture {
             constants: parsed.constants,
             enums: parsed.enums,
@@ -82,7 +83,6 @@ fn test_fixture(path: &PathBuf) -> Option<CBinding> {
                 return_type,
                 docs,
                 fn_mut_signature: Default::default(),
-                closure_type_name: Default::default(),
             })
             .collect(),
     })
@@ -93,19 +93,30 @@ fn test_fixture(path: &PathBuf) -> Option<CBinding> {
 pub fn parse_bindings_with_custom(out: &PathBuf, extra_custom_code: &[&str]) -> CBinding {
     let mut bindings = parse_bindings(out);
     for code in extra_custom_code {
-        let custom = parse_custom_methods(code);
-        for wrapper in bindings.wrappers.values_mut() {
-            if let Some(methods) = custom.get(&wrapper.class_name) {
-                wrapper.skipped_methods.extend(methods.iter().cloned());
-            }
-        }
+        add_custom_code(&mut bindings.wrappers, code);
     }
     bindings
 }
 
-fn read_bindings(out: &PathBuf) -> CBinding {
-    let file_content = fs::read_to_string(out.clone()).expect("Unable to read file");
-    let syntax_tree = syn::parse_file(&file_content).expect("Unable to parse file");
+/// Tells each wrapper which of its methods this hand-written code supplies: those with the same
+/// name, and the C functions that a method names in `#[doc(alias = "aeron_...")]`
+fn add_custom_code(wrappers: &mut BTreeMap<String, CWrapper>, code: &str) {
+    let custom = parse_custom_methods(code);
+    let replaced = parse_replaced_functions(code);
+    for wrapper in wrappers.values_mut() {
+        if let Some(methods) = custom.get(&wrapper.class_name) {
+            wrapper.skipped_methods.extend(methods.iter().cloned());
+        }
+        let functions = wrapper.methods.iter().map(|method| &method.fn_name);
+        wrapper
+            .replaced_functions
+            .extend(functions.filter(|name| replaced.contains(*name)).cloned());
+    }
+}
+
+/// The types and functions that this text, as bindgen writes it, declares
+pub(crate) fn bindings_in(text: &str) -> CBinding {
+    let syntax_tree = syn::parse_file(text).expect("Unable to parse file");
     let mut wrappers = BTreeMap::new();
     let mut methods = Vec::new();
     let mut handlers = Vec::new();
@@ -118,15 +129,8 @@ fn read_bindings(out: &PathBuf) -> CBinding {
         }
     }
 
-    let handler_names = handlers
-        .iter()
-        .filter(|h| {
-            !["aeron_udp_channel", "aeron_udp_transport"]
-                .iter()
-                .any(|&filter| h.type_name.starts_with(filter))
-        })
-        .map(|handler| handler.type_name.clone())
-        .collect();
+    handlers.retain(|handler| !family::is_transport_callback(&handler.type_name));
+    let handler_names = handlers.iter().map(|handler| handler.type_name.clone()).collect();
 
     for item in &items {
         if let Item::Struct(s) = item {
@@ -173,29 +177,10 @@ fn read_bindings(out: &PathBuf) -> CBinding {
             .collect(),
         wrappers: wrappers
             .into_iter()
-            .filter(|(_, wrapper)| {
-                // media driver types, which do not follow the naming convention
-                ![
-                    "aeron_thread",
-                    "aeron_command",
-                    "aeron_executor",
-                    "aeron_name_resolver",
-                    "aeron_udp_channel_transport", // handlers unsupported
-                    "aeron_udp_transport",         // handlers unsupported
-                ]
-                .iter()
-                .any(|&filter| wrapper.type_name.starts_with(filter))
-            })
+            .filter(|(name, _)| !family::is_unwrapped(name))
             .collect(),
         methods,
-        handlers: handlers
-            .into_iter()
-            .filter(|h| {
-                !["aeron_udp_channel", "aeron_udp_transport"]
-                    .iter()
-                    .any(|&filter| h.type_name.starts_with(filter))
-            })
-            .collect(),
+        handlers,
     };
 
     let mismatched_types = bindings
@@ -206,7 +191,6 @@ fn read_bindings(out: &PathBuf) -> CBinding {
         .collect_vec();
     assert_eq!(Vec::<(String, CWrapper)>::new(), mismatched_types);
 
-    let custom = parse_custom_methods(crate::CUSTOM_AERON_CODE);
     let mut callback_aliases = BTreeSet::new();
     // Resolve aliases to a fixed point. Suppliers have no clientd and therefore
     // are absent from `handlers`, but still require an unsafe raw API.
@@ -248,10 +232,8 @@ fn read_bindings(out: &PathBuf) -> CBinding {
     for wrapper in bindings.wrappers.values_mut() {
         wrapper.native_types = native_types.clone();
         wrapper.unsafe_callback_aliases = callback_aliases.clone();
-        if let Some(methods) = custom.get(&wrapper.class_name) {
-            wrapper.skipped_methods = methods.clone();
-        }
     }
+    add_custom_code(&mut bindings.wrappers, crate::CUSTOM_AERON_CODE);
 
     bindings
 }
@@ -272,98 +254,55 @@ fn process_c_method(
         for foreign_item in &fm.items {
             if let syn::ForeignItem::Fn(f) = foreign_item {
                 let fn_name = f.sig.ident.to_string();
-                // The comment in aeronc.h is out of date. aeron_client.c accepts both counter types.
-                let docs = if fn_name == "aeron_async_add_counter_cancel" {
-                    BTreeSet::from([String::from(
-                        "Cancel a pending regular or static counter request. On success the conductor \
-                         frees the request. Cancelling leaves any static counter in the driver.",
-                    )])
-                } else {
-                    get_doc_comments(&f.attrs)
+                let docs = match crate::c_facts::docs(&fn_name) {
+                    Some(docs) => BTreeSet::from([docs.to_owned()]),
+                    None => get_doc_comments(&f.attrs),
                 };
 
-                // aeronc.h has a deprecated typo alias:
-                //   aeron_async_add_exclusive_exclusive_publication_get_registration_id
-                // (note the doubled "exclusive"). It attaches to the same wrapper as the
-                // canonical aeron_async_add_exclusive_publication_get_registration_id and
-                // would either collide with it or emit a garbled method name. Upstream
-                // marks it @deprecated, so drop it outright.
-                if fn_name.contains("exclusive_exclusive") {
-                    continue;
-                }
-
-                // Get function arguments and return type as Rust code
                 let args = extract_function_arguments(&f.sig.inputs);
-                let ret = extract_return_type(&f.sig.output);
-
-                let option = if let Some(arg) = args
+                let receiver = args
                     .iter()
-                    .skip_while(|a| a.is_mut_pointer() && a.is_primitive())
-                    .next()
-                {
-                    let ty = &arg.c_type;
-                    let ty = ty.split(' ').last().map(|t| t.to_string()).unwrap();
-                    if wrappers.contains_key(&ty) {
-                        Some(ty)
-                    } else {
-                        find_closest_wrapper_from_method_name(wrappers, &fn_name)
+                    .find(|a| !(a.is_mut_pointer() && a.is_primitive()))
+                    .map(Arg::base_type)
+                    .filter(|ty| wrappers.contains_key(*ty))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        get_possible_wrappers(&fn_name)
+                            .into_iter()
+                            .find(|ty| wrappers.contains_key(ty))
+                    });
+                let (destination, struct_method_name) = match receiver.and_then(|ty| wrappers.get_mut(&ty)) {
+                    Some(wrapper) => {
+                        let mut name = crate::c_facts::rust_name(&fn_name).map_or_else(
+                            || fn_name.replace(&wrapper.type_name[..wrapper.type_name.len() - 1], ""),
+                            str::to_owned,
+                        );
+                        // A time in an integer has its unit in the name
+                        if let Some(output) = args.last().filter(|arg| arg.is_mut_pointer())
+                            && let Some(unit) = ["_ns", "_ms"].iter().find(|unit| output.name.ends_with(**unit))
+                            && !name.ends_with(unit)
+                        {
+                            name.push_str(unit);
+                        }
+                        (&mut wrapper.methods, name)
                     }
-                } else {
-                    find_closest_wrapper_from_method_name(wrappers, &fn_name)
+                    None => (&mut *methods, String::new()),
                 };
-
-                match option {
-                    Some(key) => {
-                        let wrapper = wrappers.get_mut(&key).unwrap();
-                        wrapper.methods.push(Method {
-                            fn_name: fn_name.clone(),
-                            struct_method_name: RENAMED_FNS.iter().find(|(c, _)| *c == fn_name).map_or_else(
-                                || fn_name.replace(&wrapper.type_name[..wrapper.type_name.len() - 1], ""),
-                                |(_, rust)| rust.to_string(),
-                            ),
-                            return_type: Arg {
-                                name: "".to_string(),
-                                c_type: ret.clone(),
-                                processing: ArgProcessing::Default,
-                            },
-                            arguments: process_types(args.clone(), Some(handler_names)),
-                            docs: docs.clone(),
-                            variadic: f.sig.variadic.is_some(),
-                        });
-                    }
-                    None => methods.push(Method {
-                        fn_name: fn_name.clone(),
-                        struct_method_name: "".to_string(),
-                        return_type: Arg {
-                            name: "".to_string(),
-                            c_type: ret.clone(),
-                            processing: ArgProcessing::Default,
-                        },
-                        arguments: process_types(args.clone(), Some(handler_names)),
-                        docs: docs.clone(),
-                        variadic: f.sig.variadic.is_some(),
-                    }),
-                }
+                destination.push(Method {
+                    fn_name,
+                    struct_method_name,
+                    return_type: Arg {
+                        name: String::new(),
+                        c_type: extract_return_type(&f.sig.output),
+                        processing: ArgProcessing::Default,
+                    },
+                    arguments: process_types(args, Some(handler_names)),
+                    docs,
+                    variadic: f.sig.variadic.is_some(),
+                });
             }
         }
     }
-}
-
-fn find_closest_wrapper_from_method_name(
-    wrappers: &mut BTreeMap<String, CWrapper>,
-    fn_name: &String,
-) -> Option<String> {
-    let type_names = get_possible_wrappers(&fn_name);
-
-    let mut value = None;
-    for ty in type_names {
-        if wrappers.contains_key(&ty) {
-            value = Some(ty);
-            break;
-        }
-    }
-
-    value
 }
 
 pub fn get_possible_wrappers(fn_name: &str) -> Vec<String> {
@@ -419,29 +358,17 @@ fn process_type(wrappers: &mut BTreeMap<String, CWrapper>, handlers: &mut Vec<CH
                                     processing: ArgProcessing::Default,
                                 })
                                 .collect();
-                            let string = bare_fn.output.to_token_stream().to_string();
-                            let mut return_type = string.trim();
-
-                            if return_type.starts_with("-> ") {
-                                return_type = &return_type[3..];
-                            }
-
-                            if return_type.is_empty() {
-                                return_type = "()";
-                            }
-
                             if is_handler_typedef(&args) {
                                 let value = CHandler {
                                     type_name: ty.ident.to_string(),
                                     args: process_types(args, None),
                                     return_type: Arg {
                                         name: "".to_string(),
-                                        c_type: return_type.to_string(),
+                                        c_type: extract_return_type(&bare_fn.output),
                                         processing: ArgProcessing::Default,
                                     },
                                     docs: docs.clone(),
                                     fn_mut_signature: Default::default(),
-                                    closure_type_name: Default::default(),
                                 };
                                 handlers.push(value);
                             }
@@ -485,13 +412,13 @@ fn struct_typedef_target(ty: &syn::Type) -> Option<String> {
 }
 
 fn process_struct(wrappers: &mut BTreeMap<String, CWrapper>, s: &ItemStruct, handler_names: &BTreeSet<String>) {
-    if !matches!(s.fields, syn::Fields::Named(_)) {
+    let type_name = s.ident.to_string().replace("_stct", "_t");
+    if !matches!(s.fields, syn::Fields::Named(_)) || type_has(&type_name, TypeFact::Unwrapped) {
         return;
     }
 
     // Print the struct name and its doc comments
     let docs = get_doc_comments(&s.attrs);
-    let type_name = s.ident.to_string().replace("_stct", "_t");
     let class_name = snake_to_pascal_case(&type_name);
 
     let fields: Vec<Arg> = s
@@ -603,20 +530,6 @@ const CORRECTED_DOCS: &[(&str, &str)] = &[
     ("@return 1 for ACTIVE, -1 for ERRORED", "@return the status"),
 ];
 
-/// Methods whose name without the C prefix would mislead: `(C function, method)`
-const RENAMED_FNS: &[(&str, &str)] = &[
-    // On `Aeron` these would read as calls of the client
-    ("aeron_bind", "socket_bind"),
-    ("aeron_connect", "socket_connect"),
-    ("aeron_send", "socket_send"),
-    // A time in an integer has its unit in the name, and its getter the name of its setter
-    ("aeron_uri_get_timeout", "aeron_uri_get_timeout_ns"),
-    (
-        "aeron_driver_context_get_resolver_bootstrap_resolution_interval_ns",
-        "get_resolver_bootstrap_neighbor_resolution_interval_ns",
-    ),
-];
-
 // Helper function to extract doc comments
 fn get_doc_comments(attrs: &[Attribute]) -> BTreeSet<String> {
     attrs
@@ -669,20 +582,14 @@ pub fn snake_to_pascal_case(mut snake: &str) -> String {
 fn extract_function_arguments(inputs: &syn::punctuated::Punctuated<syn::FnArg, syn::token::Comma>) -> Vec<Arg> {
     inputs
         .iter()
-        .map(|arg| match arg {
-            syn::FnArg::Receiver(_) => "self".to_string(), // Handle self receiver
-            syn::FnArg::Typed(pat_type) => pat_type.to_token_stream().to_string(), // Convert the pattern and type to Rust code
-        })
-        .map(|arg| {
-            arg.splitn(2, ':')
-                .map(|s| s.trim().to_string())
-                .collect_tuple()
-                .unwrap()
-        })
-        .map(|(name, ty)| Arg {
-            name,
-            c_type: ty,
-            processing: ArgProcessing::Default,
+        .filter_map(|arg| {
+            // Foreign functions have no Rust receiver.
+            let syn::FnArg::Typed(input) = arg else { return None };
+            Some(Arg {
+                name: input.pat.to_token_stream().to_string(),
+                c_type: input.ty.to_token_stream().to_string(),
+                processing: ArgProcessing::Default,
+            })
         })
         .collect_vec()
 }
@@ -705,177 +612,57 @@ mod corrected_docs_tests {
             assert!(bindings.contains(c), "{c}");
         }
     }
-
-    #[test]
-    fn every_renamed_function_is_in_the_bindings() {
-        let bindings = include_str!("../../tools/regen/bindings/aarch64-apple-darwin/media_driver.rs");
-        for (c, _) in super::RENAMED_FNS {
-            assert!(bindings.contains(&format!("pub fn {c}(")), "{c}");
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::ArgProcessing;
-    use crate::parser::parse_bindings;
-    use std::path::PathBuf;
+    use crate::test_bindings::{client, declared, driver};
 
     fn running_under_valgrind() -> bool {
         std::env::var_os("ERGO_AERON_VALGRIND").is_some()
     }
 
     #[test]
-    fn media_driver() {
+    fn the_checked_in_bindings_are_read() {
         if running_under_valgrind() {
             return;
         }
-
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin")
-            .join("media_driver.rs");
-        let bindings = parse_bindings(&path);
-        assert_eq!(
-            "AeronImageFragmentAssembler",
-            bindings
-                .wrappers
-                .get("aeron_image_fragment_assembler_t")
-                .unwrap()
-                .class_name
-        );
-    }
-    #[test]
-    fn client() {
-        if running_under_valgrind() {
-            return;
+        for bindings in [client(), driver()] {
+            let assembler = &bindings.wrappers["aeron_image_fragment_assembler_t"];
+            assert_eq!(assembler.class_name, "AeronImageFragmentAssembler");
+            assert!(bindings.handlers.len() > 1);
         }
-
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin")
-            .join("client.rs");
-        let bindings = parse_bindings(&path);
-        assert_eq!(
-            "AeronImageFragmentAssembler",
-            bindings
-                .wrappers
-                .get("aeron_image_fragment_assembler_t")
-                .unwrap()
-                .class_name
-        );
-        assert!(bindings.handlers.len() > 1);
     }
 
-    /// `(buffer, frame_length)` must merge into one slice.
+    /// A pointer and the length beside it become one slice or `&str`. A length named for another
+    /// pointer stays apart: Rust must not pass one string's length as another's, or a name's length
+    /// as a term length. A length can be any integer, so the generator casts `len()`
     #[test]
-    fn reserved_value_supplier_buffer_merges_with_frame_length() {
-        if running_under_valgrind() {
-            return;
-        }
-
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin")
-            .join("client.rs");
-        let bindings = parse_bindings(&path);
-        let handler = bindings
-            .handlers
-            .iter()
-            .find(|h| h.type_name == "aeron_reserved_value_supplier_t")
-            .expect("reserved value supplier handler missing");
-        let buffer = handler.args.iter().find(|a| a.name == "buffer").unwrap();
-        assert!(
-            matches!(buffer.processing, ArgProcessing::ByteArrayWithLength(_)),
-            "buffer must merge with frame_length into a slice, got {:?}",
-            buffer.processing
-        );
-    }
-
-    /// A length named for another pointer stays apart: Rust must not pass one string's length as
-    /// another's, or a name's length as a term length
-    #[test]
-    fn a_length_named_for_another_argument_does_not_merge() {
-        if running_under_valgrind() {
-            return;
-        }
-
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin")
-            .join("media_driver.rs");
-        let bindings = parse_bindings(&path);
-        for (native, fn_name, pointer) in [
-            (
-                "aeron_driver_conductor_t",
-                "aeron_driver_conductor_link_subscribable",
-                "source_identity",
-            ),
-            (
-                "aeron_driver_native_resource_agent_proxy_t",
-                "aeron_driver_native_resource_agent_proxy_map_log_buffer",
-                "log_file_name",
-            ),
+    fn a_pointer_merges_with_its_own_length() {
+        for (arguments, merges) in [
+            ("buffer: *mut u8, frame_length: usize", true),
+            ("buffer: *mut u8, buffer_length: i32", true),
+            ("buffer: *mut c_char, length: usize", true),
+            ("name: *const c_char, name_length: usize", true),
+            ("name: *const c_char, address_length: usize", false),
+            ("name: *const c_char, term_length: usize", false),
         ] {
-            let method = bindings.wrappers[native]
-                .methods
-                .iter()
-                .find(|m| m.fn_name == fn_name)
-                .unwrap_or_else(|| panic!("{fn_name} missing"));
-            let arg = method.arguments.iter().find(|a| a.name == pointer).unwrap();
-            assert!(
-                !matches!(arg.processing, ArgProcessing::StringWithLength(_)),
-                "{fn_name}: {pointer} merged with another argument's length: {:?}",
-                arg.processing
-            );
+            let bindings = declared(&format!(
+                "pub type aeron_thing_func_t = Option<unsafe extern \"C\" fn(clientd: *mut c_void, {arguments})>;
+                pub type aeron_thing_t = aeron_thing_stct;
+                pub struct aeron_thing_stct {{ _unused: [u8; 0usize] }}
+                extern \"C\" {{ pub fn aeron_thing_take(thing: *mut aeron_thing_t, {arguments}) -> c_int; }}"
+            ));
+            let of_function = &bindings.wrappers["aeron_thing_t"].methods[0].arguments[1];
+            let of_callback = &bindings.handlers[0].args[1];
+            for argument in [of_function, of_callback] {
+                let merged = matches!(
+                    argument.processing,
+                    ArgProcessing::StringWithLength(_) | ArgProcessing::ByteArrayWithLength(_)
+                );
+                assert_eq!(merged, merges, "{arguments}: {:?}", argument.processing);
+            }
         }
-    }
-
-    /// `*mut c_char` fill-buffers must merge so the wrapper takes `&mut [u8]`.
-    #[test]
-    fn mut_string_fill_buffer_merges() {
-        if running_under_valgrind() {
-            return;
-        }
-
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin")
-            .join("client.rs");
-        let bindings = parse_bindings(&path);
-        let reader = bindings.wrappers.get("aeron_counters_reader_t").unwrap();
-        let method = reader
-            .methods
-            .iter()
-            .find(|m| m.fn_name == "aeron_counters_reader_counter_label")
-            .expect("counter_label method missing");
-        let buffer = method.arguments.iter().find(|a| a.name == "buffer").unwrap();
-        assert!(
-            matches!(buffer.processing, ArgProcessing::StringWithLength(_)),
-            "mut string buffer must merge with its length, got {:?}",
-            buffer.processing
-        );
-    }
-
-    /// An `int32_t` length merges into a slice too, so the generator must cast `len()` rather
-    /// than assume `usize`
-    #[test]
-    fn i32_length_merges_into_byte_slice() {
-        if running_under_valgrind() {
-            return;
-        }
-
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/regen/bindings/aarch64-apple-darwin")
-            .join("media_driver.rs");
-        let bindings = parse_bindings(&path);
-        let method = bindings
-            .wrappers
-            .values()
-            .flat_map(|w| w.methods.iter())
-            .find(|m| m.fn_name == "aeron_driver_termination_validator_default_allow")
-            .expect("termination validator method missing");
-        let length = method.arguments.iter().find(|a| a.name == "token_length").unwrap();
-        assert_eq!(length.c_type, "i32");
-        assert!(
-            matches!(length.processing, ArgProcessing::ByteArrayWithLength(_)),
-            "i32 length must merge with its buffer, got {:?}",
-            length.processing
-        );
     }
 }

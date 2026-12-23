@@ -23,6 +23,9 @@ Keep each pull request to one change, and add tests for a fix or a feature.
 
 Do not add runtime checks for a caller who misuses the API, because every correct caller pays for them: state the rule in the doc comment, or make the method `unsafe` with a `# Safety` section if an experienced developer could realistically hit it.
 
+In an example or a page for a service, call nothing that waits inside the loop. `just check-scripts` checks this, and its
+message names the call to use instead.
+
 ## Documentation
 
 Write docs and comments in plain English for a developer who is new to Aeron:

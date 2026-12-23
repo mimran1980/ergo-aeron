@@ -80,6 +80,23 @@ To hear about an error at once, set a handler before you create the client. This
 The handler runs on the conductor thread, and closing the client waits for that thread. So do not block, allocate or
 log in it.
 
+### A bug or your setup?
+
+Aeron's text names a C function, a file and a line, such as `[aeron_archive_poll_for_response, ..client.c:2187]`. That is
+only where Aeron noticed the problem. Most errors come from the setup:
+
+| You see | Cause |
+| --- | --- |
+| `ClientErrorDriverTimeout` when you connect | No driver runs in that directory. Compare it with the driver's `AERON_DIR` |
+| `Active media driver detected` | A driver runs in that directory, or one died there less than 10 seconds ago |
+| `insufficient usable storage`, `No space left on device`, exit by SIGBUS | The driver's shared memory is full. See [the driver directory](media-driver.md#the-driver-directory) |
+| `NotConnected` that does not end | No subscriber has the same channel and stream ID, or a firewall drops the packets |
+| `existing publication has clashing sessionId` | The old publication with your session ID still exists. Try again later |
+| A crash (`SIGSEGV`) in a program without `unsafe` | A bug in ergo-aeron or Aeron |
+
+[Report a bug](https://github.com/mimran1980/ergo-aeron/issues) with the ergo-aeron version, the driver's version, your
+system and the full error text.
+
 ## Callbacks
 
 Aeron calls your code in two ways.
@@ -107,8 +124,8 @@ A setter takes your closure and returns a `SharedHandler`. Call `handler.lock()`
   hold the lock briefly, or share an atomic with the callback, as `count_errors` does.
 - **Dropping your `SharedHandler` does not remove the callback.** The conductor can call it even after you close
   the subscription, so the client keeps it until the client itself has closed.
-- Each stream that you add with a handler therefore keeps one more closure in memory. In a client that adds many,
-  put large state in an `Arc`.
+- So a program that adds streams with handlers in a loop uses more and more memory until it closes the client. If you pass
+  the same `SharedHandler` to every stream, the client keeps your closure once and only a small entry for each stream.
 
 If a callback can panic, read [callback panics](callback-panics.md).
 
@@ -195,7 +212,15 @@ when you add the stream.
 - A time setting has two forms. `linger_timeout` takes a `Duration`, and `linger_timeout_ns` takes Aeron's number.
 - `param_owned(key)` reads a setting back. It is `None` if the setting is not there.
 
-To read a channel that you got from elsewhere, call `parse` on `AeronUri::new_zeroed_on_heap()`.
+The same builder reads a channel that you got from elsewhere, such as a configuration file. Text that is not a channel
+is an error:
+
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:read_channel}}
+```
+
+A channel for a spy keeps its `aeron-spy:` prefix, so `build()` returns the same channel. `init_on_string(channel)` reads
+one into a builder that you have already.
 
 ## Text without hidden allocations
 
@@ -234,16 +259,17 @@ process keeps running and must create everything again.
 To reconnect:
 
 1. Drop the client and everything made from it.
-2. Create a new client. Without a running driver, this waits up to the driver timeout and returns an error.
-   Try again, but not for ever: a wrong setting fails every time.
-3. Connect to the Archive again.
-4. Create your publications and subscriptions again.
+2. Create a new client. **Without a running driver, this blocks** for the driver timeout, and then returns an error. So
+   first call `Aeron::is_driver_active(dir, Duration::from_secs(3))` on each pass, until it returns `true`. It looks once
+   and never waits. Try again, but not for ever: a wrong setting fails every time.
+3. Connect to the Archive again, with `async_connect` and `poll`.
+4. Create your publications and subscriptions again, with the `async_add_` calls and `poll`.
 
-One function can create all of it, and a loop can run it again after each error:
-
-```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:connect}}
-```
+**A service does this in its loop, one look on each pass, and goes on with its other work.** [When something
+fails](failure-recovery.md) says for each failure what to make again, and has an example that you can copy. Three calls wait
+for an answer: `async_connect` and the `build` of a persistent subscription for the media driver, and each Archive
+request for the Archive. The example [uses another form of each](failure-recovery.md#no-step-waits). Creating the client takes
+some milliseconds in any case.
 
 To end the process instead, call `context.exit_on_error()?` before you create the client. On a client error it
 prints `ERROR: (<code>): <message>` to stderr and exits with status 1, as Aeron's own handler does. It replaces
@@ -283,8 +309,8 @@ With these rules, the publisher and the consumers can be separate processes and 
 1. Give each message a sequence number, one higher than the last. Continue the numbers after a restart.
 2. Keep your own copy of each message, with the position that `offer` returned for it. Drop the copy only when
    `RecordingProgress::check` has passed the position of a later message, so you always keep the last confirmed one.
-3. When `check` returns `Stopped` or `CounterReplaced`, close the publication and connect again. If only the
-   Archive crashes, this is your only sign. The client and the publication stay open.
+3. When `check` returns `Stopped` or `CounterReplaced`, or `archive.check_open()` fails, close the publication and connect
+   again. If only the Archive crashes, these are your only signs. The client and the publication stay open.
 4. After a restart or a reconnect, continue the recording at its stop position. First drop the copies that the
    recording holds up to that position. Then send the rest again, in order. Each one gets a new position.
 
@@ -305,35 +331,49 @@ Where you keep the copy depends on the message:
    store it. Never store the recording's own position, because the recording can be far ahead of you.
 4. Start the persistent subscription at the stored position. Do this after a restart, and also when
    `on_live_left` runs. The old subscription would continue after messages that may not be recorded.
-5. When `check` says that the recording stopped, connect to the Archive again. Then ask for its ID and look up the
-   counter again.
+5. When `check` says that the recording stopped, connect to the Archive again. Then look for the recording again with
+   `poll_for_recording_id`.
 
-The [reconnect example](../ergo-aeron/examples/reconnect.rs) kills the driver and the Archive, restarts them, and
-checks that the consumer and the recording have every message. Its publisher and consumer are threads that stay
-alive, so it keeps their state in memory. It has one recording and finds it by its stream ID. **In your program, save
-the recording ID with each position**, because two channels can use the same stream ID. This is the publisher's loop.
-`sent` counts the messages in the queue that this session has sent:
+The [`failure_recovery` example](failure-recovery.md#the-example) follows these rules. Its tests kill the driver and the
+Archive, and check that the consumer and the recording have every message. It keeps its state in memory, because its
+process stays alive. **If yours can end, [save that state](failure-recovery.md#when-the-process-ends).** Without it, the
+example refuses a stream that already has a recording.
+
+The publisher keeps its messages in an outbox. `sent` counts the messages that went out on the present publication:
 
 ```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:publish}}
+{{#include ../ergo-aeron/examples/failure_recovery/writer.rs:outbox}}
 ```
 
-After a restart, it continues the recording:
+After a failure, it adds a publication that continues the recording. [The steps before and
+after](failure-recovery.md#the-writer) ask the Archive, and wait until it records:
 
 ```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:resume_recording}}
+{{#include ../ergo-aeron/examples/failure_recovery/writer.rs:add_publication}}
 ```
 
-The consumer's loop. `left_live` is set by the listener's `on_live_left`:
+The consumer subscribes at its stored position:
 
 ```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:consume}}
+{{#include ../ergo-aeron/examples/failure_recovery/reader.rs:subscribe}}
+```
+
+On each pass it reads. `left_live` is set by the listener's `on_live_left`:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/failure_recovery/reader.rs:read}}
+```
+
+It reads how far the recording has got from shared memory, not with a request:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/failure_recovery/reader.rs:store_position}}
 ```
 
 And what it does with each message:
 
 ```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:on_message}}
+{{#include ../ergo-aeron/examples/failure_recovery/reader.rs:inbox}}
 ```
 
 Some cases need more:
@@ -387,6 +427,7 @@ A clean stop loses messages as well if the publisher is still sending. Stop in t
 To look at a running driver, use [`aeron-stat`](media-driver.md#read-driver-statistics) first. To read the same
 data from your own program:
 
+- `Aeron::is_driver_active(dir, timeout)` says whether a driver runs there. It needs no client, and never waits.
 - `AeronCnc::read(dir, closure)` opens the driver's file for one look. It needs no client.
 - `AeronCnc::open(dir)?` keeps it open. Read its counters and `driver_heartbeat_ms()` as often as you like. The
   heartbeat is `None` after a clean stop of the driver.

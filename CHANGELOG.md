@@ -1,5 +1,87 @@
 # Changelog
 
+## Unreleased
+
+## 0.1.1+aeron.1.54.4 - 2026-12-24
+
+### Added
+
+- Windows on x86-64 (`x86_64-pc-windows-msvc`): the client, the Archive client, the media driver and the three driver
+  programs, with prebuilt Aeron libraries. See [what differs
+  there](https://mimran1980.github.io/ergo-aeron/BUILD.html#supported-targets).
+- `archive.poll_for_recording(stream_id, session_id)` looks once for a running recording and returns its
+  `RecordingProgress`, or `None`. It never waits, so call it on each pass of your loop. `poll_for_recording_id` does it by
+  recording ID.
+- The [`non_blocking_recording`](https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/non_blocking_recording.rs)
+  example, a state machine for a service: it connects to an Archive on its own host, records and publishes in one loop.
+  No step of the loop waits for an answer. Creating the client blocks, so the example does it before the loop.
+- `archive.check_open()` fails once the connection to the Archive has ended: by default about 10 seconds after a crash of
+  the Archive, and within a second after a clean stop. It never waits and takes no answer off the connection, so call it on
+  each pass of your loop, as you call `client.check_open()`.
+- [When something fails](https://mimran1980.github.io/ergo-aeron/docs/failure-recovery.html): what to make again and what to
+  keep after each failure. The
+  [`failure_recovery`](https://github.com/mimran1980/ergo-aeron/tree/main/ergo-aeron/examples/failure_recovery) example is a
+  service that does it in one loop, also while it connects again. It creates a client only once a driver runs. That
+  takes some milliseconds, or up to the driver timeout if the driver stops in that moment. No other step waits. The service
+  ends with an error when nothing moves for too long, or when a stream has a recording that it does not know. This example
+  replaces `reconnect`.
+- For your tests, `testing::wait_for_recording(&archive, stream_id, session_id, timeout)` waits until the Archive records
+  a stream. `wait_for_recording_id` does it by recording ID. If there is no recording, the error says why when time permits.
+- `RecordingPos::find_counter_id_by_stream` finds a recording by its stream ID and session ID.
+- `OutgoingPacket::not_sent()` drops a batch in an outgoing interceptor and tells Aeron that it was not sent. If the
+  channel has one destination, Aeron sends the data again by itself. With several, a destination that missed it can have
+  to ask with a NAK.
+- `MessageTooLong::new` is public, so that you can make an `AeronOfferError::MessageTooLong` in your own tests.
+- `extensions::STRATEGY_COUNTER_TYPE_ID` is the type ID of a flow control strategy's counter, so that a monitor can find
+  it.
+
+### Changed
+
+- The methods and types for C functions that Aeron does not declare in its public headers need the new `internals`
+  feature: sockets, files, URI parsing, text and number parsing, threads and idle strategies, and setting an error.
+  Examples are `Aeron::lookup_interfaces`, `Aeron::parse_size64`, `Aeron::nano_sleep`, `AeronUri` and
+  `AeronArchiveContext::conclude`. 0.1.0 had them by default. To keep them, add `features = ["internals"]`.
+  `AeronUriStringBuilder` reads a channel without it, with `"aeron:ipc".parse()`. The Archive proxy and pollers, the CnC
+  file, the loss report, the error log, the counters and the driver's settings stay as they are.
+- Four of these methods are also `unsafe` now, because C uses something that a new context does not have yet:
+  `AeronArchiveContext::idle` and `invoke_error_handler`, and `AeronDriverContext::run_storage_checks` and
+  `aeron_driver_fill_cnc_metadata`.
+- `Aeron::error_log_read`, `error_log_read_fn` and `error_log_exists` are `unsafe`, because C trusts the lengths in the
+  buffer. They return the plain value: remove the `?`. `AeronCnc::error_log_read_fn` reads a running driver's log and
+  stays safe.
+- `Aeron::is_driver_active` looks once and never waits, so you can call it in a loop before you create a client, which
+  blocks while no driver runs. It no longer needs the `media-driver` feature, and it works where the driver's directory is
+  read-only.
+- The writer of the Docker ticker sample connects again in its loop, and starts a new recording when the old one has ended.
+- `AeronImageConstants::subscription()` returns an `Option`. It is `None` in constants that you read after the stream of
+  the image has ended. It panicked.
+- `OutgoingInterceptor::send` returns `SendResult<'a>`, not `i32`. Return what `next.send(packet)`,
+  `packet.drop_as_sent()` or `packet.not_sent()` gives you. A wrong number, such as a count of bytes, made the media
+  driver read past the end of an array.
+- `on_notification` of `OutgoingInterceptor` and `IncomingInterceptor` returns nothing: remove `-> i32` and the returned
+  number. A negative number for a removal made the media driver use memory that it had freed.
+- `AeronContext::set_publication_error_frame_handler` takes the handler, not an `Option`, and returns its
+  `SharedHandler`: remove `Some(..)`, and drop a call that passed `None`. `None` crashed the program when an error frame
+  arrived.
+
+### Fixed
+
+- `AeronCountersReader` names a counter ID that is out of range in its error. The error had the message of whatever
+  failed before.
+- A request through your own `AeronArchiveProxy` no longer crashes when the publication refuses it and the context has no
+  idle strategy. The context gets Aeron's default one.
+- `AeronImage::reject` returns an error when the stream has ended. It crashed the program.
+- `publication.get_archive_position()` and `get_archive_position_with` check the stream too. They returned another stream's
+  position if both streams had the same session ID. If two channels match, they return an error.
+- A persistent subscription always gives a failure reason. It gave code 0 and no text when its recording had stopped
+  while the live stream went on.
+- `Aeron::connect_dir` returns an error for a directory with a NUL inside. It panicked.
+- A replay merge that the Archive refuses gives the Archive's error code, such as `UnknownRecording`. It gave the code of
+  a system error, such as 5 for an I/O error.
+- `AeronArchiveReplayParams::default()` asked for a replay of length 0. It gives Aeron's defaults: a replay from the
+  start that follows the recording. `builder()` stops at what is recorded.
+- The tests of the crate from crates.io compile and run with `cargo test --all-features`.
+
 ## 0.1.0+aeron.1.54.4 - 2026-12-23
 
 The first release of ergo-aeron, a Rust library over Aeron's client, Archive client and media driver. It is an

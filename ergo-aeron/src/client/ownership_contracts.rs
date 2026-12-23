@@ -4,12 +4,14 @@
 ///     AeronUri::new([0; 4096], bindings::aeron_uri_type_enum::AERON_URI_UDP, params);
 /// }
 /// ```
+#[cfg(feature = "internals")]
 fn union_constructor_requires_unsafe() {}
 
 /// ```compile_fail,E0133
 /// # use ergo_aeron::*;
 /// fn check(uri: &AeronUri) { uri.clone_struct(); }
 /// ```
+#[cfg(feature = "internals")]
 fn union_struct_copy_requires_unsafe() {}
 
 /// Parsing stores pointers into the URI itself, so movable inline storage cannot be parsed.
@@ -20,24 +22,28 @@ fn union_struct_copy_requires_unsafe() {}
 /// let channel = c"aeron:udp?endpoint=224.0.1.1:40123|ttl=7";
 /// let _ = uri.parse(channel.to_bytes().len(), channel);
 /// ```
+#[cfg(feature = "internals")]
 fn inline_uri_cannot_be_parsed() {}
 
 /// ```compile_fail,E0133
 /// # use ergo_aeron::*;
 /// fn check(value: &AeronUriParam) { value.clone_struct(); }
 /// ```
+#[cfg(feature = "internals")]
 fn pointer_struct_copy_requires_unsafe() {}
 
 /// ```no_run
 /// # use ergo_aeron::*;
 /// fn check(value: &AeronFrameHeader) { value.clone_struct(); }
 /// ```
+#[cfg(feature = "internals")]
 fn plain_struct_copy_remains_safe() {}
 
 /// ```compile_fail,E0133
 /// # use ergo_aeron::*;
 /// fn check(ptr: *mut std::ffi::c_char) { AeronUri::parse_params_fn(ptr, |_, _| 0); }
 /// ```
+#[cfg(feature = "internals")]
 fn raw_pointer_method_requires_unsafe() {}
 
 /// A reader that needs a callback takes it without `Option`
@@ -60,7 +66,7 @@ fn required_reader_callback_takes_a_handler() {}
 
 /// ```compile_fail,E0624
 /// # use ergo_aeron::*;
-/// fn check() { ManagedCResource::<bindings::aeron_frame_header_t>::new(|_| 0, None, true); }
+/// fn check() { ManagedCResource::<bindings::aeron_mapped_file_t>::new(|_| 0, None, true); }
 /// ```
 fn resource_constructor_is_internal() {}
 
@@ -138,7 +144,7 @@ fn borrowed_ref_has_no_clone() {}
 /// ```compile_fail,E0277
 /// # use ergo_aeron::*;
 /// # fn require_clone<T: Clone>(_: &T) {}
-/// fn check(value: &AeronFrameHeader<Inline<bindings::aeron_frame_header_t>>) { require_clone(value); }
+/// fn check(value: &AeronPosition<Inline<bindings::aeron_position_t>>) { require_clone(value); }
 /// ```
 fn inline_has_no_clone() {}
 
@@ -160,12 +166,14 @@ fn claim_guard_has_no_clone() {}
 /// # use ergo_aeron::*;
 /// fn check(pointer: *mut std::ffi::c_void) { Aeron::free(pointer); }
 /// ```
+#[cfg(feature = "internals")]
 fn native_free_requires_unsafe() {}
 
 /// ```compile_fail,E0133
 /// # use ergo_aeron::*;
 /// fn check(value: &AeronMappedFile) { value.aeron_unmap(); }
 /// ```
+#[cfg(feature = "internals")]
 fn native_unmap_requires_unsafe() {}
 
 /// ```compile_fail,E0133
@@ -286,7 +294,7 @@ fn native_zeroed_handle_requires_unsafe() {}
 
 /// ```compile_fail,E0308
 /// # use ergo_aeron::*;
-/// fn check(value: &AeronFrameHeader) { let _: &bindings::aeron_frame_header_t = value; }
+/// fn check(value: &AeronMappedFile) { let _: &bindings::aeron_mapped_file_t = value; }
 /// ```
 fn native_reference_is_not_an_implicit_deref() {}
 
@@ -594,7 +602,7 @@ fn image_callback_cannot_poll_its_image() {}
 /// ```compile_fail,E0599
 /// # use ergo_aeron::*;
 /// fn check(image: &AeronImageLent<'_>) -> Result<(), AeronCError> {
-///     image.get_constants()?.subscription().poll_fragments(|_, _| {}, 1)?;
+///     image.get_constants()?.subscription().unwrap().poll_fragments(|_, _| {}, 1)?;
 ///     Ok(())
 /// }
 /// ```
@@ -683,6 +691,7 @@ fn offerv_requires_unsafe() {}
 /// Aeron::err_set(-1, c"f", c"file", 1, c"100% of %s");
 /// assert!(Aeron::errmsg_owned().contains("100% of %s"));
 /// ```
+#[cfg(feature = "internals")]
 fn err_set_takes_the_message_as_text() {}
 
 /// A record constructor copies its text and keeps it with the record, so the record outlives
@@ -694,6 +703,7 @@ fn err_set_takes_the_message_as_text() {}
 /// assert_eq!(param.key(), "key");
 /// assert_eq!(param.value(), "value");
 /// ```
+#[cfg(feature = "internals")]
 fn record_constructor_copies_its_text() {}
 
 /// The key slice points into driver memory, which the driver reuses once the counter is freed
@@ -705,3 +715,14 @@ fn record_constructor_copies_its_text() {}
 /// }
 /// ```
 fn counter_key_bytes_requires_unsafe() {}
+
+/// Aeron calls the publication error frame handler without a check, so the setter takes a handler,
+/// not an `Option`
+///
+/// ```compile_fail,E0277
+/// # use ergo_aeron::*;
+/// fn check(context: &AeronContext) {
+///     context.set_publication_error_frame_handler(None::<NoHandler>).unwrap();
+/// }
+/// ```
+fn publication_error_frame_handler_is_required() {}

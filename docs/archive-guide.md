@@ -11,15 +11,19 @@ subscriptions](https://github.com/aeron-io/aeron/wiki/Persistent-Subscriptions).
 
 ## What each call costs
 
-Only the first two calls belong in a busy loop. Make the others on a thread that may wait.
+Only the first three calls belong in a busy loop. The next three do not wait for the Archive, but they take a lock or
+scan counters. A request blocks the thread, so make it before your loop starts or on a thread that may wait.
 
 | Call | Cost |
 | --- | --- |
 | `progress.check()` on a [recording](#waiting-for-a-recording) | Reads shared memory. Never waits |
-| `ps.poll_messages(..)` on a [persistent subscription](#persistent-subscriptions) | Polls its Archive connection, then delivers messages |
+| `ps.poll_messages(..)` on a [persistent subscription](#persistent-subscriptions) | Polls its Archive connection, then delivers messages. Each time it connects to the Archive, it waits for the media driver, as `async_connect` does |
+| `archive.check_open()` | Reads shared memory. Never waits |
 | `archive.do_work()`, `archive.poll_for_error()` | A lock, and one look for an answer from the Archive |
 | `publication.get_archive_position()` | A lock and a scan of all the driver's counters |
-| Every request, such as `start_recording`, `start_replay` or `list_recordings_fn` | Waits for the Archive's answer. Sleeps for up to 1 ms between looks |
+| `archive.poll_for_recording(..)` | Two scans of all the driver's counters. Stop calling it once it has found the recording |
+| `context.async_connect()` | Waits for one answer of the media driver, some 30 ms, and up to the driver timeout if the driver is frozen. On the Archive's host, the response channel `aeron:ipc?control-mode=response` avoids that |
+| Every request, such as `start_recording`, `start_replay` or `list_recordings_fn` | **Blocks** until the Archive answers. By default it gives up after 10 seconds without an answer. Sleeps for up to 1 ms between looks. `archive.proxy()` sends the same request [without waiting](failure-recovery.md#no-step-waits) |
 
 To change how requests wait, create the context with
 `AeronArchiveContext::with_idle_strategy(NativeIdleStrategy::Yielding)` or another
@@ -27,24 +31,81 @@ To change how requests wait, create the context with
 
 ## Waiting for a recording
 
-The Archive shows how far it has recorded in a counter, which clients of the same media driver can read.
-[`wait_for_recording`](archive.md#2-wait-for-the-archive) does it in three steps:
+The Archive starts to record a moment after `start_recording` or `extend_recording` returns. Send nothing before
+that. It then shows how far it has recorded in a counter, which clients of the same media driver can read.
 
-1. Find the counter with `RecordingPos::find_counter_id_by_session`. It returns `None` until the Archive has
-   created the counter, so look again on the next pass.
-2. Create a `RecordingProgress` from the counter ID.
-3. Call `check()` on each pass. It never waits. Compare the position with the one that your last `offer` returned.
+**In a service, look once on each pass of your loop.** None of these calls waits:
+
+1. Call `archive.do_work()?`. It returns the error of an Archive that accepted your request and then could not record.
+2. Call `archive.poll_for_recording(stream_id, session_id)?`. If you know the recording ID, call
+   `archive.poll_for_recording_id(id)?`. `None` means that the Archive does not record now: not yet, or no longer.
+   Look again on the next pass, until a deadline of yours.
+3. Once you have the `RecordingProgress`, stop looking and send. Call its `check()` on each pass. Compare the position
+   with the one that your last `offer` returned. Set a deadline for a refused `offer` too: one subscriber that stops
+   reading stops your publication.
+4. From then on, call `archive.do_work()?` only every second or so, because it takes a lock. The Archive sends a ping to
+   each connection every second, and ends one that leaves them unread for some minutes.
+
+The [non-blocking recording example](../ergo-aeron/examples/non_blocking_recording.rs) is a complete state machine that
+you can copy. It goes from the connection to a running recording:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/non_blocking_recording.rs:states}}
+```
+
+The loop calls `step` once on each pass, and an error ends it:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/non_blocking_recording.rs:run}}
+```
+
+This part of `step` looks for the recording:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/non_blocking_recording.rs:find}}
+```
+
+**Do not call `archive.start_recording` in the loop.** It blocks, as every request on `archive` does: for one round trip to
+the Archive, and at most for the message timeout, 10 seconds by default. The example sends the same request with
+`archive.proxy()`, which [does not wait](failure-recovery.md#no-step-waits) for the answer. If the request finds no room,
+the proxy tries three times by default, with the idle strategy in between. The example sets
+`context.set_message_retry_attempts(1)`. `archive.start_recording` is simpler, and fine
+before the loop starts.
+
+**The client comes first.** Creating it blocks while no driver runs, and takes some milliseconds with one. The example does
+it before the loop.
 
 | `check()` returns | What to do |
 | --- | --- |
 | `Recording(position)` | The Archive has everything up to `position` |
 | `Stopped`, `CounterReplaced` | The recording has ended. It may still have reached your position: compare `archive.get_stop_position(id)` |
 
-- Pass the ID from `archive.get_archive_id()` to the lookup when several Archives share the driver.
-- If you choose session IDs yourself, several recorded streams can have the same one. Then use
-  `find_counter_id_by_recording_id`, not the session ID lookup or `publication.get_archive_position()`.
+**When no recording appears**, these tell you why. None of them waits:
 
-**On another host**, you cannot read that counter. Ask the Archive instead:
+| You get | Cause |
+| --- | --- |
+| `poll_for_recording` returns `the Archive is not on this client's media driver ..` | Your client uses another driver than the Archive, the Archive is older than 1.49, or the connection has ended |
+| `poll_for_recording` returns `recordings .. and .. both have session ..` | Two channels use the same stream ID and session ID. Look by recording ID |
+| `do_work` returns an error from the Archive, such as `cannot extend recording ..` | The Archive accepted your request, and could not record. If the Archive context has an error handler, that gets the error |
+| The signals `Start` and `Stop`, from `do_work` | The recording has started and stopped again. To get signals, call `set_recording_signal_consumer` on the context before you connect |
+| Nothing, until your deadline | You did not call `start_recording`, or its channel or stream ID is not the publication's |
+
+After you have given up, you can ask the Archive to be sure. `archive.find_last_matching_recording(0, c"", stream_id,
+session_id)?` returns `None` if it has no such recording, and `archive.get_stop_position(id)?` says where one stopped.
+Each request blocks for a round trip, so keep them out of the loop.
+
+In tests, `ergo_aeron::testing` has calls that wait for a recording. Do not use them in a service.
+
+**Without an Archive connection**, look the counter up with `RecordingPos::find_counter_id_by_stream` or
+`find_counter_id_by_recording_id`, and pass it to `RecordingProgress::new(&client, counter_id)?`:
+
+- **Do this only for an Archive on your client's own driver.** An Archive on another host can have the same ID as a local
+  one. To rule that out, give each Archive its own with `-Daeron.archive.id`.
+- `find_counter_id_by_session` does not check the stream. If you choose session IDs yourself, several streams can have
+  the same one, and it can return another stream's counter.
+
+**On another host**, you cannot read that counter. Ask the Archive instead. Both calls block, so make them on a thread
+that may wait:
 
 1. Call `archive.find_last_matching_recording(0, channel_part, stream_id, session_id)?`. It returns `None` until a
    recording matches. `channel_part` is any part of the recorded channel.
@@ -59,8 +120,11 @@ one. That recording has stopped, so its position never moves, and `get_stop_posi
   were. Do not call the Archive inside the closure. Keep a copy with `descriptor.to_owned()`.
 - `find_recording_for_stream(stream_id)?` returns the newest recording of a stream. It reads the whole list, so save the
   recording ID instead of asking on every start.
+- The Archive refuses a listing while an earlier one, such as one that timed out, still runs. The error then has the
+  wrong `code`. Match on its message.
 - `get_recording_position(id)?` is `Some` only while the recording runs, and `get_stop_position(id)?` only after it
-  has stopped. `get_max_recorded_position(id)?` works in both cases.
+  has stopped. `get_max_recorded_position(id)?` works in both cases. All three block. To follow a recording from a loop,
+  use [`RecordingProgress::check`](#waiting-for-a-recording).
 
 **Do not restart a consumer at the end of the recording.** It would skip the messages that it has not read. Start at
 [the consumer's own position](#after-a-crash-of-the-archive-or-its-driver).
@@ -104,6 +168,11 @@ subscription. In our tests with a slow subscriber, that client repeated and lost
 {{#include ../ergo-aeron/tests/book_snippets.rs:persistent_subscription}}
 ```
 
+- `build()` blocks until the media driver has added four counters, some 140 ms with a default client. Call it before your
+  loop takes on time-critical work, or [add the counters yourself](failure-recovery.md#no-step-waits).
+- For an Archive on your own host, give the context the request channel `aeron:ipc` and the response channel
+  `aeron:ipc?control-mode=response`. With another one, a poll waits for the media driver each time the subscription
+  connects to the Archive.
 - `recording_id` is needed even if you start live. Save it when you record.
 - `live_channel` is the channel that a live **subscriber** would use, and `live_stream_id` is the recorded stream.
   If several publishers share the stream, add `session-id` to the channel.
@@ -163,9 +232,9 @@ To continue a recording that stopped:
    `AeronUriStringBuilder::set_initial_position`, and the recording's MTU with `mtu_length`. The error
    `existing publication has clashing sessionId` means that the old publication is not gone yet. Try again.
 3. Call `archive.extend_recording`.
-4. Send nothing until the recording's [position counter](#waiting-for-a-recording) exists.
+4. Send nothing until `archive.poll_for_recording_id` [has found the recording](#waiting-for-a-recording).
 
-The `resume` function of the [reconnect example](../ergo-aeron/examples/reconnect.rs) does this.
+The writer of the [`failure_recovery` example](failure-recovery.md#the-writer) does this.
 
 If only the Archive crashes, your client and the live stream keep running, but nothing is recorded:
 
@@ -203,6 +272,8 @@ The loop:
 
 - If a deadline passes, drop the merge. Start a new one when the publisher is back: at your last position if it
   continues the recording, or at the beginning if it makes a new one.
+- If the Archive refuses the replay, for example because the recording does not exist, the poll fails. To see why, pass
+  the error's `native_code()` to `AeronArchiveErrorCode::from_native_code`, which gives for example `UnknownRecording`.
 - Dropping an unfinished merge waits for the driver. If the driver has died, that takes up to 10.5 seconds by default.
 
 ## Errors
@@ -215,6 +286,10 @@ An error can also arrive after you stopped waiting for it. If you hold an Archiv
 now and then on its thread:
 
 - It passes late errors to the context's error handler. Without a handler it returns them.
+- Without a handler, the next request drops a late error. After `start_recording` or `extend_recording`, [look for the
+  recording](#waiting-for-a-recording) before you make any other request. `archive.do_work()` then returns the error of an
+  Archive that refuses when it sees the publication. A recording that fails later, for example because the disk is full, stops:
+  `check()` then returns `Stopped`, and `archive.do_work()` returns the error.
 - It passes recording signals, such as start and stop, to the context's signal consumer.
 - It returns an error when the connection is lost, before your next request finds out.
 
@@ -224,9 +299,12 @@ change one later, keep the `SharedHandler` that the setter returned, and change 
 
 ### When the Archive goes away
 
-After a crash, the client finds the Archive's connection gone, by default within about 10 seconds. The next call returns
-`NotConnected`, and later calls on that connection return `IllegalState`. Call `archive.do_work()` every few seconds
-on a connection that you keep: the Archive can close one that nobody reads.
+After a crash, it takes the client some 10 seconds, by default, to find the Archive's connection gone. Until then a
+request can fail with a timeout or a connection error, after waiting up to 10 seconds. Then one call returns
+`NotConnected`, and later calls on that connection return `IllegalState`. If a request times out or fails to connect, take
+the Archive as gone and follow the steps below. To look without a request, call
+`archive.check_open()?` on each pass, as you call `client.check_open()?`. It never waits, and fails with `NotConnected` from
+the same moment on. Call `archive.do_work()` every few seconds on a connection that you keep: the Archive can close one that nobody reads.
 
 1. Drop the connection, its clones and the contexts from `retain_archive_context()`.
 2. Call `client.check_open()`. If the client has closed too, [create everything
@@ -234,4 +312,6 @@ on a connection that you keep: the Archive can close one that nobody reads.
 3. Connect again. A request that timed out may have worked, so look at which recordings and replays run
    before you repeat it.
 
-The [error handling example](../ergo-aeron/examples/archive_error_handling.rs) does this.
+[When something fails](failure-recovery.md) has a table for this and every other failure. The [error handling
+example](../ergo-aeron/examples/archive_error_handling.rs) shows the errors. In a service, connect
+again [without blocking your loop](failure-recovery.md).

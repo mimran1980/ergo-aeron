@@ -1,6 +1,6 @@
 [package]
 name = "ergo-aeron-code-gen"
-version = "0.1.0+aeron.1.54.4"
+version = "0.1.1+aeron.1.54.4"
 edition = "2024"
 publish = false
 
@@ -13,13 +13,13 @@ description = "Generates fast, idiomatic Rust wrappers and bindings for the Aero
 [dependencies]
 itertools     = { workspace = true }
 log           = { workspace = true }
-prettyplease  = { workspace = true }
 proc-macro2   = { workspace = true }
 quote         = { workspace = true }
 regex         = { workspace = true }
 syn           = { workspace = true }
 
 [dev-dependencies]
+prettyplease  = { workspace = true }
 trybuild      = "1.0"
 
 [features]

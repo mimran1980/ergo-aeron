@@ -25,7 +25,8 @@ struct Receiver {
 /// Set the group tag and minimum through the context and omit `fc=` from channels.
 /// `WAIT_NS` must be nonnegative. `CAPACITY` receiver slots are reserved at setup.
 /// When all are used, unknown receivers are ignored until a slot expires.
-/// Each degradation increments counter type 20001. A full group restores the minimum.
+/// Each degradation adds one to a counter of type [`STRATEGY_COUNTER_TYPE_ID`]. A full group
+/// restores the minimum.
 pub struct BoundedTaggedFlowControl<const WAIT_NS: i64, const CAPACITY: usize = 64> {
     receivers: Box<[Receiver; CAPACITY]>,
     count: usize,

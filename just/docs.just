@@ -7,7 +7,7 @@ docs:
   cargo test  --workspace --doc
   # --workspace ignores member features, so ergo-aeron gets its own run with the docs.rs set
   cargo doc --workspace --no-deps --exclude ergo-aeron
-  cargo doc -p ergo-aeron --no-deps --features archive,media-driver --open
+  cargo doc -p ergo-aeron --no-deps --features archive,media-driver,test-loss,internals --open
 
 # docs.rs builds each crate offline with nightly rustdoc and DOCS_RS=1, which makes ergo-aeron-sys skip its C build.
 # Needs nightly with the targets in the crates' package.metadata.docs.rs (rustup +"$(cat scripts/nightly)" target add <target>)

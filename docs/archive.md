@@ -7,7 +7,8 @@ of a stream, saved to disk. It has a **recording ID**. A message keeps its **pos
 can start a replay at a position that `offer` or `header.position()` gave you. That is the end of the message, so the
 replay starts with the next one.
 
-Requests to the Archive wait for its answer. Make them on a thread that may wait, not on your trading thread.
+Requests on an `AeronArchive` wait for the Archive's answer. Make them before your loop starts, or send them [without
+waiting](failure-recovery.md#no-step-waits) through `archive.proxy()`.
 A replay is a subscription like any other, so you can poll it on the trading thread. See
 [what each call costs](archive-guide.md#what-each-call-costs).
 
@@ -58,6 +59,11 @@ Your client needs a media driver on its own host. Here it shares the driver that
 {{#include ../ergo-aeron/examples/archive_connect.rs:connect_archive}}
 ```
 
+- `connect` blocks until the Archive answers. That is fine at start-up. In the loop of a service, call
+  `context.async_connect()` once, and then `poll()` on what it returns on each pass.
+- **`async_connect` itself waits for the media driver**: some 30 ms, and up to the driver timeout if the driver is frozen.
+  For an Archive on your own host, use the request channel `aeron:ipc` and the response channel
+  `aeron:ipc?control-mode=response`. Then it does not wait.
 - The request channel is the Archive's address. The response channel is an address of your host that the Archive can
   reach. With port 0, the system chooses a free port.
 - After a [reconnect](client-guide.md#driver-failure-and-reconnecting), call `context.set_aeron(&client)?` with
@@ -71,35 +77,51 @@ These steps are the [record_and_replay example](../ergo-aeron/examples/record_an
 
 ### 1. Record
 
-Ask the Archive to record a stream, then publish on it. The `offer` helper
-[retries as shown before](client.md#publish-message).
+Ask the Archive to record a stream and add the publication. The Archive starts to record a moment later. Look for the
+recording with `poll_for_recording`, which never waits, until it is there:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/record_and_replay.rs:find_recording}}
+```
+
+Then send. The `offer` helper [retries as shown before](client.md#publish-message).
 
 ```rust,ignore
 {{#include ../ergo-aeron/examples/record_and_replay.rs:record}}
 ```
+
+This example does one thing after the other, as a tool can. **The loop of a service must not wait**, so start from the
+[state machine](archive-guide.md#waiting-for-a-recording) instead.
 
 - Start the recording first. The Archive records from the moment that it joins the stream.
 - With `AutoStop::Enabled`, the Archive stops when the first publication that it records has closed, **even if others
   still send on the stream**. For several publishers use `Disabled`, and pass the ID that `start_recording` returned
   to `stop_recording_subscription`.
 - `SourceLocation::Local` is for a publication on the Archive's own driver. For a stream from another host, use
-  `Remote`. The Archive joins that one over the network, and another receiver can be faster. So wait until the
-  [recording exists](archive-guide.md#waiting-for-a-recording) before you send.
+  `Remote`. The Archive joins that one over the network, and another receiver can be faster. If you send before you have
+  found the recording, the first messages can be missing from it.
 - **For a local UDP stream, also run a receiver.** The Archive reads the publisher's log directly then, which by default
   does not count as a subscriber. Without a receiver, `offer` returns `NotConnected`. To publish without one, add
   `ssc=true` to the publication's channel.
 
 ### 2. Wait for the Archive
 
-`offer` returns before the Archive has the message. Wait until the recording has reached the position that your last
-`offer` returned:
+`offer` returns before the Archive has the message. Check the recording until it has reached the position that your last
+`offer` returned. `check` never waits either:
 
 ```rust,ignore
 {{#include ../ergo-aeron/examples/record_and_replay.rs:recording_progress}}
 ```
 
-Save the recording ID that this returns. You need it for the replay. The message is now in the Archive's file. A power
-failure can still lose it, unless you [make each write wait for the disk](client-guide.md#resume-without-losing-messages).
+After the last `offer`:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/record_and_replay.rs:wait_until_recorded}}
+```
+
+The message is now in the Archive's file. A power failure can still lose it, unless you [make each write wait for the
+disk](client-guide.md#resume-without-losing-messages). Save the ID that `recording.recording_id()` returns. You need it
+for the replay.
 
 ### 3. Replay
 
@@ -136,7 +158,8 @@ or `AERON_ARCHIVE_MESSAGE_TIMEOUT=10s`. The Archive may still have done what you
 
 | Example | Shows |
 | --- | --- |
-| [reconnect](../ergo-aeron/examples/reconnect.rs) | A crash of the driver and the Archive, with no message lost |
+| [non_blocking_recording](../ergo-aeron/examples/non_blocking_recording.rs) | A state machine for a service with an Archive on its host: connect, record and publish in one loop. No step waits for an answer |
+| [failure_recovery](failure-recovery.md) | A service that survives every failure of the driver, the Archive and its partners, with no message lost |
 | [recording_replication](../ergo-aeron/examples/recording_replication.rs) | A copy of a recording on a second Archive |
 | [recording_throughput](../ergo-aeron/examples/recording_throughput.rs) | How fast your disk records |
 | [archive_error_handling](../ergo-aeron/examples/archive_error_handling.rs) | Errors, signals and a restarted Archive |

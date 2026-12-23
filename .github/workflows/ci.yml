@@ -59,6 +59,7 @@ jobs:
 
       - run: sudo apt-get update && sudo apt-get install -y uuid-dev libbsd-dev
       - run: just check-scripts
+      - run: git fetch --no-tags --depth=1 origin +main:refs/remotes/origin/main && just check-docs-kept
       - run: just check
       - run: cargo deny check
       - run: cargo audit --deny warnings
@@ -92,11 +93,12 @@ jobs:
         id: aeron
         run: echo "revision=$(git rev-parse HEAD:ergo-aeron-src/aeron)" >> "$GITHUB_OUTPUT"
 
+      # Not in target/: rust-cache empties that when a changed Cargo.toml gives it another key.
       - name: Cache the JDK 25 Archive
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: target/archive
-          key: archive-jdk25-${{ hashFiles('scripts/prepare-archive.sh') }}-${{ steps.aeron.outputs.revision }}
+          path: archive-jar
+          key: archive-jdk25-${{ hashFiles('scripts/prepare-archive.sh', 'docker-samples/aeron-media-driver/aeron-all.sha256') }}-${{ steps.aeron.outputs.revision }}
 
       - run: bash scripts/prepare-archive.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -104,7 +106,7 @@ jobs:
           name: test-inputs
           path: |
             Cargo.lock
-            target/archive/
+            archive-jar/
           if-no-files-found: error
           retention-days: 7
           overwrite: true
@@ -266,7 +268,7 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ steps.nightly.outputs.channel }}
-          targets: aarch64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-unknown-linux-musl
+          targets: aarch64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-unknown-linux-musl,x86_64-pc-windows-msvc
 
       - name: Install the pinned Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -291,14 +293,17 @@ jobs:
 
   prebuilt:
     name: Prebuilt (${{ matrix.target }})
-    runs-on: ${{ matrix.runner || 'macos-26' }}
+    runs-on: ${{ matrix.runner || (contains(matrix.target, 'windows') && 'windows-2022') || 'macos-26' }}
     timeout-minutes: 60
     env:
       ERGO_AERON_SYS_FROM_SOURCE: ""
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["x86_64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-gnu","aarch64-apple-darwin"]' || '["x86_64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-gnu"]') }}
+        target: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["x86_64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-gnu","aarch64-apple-darwin","x86_64-pc-windows-msvc"]' || '["x86_64-unknown-linux-gnu","x86_64-unknown-linux-musl","aarch64-unknown-linux-gnu"]') }}
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
@@ -307,6 +312,8 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
     steps:
+      # Headers are compared byte for byte with the ones a Linux job checks out
+      - run: git config --global core.autocrlf false && git config --global core.eol lf
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -329,7 +336,7 @@ jobs:
           if-no-files-found: error
           overwrite: true
       - name: Verify the staged headers and standalone client
-        if: endsWith(matrix.target, '-gnu')
+        if: endsWith(matrix.target, '-gnu') || endsWith(matrix.target, '-msvc')
         run: |
           cargo test -p ergo-aeron-sys-links-test
           cargo test -p ergo-aeron-sys --test smoke
@@ -375,6 +382,12 @@ jobs:
         env:
           ERGO_AERON_SYS_FROM_SOURCE: ""
         run: scripts/check-consumer.sh
+
+  windows:
+    # The release needs it green, like every job of a dispatched run
+    name: Windows
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/windows.yml
 
   docker-examples:
     # The release builds these before it publishes anything, so CI builds them on every push too
@@ -496,7 +509,7 @@ jobs:
         os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04", "ubuntu-24.04-arm"]' || '["ubuntu-24.04"]') }}
     timeout-minutes: 45
     env:
-      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/target/archive
+      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/archive-jar
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -541,7 +554,7 @@ jobs:
     timeout-minutes: 45
 
     env:
-      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/target/archive
+      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/archive-jar
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -620,7 +633,7 @@ jobs:
         os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-22.04", "ubuntu-22.04-arm", "macos-26"]' || '["ubuntu-22.04", "ubuntu-22.04-arm"]') }}
 
     env:
-      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/target/archive
+      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/archive-jar
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -680,7 +693,9 @@ jobs:
         run: just test-doc
       - name: ARM ownership and lifetime contracts
         if: matrix.os == 'ubuntu-22.04-arm'
-        run: cargo test -p ergo-aeron --doc
+        run: |
+          cargo test -p ergo-aeron --doc
+          cargo test -p ergo-aeron --features internals --doc ownership_contracts
       - name: Instructions against the C API
         if: runner.os == 'Linux'
         run: |
@@ -795,7 +810,7 @@ jobs:
         os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-22.04", "ubuntu-22.04-arm"]' || '["ubuntu-22.04"]') }}
 
     env:
-      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/target/archive
+      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/archive-jar
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -868,7 +883,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-22.04", "ubuntu-22.04-arm"]' || '["ubuntu-22.04"]') }}
     env:
-      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/target/archive
+      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/archive-jar
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -940,7 +955,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
-      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/target/archive
+      ERGO_AERON_TEST_JAR_DIR: ${{ github.workspace }}/archive-jar
       ERGO_AERON_SYS_C_DEBUG: "1"
 
     steps:

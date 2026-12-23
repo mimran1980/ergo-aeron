@@ -12,6 +12,12 @@ for name in C_MARCH SANITIZE C_LTO C_DEBUG LIB_DIR SOURCE_DIR NO_VENDOR; do
 done
 export ERGO_AERON_SYS_FROM_SOURCE=1 ERGO_AERON_SYS_STAGE_DIR="$stage/lib"
 export CARGO_TARGET_DIR="$stage/target" RUSTFLAGS=""
+repo=$PWD exe=""
+if [[ $target == *-windows-msvc ]]; then
+    repo=$(cygpath -m "$PWD") exe=.exe
+    # MSVC refuses paths over 260 characters, and Aeron's object files are deep in the build folder.
+    CARGO_TARGET_DIR=$(cygpath -m "${RUNNER_TEMP:-$stage}")/t
+fi
 cargo test -p ergo-aeron-sys --features archive,media-driver --target "$target" --test smoke
 
 # The glibc symbol versions a GNU binary needs must not exceed 2.17, whatever a newer host links.
@@ -28,11 +34,11 @@ check_glibc_floor() {
 
 # The programs link the staged libraries, so they carry the aeronmd object those libraries ship.
 (
-    export ERGO_AERON_SYS_LIB_DIR="$stage/lib" ERGO_AERON_SYS_SOURCE_DIR="$PWD/ergo-aeron-src/aeron"
+    export ERGO_AERON_SYS_LIB_DIR="$stage/lib" ERGO_AERON_SYS_SOURCE_DIR="$repo/ergo-aeron-src/aeron"
     cargo build --release -p ergo-aeron-driver --target "$target"
 )
 for program in aeronmd media_driver aeron-stat; do
-    cp "$stage/target/$target/release/$program" "$stage/bin/"
+    cp "$CARGO_TARGET_DIR/$target/release/$program$exe" "$stage/bin/"
 done
 
 case $target in
@@ -56,6 +62,6 @@ case $target in
         ;;
 esac
 # Each program must run on the machine that built it.
-"$stage/bin/aeronmd" -v
-"$stage/bin/media_driver" -v
-"$stage/bin/aeron-stat" --help
+"$stage/bin/aeronmd$exe" -v
+"$stage/bin/media_driver$exe" -v
+"$stage/bin/aeron-stat$exe" --help

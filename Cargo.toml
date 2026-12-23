@@ -4,6 +4,7 @@ members = [
     "ergo-aeron-sys",
     "ergo-aeron-sys-aarch64-apple-darwin",
     "ergo-aeron-sys-aarch64-unknown-linux-gnu",
+    "ergo-aeron-sys-x86_64-pc-windows-msvc",
     "ergo-aeron-sys-x86_64-unknown-linux-gnu",
     "ergo-aeron-sys-x86_64-unknown-linux-musl",
     "ergo-aeron-sys/links-test",
@@ -26,8 +27,9 @@ rust-version = "1.95.0"
 bindgen         = "=0.73.2" # the checked-in bindings depend on its exact output
 cc              = "1.0.38"  # Display for cc::Error
 cmake           = "0.1.22"  # Config::env
-ergo-aeron      = { path = "ergo-aeron", version = "=0.1.0" }
-ergo-aeron-sys  = { path = "ergo-aeron-sys", version = "=0.1.0" }
+ergo-aeron      = { path = "ergo-aeron", version = "=0.1.1" }
+ergo-aeron-src  = { path = "ergo-aeron-src", version = "=0.1.1" }
+ergo-aeron-sys  = { path = "ergo-aeron-sys", version = "=0.1.1" }
 criterion       = "0.8"
 ctrlc           = "3.5"
 hdrhistogram    = "7.6"
@@ -38,7 +40,7 @@ proc-macro2     = "1.0"
 proptest        = "1.12"
 quote           = "1.0"
 regex           = "1.13"
-ergo-aeron-code-gen = { path = "code-gen" } # unpublished (ADR 0002): a path-only dev-dependency is dropped from the package
+ergo-aeron-code-gen = { path = "code-gen" } # unpublished
 serial_test     = { version = "4.0", features = ["file_locks"] }
 syn             = { version = "3.0", features = ["full"] }
 

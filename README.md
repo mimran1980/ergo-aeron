@@ -9,6 +9,8 @@ ergo-aeron sends messages between threads, programs and hosts, through shared me
 the C code of [Aeron](https://github.com/real-logic/aeron): its client, its Archive client and its media driver.
 This release contains Aeron 1.54.4.
 
+**[Read the book](https://mimran1980.github.io/ergo-aeron/)** for guides, examples and tuning · [API reference](https://docs.rs/ergo-aeron/) · [Examples](https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/README.md)
+
 You need these words to start:
 
 - A **publication** sends messages. A **subscription** receives them.
@@ -29,8 +31,8 @@ If rusteron works for you and building with CMake and Java is no trouble, you ca
 
 ## Install
 
-You need Rust 1.95 or later, on Apple silicon, x86-64 Linux or ARM64 Linux. Cargo downloads Aeron already compiled, so
-you need no CMake, C compiler or Java. For a first try, enable the media driver as well:
+You need Rust 1.95 or later, on Apple silicon, x86-64 Linux, ARM64 Linux or x86-64 Windows. Cargo downloads Aeron
+already compiled, so you need no CMake, C compiler or Java. For a first try, enable the media driver as well:
 
 ```toml
 [dependencies]
@@ -54,6 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let driver = EmbeddedDriver::launch()?;
     let client = Aeron::connect_dir(driver.dir())?;
 
+    // These two wait for the driver's answer. That is fine here, before the loop
     let timeout = Duration::from_secs(5);
     let subscription = client.add_subscription(c"aeron:ipc", 1001, timeout)?;
     let publication = client.add_publication(c"aeron:ipc", 1001, timeout)?;
@@ -86,6 +89,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+- `connect_dir`, `add_subscription` and `add_publication` block until the driver answers. Call them at start-up, before
+  your loop.
 - `offer` and `poll_fragments` never wait. Call them in a loop.
 - `idle` is an **idle strategy**: it decides how the loop waits. This one waits a little longer each time. On a dedicated
   core, use `BusySpinIdleStrategy`, which never sleeps.
@@ -138,7 +143,7 @@ next to nothing for it.
 
 1. Run the driver as [its own program](https://mimran1980.github.io/ergo-aeron/docs/media-driver.html#the-aeronmd-and-media_driver-programs),
    so that it survives a restart of your application.
-2. Decide what your program does when [the driver stops](https://mimran1980.github.io/ergo-aeron/docs/client-guide.html#driver-failure-and-reconnecting).
+2. Decide what your program does when [the driver stops](https://mimran1980.github.io/ergo-aeron/docs/failure-recovery.html).
    The client closes, and your program must connect again or end.
 3. If you may not lose a message, record the stream and follow the
    [rules to resume](https://mimran1980.github.io/ergo-aeron/docs/client-guide.html#resume-without-losing-messages).
@@ -157,6 +162,7 @@ next to nothing for it.
 | `client` (default) | Publications, subscriptions, counters and channels |
 | `archive` | Recording, replay, replication and persistent subscriptions |
 | `media-driver` | A media driver inside your program, and Rust extensions for it |
+| `internals` | Methods for C functions that Aeron keeps to itself, such as those for sockets, files, URI parsing and threads. Aeron can change them in any version. If the compiler cannot find a method that the [API documentation](https://docs.rs/ergo-aeron) has, enable this |
 | `vendored` | Aeron compiled from its source, which is in the crate |
 | `test-loss` | Packet loss that you control, for tests. Needs a C compiler |
 | `strict-lifecycle` | For tests: a panic when you forget an explicit close |

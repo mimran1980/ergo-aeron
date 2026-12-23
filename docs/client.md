@@ -64,7 +64,7 @@ returns an error at once. Retry while `is_retryable()` is true, until a deadline
 | `AdminAction` | Yes | Aeron was moving to the next part of its log. |
 | `MessageTooLong(lengths)` | No | Split the message. `lengths.max_length()` is the limit. |
 | `TooManyParts` | No | `offer_parts` takes up to 64 parts. |
-| `Closed` | No | The publication is closed. If `client.check_open()` fails too, [connect again](client-guide.md#driver-failure-and-reconnecting). |
+| `Closed` | No | The publication is closed. If `client.check_open()` fails too, [connect again](failure-recovery.md). |
 | `MaxPositionExceeded` | No | The stream has reached its last position. Close every publication on it, then add a new one. |
 | `Error(cause)` | No | Another failure. `cause` names it. |
 
@@ -102,10 +102,10 @@ atomic add that lets threads share a publication.
 Use `offer` and `try_claim` on a hot path. They are cleaner, the compiler makes you handle each refusal, and a
 successful call costs no more. In instructions, for a release build with 32-byte messages on Aeron 1.54.4:
 
-- `offer`: 144 against 145 for the C call on arm64, and 140 against 141 on x86-64.
-- `try_claim` with `commit`, exclusive: 95 against 105 on arm64, and 106 against 114 on x86-64.
+- `offer`: 144 for both on arm64 and on x86-64.
+- `try_claim` with `commit`, exclusive: 80 against 90 for the C calls on arm64, and 101 against 109 on x86-64.
 
-Only a refused call costs more, about 20 instructions, to turn it into an error that names the reason.
+Only a refused call costs more, 14 to 19 instructions, to turn it into an error that names the reason.
 `offer_raw(message)` makes Aeron's C call and nothing else, so it pays only in a loop that is refused most of the
 time. It returns the new position or a negative code, and it does not tell "too long" apart from other failures.
 For claims, keep `try_claim`: `try_claim_raw` is slower on success.

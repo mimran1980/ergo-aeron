@@ -97,8 +97,9 @@ mod media {
     /// Starts an embedded driver and a client in a fresh directory, sends `message` over
     /// `aeron:ipc` and returns what the subscription received.
     pub(super) fn roundtrip(message: &[u8]) -> Result<Vec<u8>, String> {
-        let dir = std::env::temp_dir().join(format!("ergo-aeron-sys-smoke-{}", std::process::id()));
-        let dir = CString::new(dir.to_string_lossy().into_owned()).map_err(|e| e.to_string())?;
+        // A relative name is ASCII wherever the checkout is. C on Windows does not read UTF-8
+        std::env::set_current_dir(env!("CARGO_TARGET_TMPDIR")).map_err(|e| e.to_string())?;
+        let dir = CString::new(format!("ergo-aeron-sys-smoke-{}", std::process::id())).map_err(|e| e.to_string())?;
         let channel = c"aeron:ipc";
         let deadline = Instant::now() + Duration::from_secs(10);
 

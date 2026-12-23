@@ -1,6 +1,6 @@
 [package]
 name = "ergo-aeron-driver"
-version = "0.1.0+aeron.1.54.4"
+version = "0.1.1+aeron.1.54.4"
 authors.workspace = true
 edition = "2024"
 rust-version.workspace = true
@@ -23,6 +23,7 @@ targets = [
     "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
     "x86_64-unknown-linux-musl",
+    "x86_64-pc-windows-msvc",
 ]
 
 # `cargo binstall ergo-aeron-driver` downloads the archive that the Release workflow attaches to

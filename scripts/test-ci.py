@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -22,6 +23,17 @@ class Checks(unittest.TestCase):
                                 capture_output=True, text=True,
                                 env={**os.environ, "PATH": f"{self.root}:{os.environ['PATH']}", **env})
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+
+    def rules(self, rule, files, bad, *args):
+        """Run one rule of check-rules.py on a tree with these files, and demand `bad` in its message."""
+        for name, text in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        cmd = [sys.executable, "-I", SCRIPTS / "check-rules.py", rule, *args, "--root", self.root]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1 if bad else 0, result.stderr)
+        self.assertIn(bad or "", result.stderr)
 
     def test_filter(self):
         suite = 'echo "test result: ok. $COUNT passed; 0 failed;"; exit "$STATUS"'
@@ -69,6 +81,134 @@ echo "test result: ok. 1 passed; 0 failed;"
         page.write_text(page.read_text().replace(":ipc_hello", ":missing"))
         with self.assertRaisesRegex(SystemExit, "missing"):
             sources(self.root)
+
+
+    def test_compat_table(self):
+        samples = SCRIPTS.parent / "docker-samples"
+        cases = subprocess.run(["/bin/bash", samples / "compat/run.sh", "--list"], check=True, capture_output=True,
+                               text=True).stdout.split()
+        rows = "".join(line for line in (samples / "README.md").read_text().splitlines() if line.startswith("|"))
+        self.assertEqual(re.findall(r"`(\w+-(?:vendored|libdir))`", rows), cases)
+
+    def test_guard_rule(self):
+        self.rules("guards", {"ergo-aeron/src/client/new.rs": "// AtomicBool in a comment\nfn offer() {}\n"}, None)
+        self.rules("guards", {"ergo-aeron/src/client/new.rs": "#[cfg(test)]\nmod tests {\n    static N: AtomicU32 = X;\n}\n"}, None)
+        for field in ("frozen: AtomicBool,", "busy: Cell<u8>,", "pub(crate) owner: RefCell<Option<u64>>,",
+                      "state: std::sync::atomic::AtomicU8,", "static BUSY: AtomicU8 = AtomicU8::new(0);",
+                      "in_callback: std::sync::Mutex<bool>,", "owner: RwLock<Option<u64>>,", "seen: OnceLock<u64>,"):
+            self.rules("guards", {"ergo-aeron/src/client/new.rs": f"struct Context {{\n    {field}\n}}\n"}, "client/new.rs")
+
+    def test_name_rule(self):
+        source = "code-gen/src/generator.rs"
+        tests = '#[cfg(test)]\nmod tests {\n    const NAME: &str = "aeron_errmsg";\n}\n'
+        prefix = 'fn a() {\n    // "aeron_errmsg"\n    name.starts_with("aeron_async_")\n}\n'
+        self.rules("names", {source: tests + prefix, "code-gen/src/c_facts.rs": '("aeron_errmsg", &[]),\n'}, None)
+        for line in ['if method.fn_name == "aeron_errmsg" {', 'method.fn_name == "aeron_image_constants"',
+                     'self.type_name != "aeron_archive_t"', 'matches!(name, "get_dir" | "set_dir")',
+                     'if method.struct_method_name == "errmsg" { return; }',
+                     'matches!(&*method.struct_method_name, "poll" | "errmsg")']:
+            self.rules("names", {source: tests + f"fn a() {{\n    {line}\n}}\n"}, "generator.rs:6: do not treat ")
+        # Any comparison with the name of a method that ergo-aeron has
+        wrappers = {"ergo-aeron/src/generated/aeron.rs": "    pub fn position(&self) -> i64 {\n"}
+        for line in ['"position" => format_ident!("current_position"),', '"limit" | "position" if owned => {',
+                     'if name == "position" {', 'if ["position", "limit"].contains(&name) {',
+                     'matches!(name, "limit" | "position")']:
+            self.rules("names", {source: f"{line}\n", **wrappers}, "generator.rs:1: do not treat position")
+        for line in ['"limit" => format_ident!("position"),', 'if arg.name == "position" {', 'let first = "position";']:
+            self.rules("names", {source: f"{line}\n", **wrappers}, None)
+        # What every type of a kind has, and a module of the generator
+        self.rules("names", {source: 'fn a() {\n    method.struct_method_name == "poll"\n}\n'}, None)
+        self.rules("names", {source: "", "code-gen/src/generator/safety_tests.rs": 'const A: &str = "aeron_errmsg";\n',
+                             "code-gen/src/generator/docs.rs": 'const A: &str = "aeron_errmsg";\n'}, "generator/docs.rs:1:")
+
+    def test_ci_rule(self):
+        workflow = ".github/workflows/ci.yml"
+        self.rules("ci", {workflow: f"runs-on: macos-26\n- uses: a/b@{'0' * 40} # v1\n- uses: ./local\n"}, None)
+        for line, bad in [("runs-on: macos-latest", "runner's version"), ("- run: ./gradlew jar", "published jar"),
+                          ("- uses: a/b@v4", "full commit")]:
+            self.rules("ci", {workflow: line + "\n"}, bad)
+
+    def test_blocking_rule(self):
+        example, page, docs = "ergo-aeron/examples/new.rs", "docs/new.md", "ergo-aeron/src/client/mod.rs"
+        library = """impl AeronAsyncAddPublication {
+    #[doc = " Blocks the thread until the operation finishes. In a loop, call [`Self::poll`] on each pass."]
+    #[inline]
+    pub fn poll_blocking(&self, timeout: Duration) -> Result<AeronPublication, AeronCError> {}
+    pub fn poll(&self) -> Result<Option<AeronPublication>, AeronCError> {}
+}
+impl AeronArchive {
+    /// Blocks the thread until the Archive answers.
+    pub fn list_fn<F: FnMut(&Recording)>(
+        &self,
+        f: F,
+    ) -> Result<i32, AeronCError> {}
+}
+impl Aeron {
+    /// Blocks the thread while no media driver runs.
+    pub fn new(context: &AeronContext) -> Result<Self, AeronCError> {}
+}
+/// For tests: blocks until the Archive records.
+pub fn wait_for_recording(archive: &AeronArchive) {}
+"""
+        good = """fn main() -> Result<()> {
+    // loop { adding.poll_blocking(TIMEOUT) }
+    let publication = adding.poll_blocking(TIMEOUT)?;
+    std::thread::sleep(SETTLE);
+    let client = Aeron::new(&context)?;
+    while !publication.is_connected() {
+        archive.proxy().list_fn(1);
+        proxy.list_fn("poll_blocking(");
+        archive
+            .proxy()
+            .list_fn(id);
+        let level = Level::new(&settings);
+        sleep(Duration::from_millis(1)).await;
+        let path = folder.join("prices");
+        for _ in 0..2 { idle.idle(0); }
+    }
+    archive.list_fn(|_| {})?;
+    loop {
+        let client = Aeron::new(&context)?; // blocks: a driver runs
+    }
+}
+"""
+        self.rules("blocking", {docs: library, example: good, "ergo-aeron/tests/new.rs": "wait_for_recording(&archive);\n",
+                                page: "In tests, call `wait_for_recording`.\n```rust\nlet p = adding.poll_blocking(T)?;\n```\n"},
+                   None)
+        for line in ("let result = adding.poll_blocking(TIMEOUT)?;", "std::thread::sleep(Duration::from_millis(500));",
+                     "archive\n        .list_fn(|_| {})?;", "let client = Aeron::new(&context)?;",
+                     "let client = Aeron::new(&context)?; // blocks:", "std::thread::park_timeout(Duration::from_millis(1));",
+                     "worker.join().unwrap();", "let price = prices.recv()?;", "ready.wait_timeout(guard, T);"):
+            for shape in ("fn main() {{\n    loop {{\n    {}\n    }}\n}}\n",
+                          "fn main() {{\n    'a: while let Some(x) = next() {{\n    if x {{\n    {}\n    }}\n    }}\n}}\n",
+                          "fn main() {{\n    for i in 0..3 {{\n    {}\n    }}\n}}\n",
+                          "impl State {{\n    fn step(&mut self) {{\n    {}\n    }}\n}}\n",
+                          # The loop calls a function, and that calls the one that waits
+                          "fn main() {{\n    loop {{\n    pass();\n    }}\n}}\nfn pass() {{\n    start();\n}}\n"
+                          "fn start() {{\n    {}\n}}\n"):
+                self.rules("blocking", {example: shape.format(line)}, "ergo-aeron/examples/new.rs:")
+        self.rules("blocking", {example: "fn main() {\n    while adding.poll_blocking(T).is_err() {}\n}\n"}, "new.rs:2")
+        self.rules("blocking", {example: "let r = wait_for_recording(&archive);\n"}, "for tests only")
+        self.rules("blocking", {example: "", page: "```rust\nloop {\n    adding.poll_blocking(T)?;\n}\n```\n"}, "docs/new.md:3")
+        self.rules("blocking", {page: "Call `wait_for_recording`.\n"}, "docs/new.md:1")
+
+    def test_docs_rule(self):
+        def git(*args):
+            subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@localhost", *args], check=True,
+                           capture_output=True)
+
+        page = "Set `isolcpus=2-5` and AERON_DIR, see https://aeron.io/docs/.\n"
+        (self.root / "docs").mkdir()
+        (self.root / "docs/tuning.md").write_text(page)
+        (self.root / "README.md").write_text("## Thanks\n")
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-q", "-m", "x")
+        self.rules("docs", {"docs/tuning.md": "Moved.\n", "docs/other.md": page}, None, "HEAD")
+        self.rules("docs", {"docs/other.md": "Shorter.\n"}, "setting: isolcpus", "HEAD")
+        self.rules("docs", {"docs/other.md": page, "README.md": "Shorter.\n"}, "README section: Thanks", "HEAD")
+        self.rules("docs", {"scripts/docs-dropped.txt": "README section: Thanks | moved to the book | owner, 2026-12-23\n"},
+                   None, "HEAD")
 
 
 if __name__ == "__main__":

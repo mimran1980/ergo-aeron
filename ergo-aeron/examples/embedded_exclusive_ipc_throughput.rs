@@ -54,18 +54,18 @@ fn client(dir: &str) -> Result<Aeron, AeronCError> {
 
 fn publish(running: &AtomicBool, dir: &str) -> Result<(), Box<dyn Error>> {
     let client = client(dir)?;
+    // Blocks until the driver answers. That is fine at start-up, before the loop
     let publication = client
         .async_add_exclusive_publication(AERON_IPC_STREAM, STREAM_ID)?
         .poll_blocking(Duration::from_secs(5))?;
-    // Offers before the subscriber joins would count as back pressure. Check every 10 ms, up
-    // to 500 times
-    let mut checks = 0;
+    // Offers before the subscriber joins would count as back pressure
+    let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
     while !publication.is_connected() {
-        checks += 1;
-        if checks > 500 {
+        if start.elapsed() > Duration::from_secs(5) {
             return Err("no subscriber joined the publication within 5 seconds".into());
         }
-        thread::sleep(Duration::from_millis(10));
+        idle.idle(0);
     }
 
     let buffer = [0u8; MESSAGE_LENGTH];

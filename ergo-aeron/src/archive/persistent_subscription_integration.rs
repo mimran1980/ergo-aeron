@@ -48,7 +48,7 @@ mod tests {
     #[serial]
     fn test_end_to_end_persistent_subscription() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -201,7 +201,7 @@ mod tests {
     #[serial]
     fn test_persistent_subscription_high_throughput() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -447,7 +447,7 @@ mod tests {
     #[serial]
     fn test_persistent_subscription_multiple_streams() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -553,7 +553,7 @@ mod tests {
     #[serial]
     fn test_persistent_subscription_error_recovery() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -619,7 +619,7 @@ mod tests {
     #[serial]
     fn test_truncate_and_purge_recording() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
@@ -813,7 +813,7 @@ mod tests {
         received: Received,
         mut poll: impl FnMut(&mut AeronArchivePersistentSubscription) -> Result<WorkCount, AeronCError>,
     ) -> Result<(), Box<dyn Error>> {
-        ergo_aeron_code_gen::test_logger::init(log::LevelFilter::Info);
+        crate::test_logger::init(log::LevelFilter::Info);
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
         let (aeron_archive, archive_context, _media, _eh) = start_aeron_archive_with_config(name, port)?;

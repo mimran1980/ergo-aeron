@@ -73,7 +73,7 @@ impl InterceptorStateFactory for GilbertElliottLoss {
 }
 impl OutgoingInterceptor for GilbertElliottLoss {
     #[inline]
-    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> i32 {
+    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> SendResult<'a> {
         if self.should_drop() {
             packet.drop_as_sent()
         } else {
@@ -106,12 +106,12 @@ impl<L: InterceptorStateFactory> InterceptorStateFactory for DestinationLoss<L> 
 impl<L: OutgoingInterceptor> OutgoingInterceptor for DestinationLoss<L> {
     const NOTIFICATIONS: bool = L::NOTIFICATIONS;
 
-    fn on_notification(&mut self, notification: InterceptorNotification<'_>) -> i32 {
-        self.loss.on_notification(notification)
+    fn on_notification(&mut self, notification: InterceptorNotification<'_>) {
+        self.loss.on_notification(notification);
     }
 
     #[inline]
-    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> i32 {
+    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> SendResult<'a> {
         let matches = match (self.destination, packet.address().to_socket_addr()) {
             (SocketAddr::V4(expected), Some(SocketAddr::V4(actual))) => expected == actual,
             (SocketAddr::V6(expected), Some(SocketAddr::V6(actual))) => {

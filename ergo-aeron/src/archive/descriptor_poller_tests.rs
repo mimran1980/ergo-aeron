@@ -8,11 +8,8 @@ macro_rules! descriptor_poller_contract {
     ($test:ident, $wrapper:ident, $native:ident, $create:ident, $close:ident, $descriptor:ident) => {
         #[test]
         fn $test() {
-            let directory = std::env::temp_dir().join(format!(
-                "ergo-aeron-descriptor-{}-{}",
-                std::process::id(),
-                Aeron::nano_clock()
-            ));
+            let directory =
+                std::env::temp_dir().join(format!("ergo-aeron-{}-{}", stringify!($test), std::process::id()));
             let driver = EmbeddedDriver::launch_with(|context| {
                 context
                     .set_dir(&directory.to_string_lossy().into_c_string())

@@ -188,18 +188,22 @@ check "check: names the tag" 1 "$(grep -c "tag v$version already exists" "$work/
 
 sha=0123456789abcdef0123456789abcdef01234567
 
-# Run the GitHub release step with four local archives and record the writes in order.
+# Run the GitHub release step with five local archives and record the writes in order.
 cat >"$work/bin/gh" <<'EOF2'
 #!/usr/bin/env bash
 case "$1 $2" in
   api*) [[ -n $FAKE_TAG ]] || exit 1; echo "$FAKE_TAG" ;;
   "release view")
     [[ -n $FAKE_DRAFT ]] || exit 1
-    printf '{"isDraft":%s,"targetCommitish":"%s"}\n' "$FAKE_DRAFT" "$FAKE_TARGET" ;;
+    printf '{"isDraft":%s,"targetCommitish":"%s","assets":%s}\n' "$FAKE_DRAFT" "$FAKE_TARGET" "$FAKE_ASSETS" ;;
   "release create") echo "$2 $3 $4 $5" >>"$FAKE_GH_LOG" ;;
   "release upload")
-    [[ $# == 8 && $8 == --clobber ]] || exit 2
-    echo "upload $3" >>"$FAKE_GH_LOG"
+    line="upload $3"
+    for file in "${@:4}"; do
+      file=${file%.tar.gz}
+      line+=" ${file##*-}"
+    done
+    echo "$line" >>"$FAKE_GH_LOG"
     exit "$FAKE_UPLOAD_STATUS" ;;
   "release edit") echo "$2 $3 $4" >>"$FAKE_GH_LOG" ;;
   *) exit 2 ;;
@@ -207,13 +211,21 @@ esac
 EOF2
 chmod +x "$work/bin/gh"
 mkdir "$work/check/driver-archives"
-touch "$work/check/driver-archives/ergo-aeron-driver-$version-"{a,b,c,d}.tar.gz
+for target in a b c d e; do
+  echo "$target" >"$work/check/driver-archives/ergo-aeron-driver-$version-$target.tar.gz"
+done
+asset() { # asset TARGET CONTENT [STATE] -> the JSON that GitHub lists for a published archive
+  local digest
+  digest=$(echo "$2" | shasum -a 256 | cut -d' ' -f1)
+  printf '{"name":"ergo-aeron-driver-%s-%s.tar.gz","digest":"sha256:%s","state":"%s"}' \
+    "$version" "$1" "$digest" "${3:-uploaded}"
+}
 github_release() {
   status=0
   : >"$work/gh.log"
   (cd "$work/check" && env PATH="$work/bin:$PATH" VERSION="$version" SHA="$sha" GH_REPO=owner/repo \
     RUNNER_TEMP="$work" FAKE_GH_LOG="$work/gh.log" FAKE_DRAFT="$1" FAKE_TARGET="$2" \
-    FAKE_UPLOAD_STATUS="${3:-0}" FAKE_TAG="${4:-}" \
+    FAKE_UPLOAD_STATUS="${3:-0}" FAKE_TAG="${4:-}" FAKE_ASSETS="${5:-[]}" \
     "$here/release-github.sh") >"$work/out" 2>&1 || status=$?
 }
 github_release "" ""
@@ -224,17 +236,31 @@ check "release: reject a conflicting tag" 1 "$status"
 check "release: leave a conflicting tag untouched" "" "$(cat "$work/gh.log")"
 github_release true "$sha"
 check "draft: resume succeeds" 0 "$status"
-check "draft: publish after upload" "upload v$version
+check "draft: publish after upload" "upload v$version a b c d e clobber
 edit v$version --draft=false" "$(cat "$work/gh.log")"
 github_release true main
 check "draft: reject another target" 1 "$status"
 check "draft: leave another target untouched" "" "$(cat "$work/gh.log")"
 github_release true "$sha" 1
 check "draft: upload failure stops release" 1 "$status"
-check "draft: failed upload leaves draft" "upload v$version" "$(cat "$work/gh.log")"
-github_release false main
+check "draft: failed upload leaves draft" "upload v$version a b c d e clobber" "$(cat "$work/gh.log")"
+all=$(asset a a),$(asset b b),$(asset c c),$(asset d d),$(asset e e)
+github_release false main 0 "" "[$all]"
+check "published: complete release succeeds" 0 "$status"
+check "published: keep every archive" "" "$(cat "$work/gh.log")"
+github_release false main 0 "" "[$(asset a a),$(asset b b)]"
 check "published: resume succeeds" 0 "$status"
-check "published: only replace archives" "upload v$version" "$(cat "$work/gh.log")"
+check "published: upload only missing archives, and replace none" "upload v$version c d e" "$(cat "$work/gh.log")"
+github_release false main 0 "" "[$(asset a a),$(asset b b),$(asset c c starter)]"
+check "published: an unfinished upload fails" 1 "$status"
+check "published: leave it and upload the missing ones" "upload v$version d e" "$(cat "$work/gh.log")"
+check "published: name the unfinished upload" 1 "$(grep -c "::error::unfinished uploads: .*-c.tar.gz" "$work/out")"
+github_release false main 0 "" "[$(asset a other),$(asset b b),$(asset c c)]"
+check "published: another archive under the same name fails" 1 "$status"
+check "published: keep it and upload the missing ones" "upload v$version d e" "$(cat "$work/gh.log")"
+check "published: name the archive that differs" 1 "$(grep -c "::error::.*-a.tar.gz" "$work/out")"
+github_release false main 1 "" "[$(asset a a)]"
+check "published: upload failure stops release" 1 "$status"
 
 binary=ergo-aeron-sys-x86_64-unknown-linux-gnu
 published_index="{\"name\":\"demo-crate\",\"vers\":\"$version\",\"deps\":[],\"yanked\":false}"

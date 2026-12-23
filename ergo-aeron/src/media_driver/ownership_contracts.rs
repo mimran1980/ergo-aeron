@@ -40,7 +40,7 @@ fn a_manual_driver_stays_on_its_thread() {}
 
 /// The driver owns its agents.
 ///
-/// ```compile_fail,E0603
+/// ```compile_fail,E0432
 /// use ergo_aeron::AeronDriverConductor;
 /// ```
 fn driver_conductor_is_private() {}

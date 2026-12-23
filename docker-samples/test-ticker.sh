@@ -13,18 +13,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
-shared=(-e AERON_DIR=/dev/shm/Aeron_Test -e 'AERON_ARCHIVE_CONTROL_CHANNEL=aeron:udp?endpoint=localhost:8010')
+shared=(-e AERON_DIR=/dev/shm/Aeron_Test)
 # A 64-byte frame leaves 32 bytes for data, so each price needs two fragments.
 id=$(docker run -d --name "$driver" --ipc=shareable --shm-size=1g "${shared[@]}" \
     -e AERON_IPC_MTU_LENGTH=64 -e AERON_THREADING_MODE=SHARED -e AERON_ARCHIVE_THREADING_MODE=SHARED \
-    -e AERON_ARCHIVE_DIR=/archive -e 'AERON_ARCHIVE_REPLICATION_CHANNEL=aeron:udp?endpoint=localhost:0' \
+    -e AERON_ARCHIVE_DIR=/archive -e 'AERON_ARCHIVE_CONTROL_CHANNEL=aeron:udp?endpoint=localhost:8010' \
+    -e 'AERON_ARCHIVE_REPLICATION_CHANNEL=aeron:udp?endpoint=localhost:0' \
     aeron-media-driver)
 created+=("$id")
 
 for role in writer reader; do
     id=$(docker create --name "$driver-$role" --ipc="container:$driver" --network="container:$driver" \
-        "${shared[@]}" -e 'AERON_ARCHIVE_CONTROL_RESPONSE_CHANNEL=aeron:udp?endpoint=localhost:0' \
-        ticker-example "ticker_$role" --check)
+        "${shared[@]}" ticker-example "ticker_$role" --check)
     created+=("$id")
     timeout -k 10s 60s docker start -a "$id"
 done

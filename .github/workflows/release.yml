@@ -108,7 +108,15 @@ jobs:
             runner: ubuntu-24.04
           - target: aarch64-apple-darwin
             runner: macos-26
+          # The oldest supported Visual Studio: a linker reads objects from its own or an older version
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2022
+    defaults:
+      run:
+        shell: bash
     steps:
+      # Headers are compared byte for byte with the ones a Linux job checks out
+      - run: git config --global core.autocrlf false && git config --global core.eol lf
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.verify.outputs.sha }}
@@ -119,7 +127,7 @@ jobs:
       - name: Attest each static library
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
         with:
-          subject-path: ergo-aeron-sys-${{ matrix.target }}/lib/*.a
+          subject-path: ergo-aeron-sys-${{ matrix.target }}/lib/*
       - name: Archive the driver programs
         env:
           VERSION: ${{ needs.verify.outputs.version }}
@@ -173,7 +181,7 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y libbsd-dev uuid-dev
 
-      - name: Download all four library and header trees
+      - name: Download all five library and header trees
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           pattern: ergo-aeron-sys-*

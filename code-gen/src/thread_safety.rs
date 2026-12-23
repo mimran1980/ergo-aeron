@@ -53,9 +53,7 @@ pub fn handle_is_shared(name: &str) -> bool {
 
 /// A terminal native poll lets the conductor reclaim this allocation.
 pub fn handle_is_consumed_by_poll(name: &str) -> bool {
-    name.starts_with("aeron_async_")
-        || name == "aeron_client_registering_resource_t"
-        || name == "aeron_archive_async_connect_t"
+    crate::c_facts::family::is_async_request(name) || name == "aeron_client_registering_resource_t"
 }
 
 /// A context returned by an archive is a borrow, never an independent owner.

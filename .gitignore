@@ -12,6 +12,7 @@ Cargo.lock
 .DS_Store
 .env
 /.ergo-aeron-jars.lock
+/archive-jar/
 
 # Native test crash dumps
 core

@@ -19,40 +19,51 @@ The main difference is how you get Aeron's C libraries:
   start to differ in something you need.
 - **Move to ergo-aeron** if you want a build without CMake or Java, or you are starting a new project.
 
-The rest of this page lists what changes when you move from rusteron 0.3.8.
+The rest of this page takes you from rusteron 0.3.8 to ergo-aeron in four steps:
+
+1. [Change the dependencies](#1-change-the-dependencies).
+2. [Fix what the compiler shows you](#2-fix-what-the-compiler-shows-you).
+3. [Look for what the compiler does not show you](#3-look-for-what-the-compiler-does-not-show-you).
+4. [Take the waits out of your loop](#4-take-the-waits-out-of-your-loop), and test a failure.
 
 You can move one program at a time. Programs on both libraries can share a media driver and an Archive. We sent
 messages both ways over IPC and UDP, and each library replayed a recording that the other had made.
 
-## Changes the compiler will not show you
+## 1. Change the dependencies
 
-These still compile, and then do something else. Look for each one before you run the program.
+Replace all the rusteron crates together. One `ergo-aeron` then gives the client, the Archive client and the driver
+the same Rust types:
 
-| What you had | What happens now | What to do |
-| --- | --- | --- |
-| `error.kind() == GenericError` or `PublicationError` | **Never matches a failed call.** `kind()` now names the cause, for example `Native(22)` for `EINVAL` | Search for both names. The compiler warns about them in plain code, but not in text. Match the cause. For a message that is too long, match `AeronOfferError::MessageTooLong`. A test that makes the error itself passes either way, so test a call that really fails |
-| No error handler, so a lost driver ended the process | **The client closes and the process goes on.** A receive loop without a check or a time limit then polls nothing for ever | Call `client.check_open()` in a receive loop that runs for ever, or `context.exit_on_error()?` before you create the client. The second prints the same line and exits with the same status as before |
-| A log search or an alert for `Aeron error -1: GenericError` | It finds nothing. The number and the name are now those of the cause, such as `Aeron error 1000: ClientErrorDriverTimeout` | Search for the new text. In code, compare `kind()` and not text |
-| `error == other_error`, or a comparison with an error that you made yourself | The cause must be equal too, not only the code | Compare `kind()` or `code` |
-| `context.get_error_handler().is_some()`, to see if you set a handler | Always true, because ergo-aeron records errors itself | Test that your handler runs |
-| An error from a context setter that you called too late | No error, and perhaps no effect | Set everything before `Aeron::new` or `AeronDriver::new` |
-| A replay from `AeronArchiveReplayParams::builder()` with no length | It ends at what is recorded now. In rusteron it went on with the live recording. An empty recording is an error | Add `.limit(ReplayLimit::FollowLive)` to follow. See [replay limits](archive-guide.md#replay-limits) |
-| A test that records a UDP publication without a receiver, on the test Archive | The publication is not connected, as in production | Add `ssc=true` to its channel |
-| The result of a persistent subscription poll, used as a number of messages | It also counts other steps | Count in the closure |
-| A blocking `add_publication` or `add_subscription` | One timeout covers everything, and a timeout of zero sends nothing. It tries again only when Aeron's command buffer is full, and returns any other error at once | Check that your timeout is long enough for the whole call |
-| Aeron's C code compiled for the CPU of the build machine, with `-march=native` | The C code is compiled for the oldest CPU of the architecture, such as `x86-64`, so that it runs on every host | For the old behaviour, enable `vendored` and set `ERGO_AERON_SYS_C_MARCH=native`. For other hosts, name [the oldest CPU that you deploy on](cross-language-lto.md#cpu-target) |
-| A debug build with unoptimised C code | The C code is optimised in debug builds too, so the timing between your program and the driver changes | See the next row. For unoptimised C code, set `ERGO_AERON_SYS_C_DEBUG=1` |
-| A `SystemTime` compared with a timestamp from the driver | The driver's clock can be a tick behind `SystemTime`. The driver now starts faster, so its start time can be earlier than a time that you read just before | Read your time with `Aeron::epoch_clock()`, which is the same clock |
-| A persistent subscription with another client than its archive context | It was an error. Now it puts its own client on that context | Give each one an archive context of its own, with `PersistentSubscriptionBuilder::new_with_aeron` |
-| `build_into` or `get_counter_label_into` with a string that is too small | It was an error, or cut the text. Now the string grows, which allocates | Reserve enough before a busy loop |
-| A lint rule or a script that names `rusteron_client` or another old crate | It matches nothing, and passes | Search your `clippy.toml`, scripts and CI for the old names |
+```toml
+[dependencies]
+ergo-aeron = { version = "0.1", features = ["archive", "media-driver"] }
+```
 
-Compiling the C code for the CPU changed little: about 3 ns for a call at most, in [our
-measurements](../BENCHMARKS.md#c-code-for-any-cpu-or-for-yours) on one x86-64 and one Arm CPU.
+| In rusteron | In ergo-aeron |
+| --- | --- |
+| `rusteron-client` | `ergo-aeron`, imported as `ergo_aeron` |
+| `rusteron-archive` | `ergo-aeron` with the `archive` feature |
+| `rusteron-media-driver` | `ergo-aeron` with the `media-driver` feature |
+| The `media_driver` program of `rusteron-media-driver` | [`ergo-aeron-driver`](media-driver.md#the-aeronmd-and-media_driver-programs). It now takes `-v`, `-Dname=value` and properties files |
+| Features `static`, `precompile`, `precompile-rustls`, `native-tls`, `rustls-tls` | Remove them. Prebuilt static libraries are the default, and Aeron is never linked dynamically |
+| Features `backtrace`, `extra-logging`, `log-c-bindings`, `strict-lifecycle` | The same names |
+| Feature `build-from-source`, or `RUSTERON_BUILD_FROM_SOURCE` | Feature `vendored`, or `ERGO_AERON_SYS_FROM_SOURCE=1` |
+| `RUSTERON_C_MARCH` | `ERGO_AERON_SYS_C_MARCH`. It also selects a source build |
+| `RUSTERON_C_LTO` | `ERGO_AERON_SYS_C_LTO`, `full` or `thin` |
+| `RUSTERON_CLANG` | `CC`. It names the clang for cross-language LTO, and other C code in your build uses it too |
+| Feature `sanitize-address`, or `RUSTERON_SANITIZE` | `ERGO_AERON_SYS_SANITIZE=address` or `thread` |
 
-## Changed calls
+`ergo_aeron::BUILD` says whether the program uses prebuilt or compiled libraries. [Building](../BUILD.md) has the rest.
 
-The compiler shows you these. They are the calls that most programs use. [Every changed call](rusteron-api-changes.md)
+**A method is not found?** Methods for sockets, files, URI parsing, number parsing and threads, such as
+`Aeron::nano_sleep`, need the `internals` feature. They wrap C functions that Aeron keeps to itself, and can change in any
+version. Better use Rust's own `std::fs`, `std::net` and `std::thread`, and
+[`AeronUriStringBuilder`](client-guide.md#building-channel-uris) to read a channel. [The
+list](rusteron-api-changes.md#calls-that-need-the-internals-feature) has them all.
+
+## 2. Fix what the compiler shows you
+
+These are the calls that most programs use. [Every changed call](rusteron-api-changes.md)
 has the complete list, with what is safe and what is `unsafe`.
 
 ### Client
@@ -68,6 +79,7 @@ has the complete list, with what is safe and what is `unsafe`.
 | `publication.offer_with_reserved_value(buffer, supplier)` | `offer_with_supplier(buffer, closure)`, or `offer_reserved(buffer, value)` for one value |
 | `offer_raw(buffer, None)`, `offerv(iov, count, None)` | `offer_raw(buffer)`, `offerv(iov, count)`. `offerv`, `offerv_fn` and `append_padding` return `Result<i64, AeronOfferError>` |
 | `AeronOfferError::Error(error)`, `map_err(AeronOfferError::Error)?` | `AeronOfferError::from(error)`, or `?` alone in a function that returns `AeronOfferError`. `Error` holds a `Box<AeronCError>` |
+| `error.kind()` in a `const` or a `const fn` | `kind()` is no longer `const`. Call it when the program runs |
 | `offer_raw(buffer) == AERON_PUBLICATION_BACK_PRESSURED as i64`, and casts of Aeron's other constants | Drop the cast. A constant has the type of the values that you compare it with |
 | `try_claim_owned(length)?`, then `claim.commit()?` or `claim.abort()?` | `try_claim(length)?`, then `claim.commit()`, which returns the position, or `claim.abort()` |
 | The frame header of a claim, to set the frame's flags | `offer_with_supplier(message, closure)`. The closure gets the whole frame |
@@ -93,7 +105,9 @@ has the complete list, with what is safe and what is `unsafe`.
 | `subscription.local_sockaddrs(..)` | `subscription.local_addresses()?`, which returns every address as a `SocketAddr`. Publications have it too |
 | `subscription.resolved_endpoint_as_string(max)`, `try_resolve_channel_endpoint_port_as_string(max)` and their `_into` forms | `resolved_endpoint_owned()`, `resolved_channel_owned()`, which return `None` while unresolved |
 | `AeronCncMetadata::load_from_file(dir)?`, `read_from_file(..)?` | The same calls take a `&CStr` and return `Option`, which is `None` while the driver is starting |
-| `cnc.client_liveness_timeout()?`, `params.aeron_uri_get_timeout(key)?` as nanoseconds | The same calls return a `Duration`. `client_liveness_timeout_ns` and `aeron_uri_get_timeout_ns` return the number |
+| `context.set_publication_error_frame_handler(Some(handler))` | The same call with the handler itself, not `Some(..)`. Drop a call that passed `None` |
+| `image_constants.subscription()` | The same call returns `Option`, which is `None` in constants that you read after the stream has ended |
+| `cnc.client_liveness_timeout()?`, `params.aeron_uri_get_timeout(key)?` as nanoseconds | The first returns a `Duration`, the second an `Option<Duration>`, which is `None` if the channel does not set it. `client_liveness_timeout_ns` and `aeron_uri_get_timeout_ns` return the numbers |
 
 ### Archive
 
@@ -114,9 +128,9 @@ has the complete list, with what is safe and what is `unsafe`.
 | `poll_fn` and `controlled_poll_fn` on a persistent subscription | `poll_messages` and `controlled_poll_messages`. Every poll there returns a `WorkCount` |
 | `archive.archive_proxy()` | `archive.proxy()` |
 | `RecordingPos::find_counter_id_by_session_in_archive(r, id, archive)` | `find_counter_id_by_session(r, id, Some(archive))`, which returns `Option<i32>`. The same for `find_counter_id_by_recording_id_in_archive`. `find_counter_id_by_recording_id(r, id)` takes a third argument, `None` for any Archive |
-| `publication.is_archive_position_with(length)` | `RecordingProgress::new(&client, counter_id)?`, then `check()?` in your loop |
+| `publication.is_archive_position_with(length)` | `archive.poll_for_recording(stream_id, session_id)?` until it returns a `RecordingProgress`, then its `check()?` in your loop |
 | `counters.aeron_archive_recording_pos_find_counter_id_by_recording_id(id, archive)` and the raw calls beside it | The same calls return `Option`. `RecordingPos` has the easier ones |
-| `RecordingPos::get_recording_id_block` | `testing::get_recording_id_blocking` in tests. Elsewhere call `get_recording_id` from your loop |
+| `RecordingPos::get_recording_id_block` | [`archive.poll_for_recording(stream_id, session_id)?`](archive-guide.md#waiting-for-a-recording) on each pass of your loop, until it returns a `RecordingProgress`. Then `progress.recording_id()`. It does not block |
 | `AeronArchiveReplayMerge::new(.., Aeron::epoch_clock(), 10_000)` | `new(.., Duration::from_secs(10))`, or `new_at` with a `ReplayMergeClock` |
 | `persistent_subscription_builder()?` | `PersistentSubscriptionBuilder::new()?`. `live_stream_id`, `replay_stream_id`, `recording_id`, `start_position` and `listener` return the builder, not a `Result`: drop the `?` |
 | `start_from_live()?`, `start_from_beginning()?`, `start_position(n)?` | `start_position(StartPosition::Live)`, `StartPosition::Beginning`, `StartPosition::At(n)` |
@@ -128,8 +142,7 @@ has the complete list, with what is safe and what is `unsafe`.
 | `find_unused_udp_port`, `is_udp_port_available` at the crate root | The same names in `ergo_aeron::testing` |
 | `context.set_receiver_group_tag(true, tag)` | `set_receiver_group_tag(Some(tag))`, or `None` for no tag |
 | `context.apply_cgroup_cpuset_affinity()?`, then `set_thread_affinity_on_start()` | `set_thread_affinity_on_start()?` alone, after you set the CPUs. Both now fail when a thread cannot run on its CPU |
-| `Aeron::is_driver_active(dir, timeout_ms, Some(log))` | `Aeron::is_driver_active(dir, Duration)`, which returns `bool` and needs the `media-driver` feature |
-| `context.set_unicast_flow_control::<T>()?`, `set_name_resolver::<T>()?`, `set_port_manager(..)?` and the other extension setters | Drop the `?` where the compiler refuses it: those setters return nothing. `set_name_resolver_fn`, `set_name_resolver_instance` and the interceptor calls can still fail |
+| `Aeron::is_driver_active(dir, timeout_ms, Some(log))` | `Aeron::is_driver_active(dir, Duration)`, which returns `bool` and never waits |
 | `AeronArchiveContext::set_aeron_directory_name(dir)`, which had no effect on a connection | `Aeron::connect_dir(dir)`, then `set_aeron(&client)` |
 | `context.set_resolver_name(name)` | `AeronDriverContext::new_with_resolver_name(name, DriverIdleStrategies::default())` |
 | `driver.start(false)?` | `let driver = driver.start()?;` |
@@ -137,6 +150,14 @@ has the complete list, with what is safe and what is `unsafe`.
 | `let (stop, handle) = AeronDriver::launch_embedded(ctx, false)` | `let driver = AeronDriver::launch_embedded(ctx)?`, then `stop_and_join()` or a drop. In place of `handle.join()` use `driver.wait()`, and `driver.stop_flag()` gives the flag to another thread. It installs no Ctrl-C handler: add your own |
 | `EmbeddedArchiveMediaDriverProcess::build_and_start(aeron_dir, archive_dir, ..)` | `start_in(driver_root, archive_root, ..)`, which makes its own directory in each. Read their paths with `aeron_dir()` and `archive_dir()` |
 | `EmbeddedArchiveMediaDriverProcess::kill_all_java_processes()` | Drop the process value, which stops it |
+
+### Driver extensions
+
+| In rusteron | In ergo-aeron |
+| --- | --- |
+| `OutgoingInterceptor::send` returns `i32` | It returns `SendResult`. Return what `next.send(packet)`, `packet.drop_as_sent()` or `packet.not_sent()` gives you. [Interceptors](driver-extensions.md#interceptors) says which to choose |
+| `on_notification` returns `i32`, in both interceptor traits | It returns nothing. Remove `-> i32` and the number |
+| `context.set_unicast_flow_control::<T>()?`, `set_name_resolver::<T>()?`, `set_port_manager(..)?` and the other extension setters | Drop the `?` where the compiler refuses it: those setters return nothing. `set_name_resolver_fn`, `set_name_resolver_instance` and the interceptor calls can still fail |
 
 ### Callbacks
 
@@ -151,8 +172,9 @@ differ:
 
 ### Idle strategies
 
-You choose Aeron's idle strategies when you create a context, with one enum that holds the settings too. The setters
-are gone, because a running client or driver keeps using its strategy.
+You choose Aeron's idle strategies when you create a context, with one enum that holds the settings too. The client
+and driver contexts have no setters for it any more, because a running client or driver keeps using its strategy.
+`AeronArchiveContext` keeps `set_idle_strategy`, for a callback of your own.
 
 | In rusteron | In ergo-aeron |
 | --- | --- |
@@ -166,33 +188,7 @@ are gone, because a running client or driver keeps using its strategy.
 A driver role that you leave out follows its [environment variable](media-driver.md#idle-strategies). You can no
 longer choose a C strategy by its symbol name in Rust code.
 
-## Dependencies and build
-
-| In rusteron | In ergo-aeron |
-| --- | --- |
-| `rusteron-client` | `ergo-aeron`, imported as `ergo_aeron` |
-| `rusteron-archive` | `ergo-aeron` with the `archive` feature |
-| `rusteron-media-driver` | `ergo-aeron` with the `media-driver` feature |
-| The `media_driver` program of `rusteron-media-driver` | [`ergo-aeron-driver`](media-driver.md#the-aeronmd-and-media_driver-programs). It now takes `-v`, `-Dname=value` and properties files |
-| Features `static`, `precompile`, `precompile-rustls`, `native-tls`, `rustls-tls` | Remove them. Prebuilt static libraries are the default, and Aeron is never linked dynamically |
-| Features `backtrace`, `extra-logging`, `log-c-bindings`, `strict-lifecycle` | The same names |
-| Feature `build-from-source`, or `RUSTERON_BUILD_FROM_SOURCE` | Feature `vendored`, or `ERGO_AERON_SYS_FROM_SOURCE=1` |
-| `RUSTERON_C_MARCH` | `ERGO_AERON_SYS_C_MARCH`. It also selects a source build |
-| `RUSTERON_C_LTO` | `ERGO_AERON_SYS_C_LTO`, `full` or `thin` |
-| `RUSTERON_CLANG` | `CC`. It names the clang for cross-language LTO, and other C code in your build uses it too |
-| Feature `sanitize-address`, or `RUSTERON_SANITIZE` | `ERGO_AERON_SYS_SANITIZE=address` or `thread` |
-
-Replace all the rusteron crates together. One `ergo-aeron` then gives the client, the Archive client and the driver
-the same Rust types:
-
-```toml
-[dependencies]
-ergo-aeron = { version = "0.1", features = ["archive", "media-driver"] }
-```
-
-`ergo_aeron::BUILD` says whether the program uses prebuilt or compiled libraries. [Building](../BUILD.md) has the rest.
-
-## Text and ownership
+### Text and ownership
 
 - Text that a setter can change has [three getters](client-guide.md#text-without-hidden-allocations): `get_dir_owned()`,
   `with_dir(closure)` and the `unsafe` `get_dir()`. Text that cannot change, such as `publication.channel()`, still
@@ -206,16 +202,87 @@ ergo-aeron = { version = "0.1", features = ["archive", "media-driver"] }
   the caller and pass that borrow to the function that claims.
 - `AeronArchiveReplayMerge::new` takes `&mut subscription`. Drop the merge before you poll the subscription directly.
 
-## Where unsafe still applies
+### Where unsafe still applies
 
 | Call | What you must ensure |
 | --- | --- |
 | `context.set_use_conductor_agent_invoker(true)` | You set it before `Aeron::new` and never change it. Every client call and drop happens [on one thread](thread-safety.md#client-agent-invoker). If your crate forbids `unsafe`, put this one call in a small crate of its own |
 | `AeronExclusivePublication::offer_block` | The buffer is aligned to 4 bytes and holds complete frames. Each one, the last too, is padded to a multiple of 32 bytes. For a plain message use `offer` |
-| `AeronCountersReader::foreach_metadata`, `AeronLossReporter::read` | The memory is the driver's complete file |
-| `local_sockaddrs`, `Pollfd::aeron_poll` | The count is not larger than your array. For addresses, `local_addresses()` is safe |
+| `AeronCountersReader::foreach_metadata`, `AeronLossReporter::read`, `Aeron::error_log_read`, `error_log_read_fn`, `error_log_exists` | The memory is the driver's complete file or log. `AeronCnc` reads the loss report and the error log without `unsafe` |
+| `local_sockaddrs`, and `Pollfd::aeron_poll` of the `internals` feature | The count is not larger than your array. For addresses, `local_addresses()` is safe |
 | `AeronArchiveContext::set_credentials_supplier` | The C functions stay valid. The safe form is `set_credentials_supplier_handler` |
 | `close_now()`, `from_ptr` and the methods of `AeronBufferClaim` | No other handle uses the object, and it is still alive. The safe forms are `close()` and `try_claim` |
 
 The driver's internal agents, queues and proxies have no Rust wrapper. Use the
 [extension traits](driver-extensions.md), or the raw functions in `ergo_aeron::bindings`.
+
+## 3. Look for what the compiler does not show you
+
+These still compile, and then do something else. Look for each one before you run the program.
+
+| What you had | What happens now | What to do |
+| --- | --- | --- |
+| `error.kind() == GenericError` or `PublicationError` | **Never matches a failed call.** `kind()` now names the cause, for example `Native(22)` for `EINVAL` | Search for both names. The compiler warns about them in plain code, but not in text. Match the cause. For a message that is too long, match `AeronOfferError::MessageTooLong`. A test that makes the error itself passes either way, so test a call that really fails |
+| No error handler, so a lost driver ended the process | **The client closes and the process goes on.** A receive loop without a check or a time limit then polls nothing for ever | Call `client.check_open()` in a receive loop that runs for ever, or `context.exit_on_error()?` before you create the client. The second prints the same line and exits with the same status as before |
+| A log search or an alert for `Aeron error -1: GenericError` | It finds nothing. The number and the name are now those of the cause, such as `Aeron error 1000: ClientErrorDriverTimeout` | Search for the new text. In code, compare `kind()` and not text |
+| `error == other_error`, or a comparison with an error that you made yourself | The cause must be equal too, not only the code | Compare `kind()` or `code` |
+| `context.get_error_handler().is_some()`, to see if you set a handler | Always true, because ergo-aeron records errors itself | Test that your handler runs |
+| An error from a context setter that you called too late | No error, and perhaps no effect | Set everything before `Aeron::new` or `AeronDriver::new` |
+| A replay from `AeronArchiveReplayParams::builder()` with no length | It ends at what is recorded now. In rusteron it went on with the live recording. An empty recording is an error | Add `.limit(ReplayLimit::FollowLive)` to follow. See [replay limits](archive-guide.md#replay-limits) |
+| `AeronArchiveReplayParams::default()` | It replays from the start and follows the live recording. In rusteron it asked for a replay of length 0 | Use `builder()` to choose where it ends |
+| A test that records a UDP publication without a receiver, on the test Archive | The publication is not connected, as in production | Add `ssc=true` to its channel |
+| The result of a persistent subscription poll, used as a number of messages | It also counts other steps | Count in the closure |
+| A blocking `add_publication` or `add_subscription` | One timeout covers everything, and a timeout of zero sends nothing. It tries again only when Aeron's command buffer is full, and returns any other error at once | Check that your timeout is long enough for the whole call |
+| Aeron's C code compiled for the CPU of the build machine, with `-march=native` | The C code is compiled for the oldest CPU of the architecture, such as `x86-64`, so that it runs on every host | For the old behaviour, enable `vendored` and set `ERGO_AERON_SYS_C_MARCH=native`. For other hosts, name [the oldest CPU that you deploy on](cross-language-lto.md#cpu-target) |
+| A debug build with unoptimised C code | The C code is optimised in debug builds too, so the timing between your program and the driver changes | See the next row. For unoptimised C code, set `ERGO_AERON_SYS_C_DEBUG=1` |
+| A `SystemTime` compared with a timestamp from the driver | The driver's clock can be a tick behind `SystemTime`. The driver now starts faster, so its start time can be earlier than a time that you read just before | Read your time with `Aeron::epoch_clock()`, which is the same clock |
+| A persistent subscription with another client than its archive context | It was an error. Now it puts its own client on that context | Give each one an archive context of its own, with `PersistentSubscriptionBuilder::new_with_aeron` |
+| `build_into` or `get_counter_label_into` with a string that is too small | It was an error, or cut the text. Now the string grows, which allocates | Reserve enough before a busy loop |
+| A lint rule or a script that names `rusteron_client` or another old crate | It matches nothing, and passes | Search your `clippy.toml`, scripts and CI for the old names |
+
+Compiling the C code for the CPU changed little: about 3 ns for a call at most, in [our
+measurements](../BENCHMARKS.md#c-code-for-any-cpu-or-for-yours) on one x86-64 and one Arm CPU.
+
+## 4. Take the waits out of your loop
+
+Some calls wait for the media driver or the Archive. At the start of a program that is fine. In the loop of a service it
+stops all your streams, so call these there:
+
+| Waits | On each pass of your loop |
+| --- | --- |
+| `Aeron::new` and `connect_dir`, while no driver runs | `Aeron::is_driver_active(dir, timeout)`. Create the client when it returns `true` |
+| `add_publication`, `add_subscription`, `add_counter` | `async_add_publication(..)` and its siblings once, then their `poll()` |
+| `ctx.connect(timeout)` for the Archive | `ctx.async_connect()` once, then its `poll()`. If the Archive is on your host, set the response channel `aeron:ipc?control-mode=response`, or `async_connect` itself waits for the driver |
+| A sleep, or a wait of your own, until the Archive records | `archive.poll_for_recording(stream_id, session_id)`. The waits in `ergo_aeron::testing` are for tests |
+| `start_recording`, `extend_recording` and the other Archive requests | `archive.proxy()` has them too, and only sends. `archive.do_work()` returns a refusal |
+| `build()` of a persistent subscription | Build it before the loop. In the loop, give it the four counters that you added with [`async_add_counter`](failure-recovery.md#no-step-waits) |
+
+Look for a failure on each pass too. A poll does not show one: on a dead client it returns 0 for ever.
+
+```rust
+use ergo_aeron::*;
+use std::error::Error;
+use std::time::Instant;
+
+fn on_each_pass(
+    client: &Aeron,
+    archive: &AeronArchive,
+    publication: &AeronExclusivePublication,
+    recording: &mut Option<RecordingProgress>,
+    deadline: Instant,
+) -> Result<(), Box<dyn Error>> {
+    client.check_open()?; // Fails when the media driver has gone
+    archive.check_open()?; // Fails when the Archive has gone
+    if recording.is_none() {
+        archive.do_work()?; // Returns the refusal of an Archive that cannot record
+        *recording = archive.poll_for_recording(publication.stream_id(), publication.session_id())?;
+        if recording.is_none() && Instant::now() > deadline {
+            return Err("the Archive does not record".into());
+        }
+    }
+    Ok(())
+}
+```
+
+Then kill the media driver and the Archive in a test, and see what your program does. [When something
+fails](failure-recovery.md) says what to make again and what to keep, with an example service that you can copy.

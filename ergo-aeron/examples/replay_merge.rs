@@ -15,12 +15,8 @@
 //! cargo run --release --features archive,media-driver --example replay_merge
 //! ```
 
-use ergo_aeron::testing::{
-    EmbeddedArchiveMediaDriverProcess, find_counter_id_by_session_blocking, find_unused_udp_ports,
-    get_recording_id_blocking,
-};
+use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports};
 use ergo_aeron::*;
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const STREAM_ID: i32 = 1042;
@@ -63,6 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     archive_context.set_recording_signal_consumer(Some(|signal: &AeronArchiveRecordingSignalRef| {
         println!("recording {}: {:?}", signal.recording_id(), signal.signal());
     }))?;
+    // `connect` blocks. That is fine at start-up, before your loop.
     // Starts the recording and receives its signals
     let archive = archive_context.connect(Duration::from_secs(20))?;
     // Only for the merge, which drops the signals that arrive on its connection
@@ -84,15 +81,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         AutoStop::Enabled,
     )?;
 
-    // Find the recording's counter once, rather than scanning every counter on each check.
-    let counters = aeron.counters_reader();
-    let counter_id = find_counter_id_by_session_blocking(
-        &counters,
-        session_id,
-        Some(archive.get_archive_id()),
-        Duration::from_secs(10),
-    )?;
-    let recording_id = get_recording_id_blocking(&counters, counter_id, Duration::from_secs(5))?;
+    // The Archive joins over the network. What you send before that is not recorded, so look for the
+    // recording on each pass of the loop until it is there
+    let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
+    let recording = loop {
+        let work = archive.do_work()?;
+        if let Some(recording) = archive.poll_for_recording(STREAM_ID, session_id)? {
+            break recording;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err("the Archive does not record the stream".into());
+        }
+        idle.idle(work);
+    };
 
     // Publish the history on this thread as fast as flow control allows.
     let mut published = 0u64;
@@ -116,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &cformat!("aeron:udp?session-id={session_id}"),
         c"aeron:udp?endpoint=localhost:0", // replay destination (ephemeral)
         &cformat!("aeron:udp?endpoint=localhost:{live_port}|control={control_endpoint}"),
-        recording_id,
+        recording.recording_id(),
         0,                       // start position: from the beginning
         Duration::from_secs(10), // give up after this long without progress
     )?;
@@ -136,13 +138,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("the merge did not finish in time".into());
         }
         // the live stream goes on while the joiner catches up
-        publish_live(&publication, &counters, (counter_id, recording_id), &mut published)?;
+        publish_live(&publication, &recording, &mut published)?;
         // recording signals arrive on the other connection
         archive.do_work()?;
         // A failed merge and Archive errors arrive as Err here
-        if replay_merge.poll_fragments(|_buf, _hdr| received += 1, 256)? == 0 {
-            sleep(Duration::from_millis(1));
-        }
+        let work = replay_merge.poll_fragments(|_buf, _hdr| received += 1, 256)?;
+        idle.idle(work);
     }
     // ANCHOR_END: merge_loop
     assert!(replay_merge.is_live_added());
@@ -152,10 +153,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(replay_merge);
     let mut live_received = 0u64;
     let start = Instant::now();
-    let mut idle = BackoffIdleStrategy::new();
     while live_received < 1_000 && start.elapsed() < Duration::from_secs(10) {
         let published_before = published;
-        publish_live(&publication, &counters, (counter_id, recording_id), &mut published)?;
+        publish_live(&publication, &recording, &mut published)?;
         let polled = subscription.poll_fragments(|_buf, _hdr| live_received += 1, 256)?;
         // Back off only when neither the publish nor the poll made progress
         idle.idle(polled + i32::from(published != published_before));
@@ -171,16 +171,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// so it stays caught up; does nothing until then.
 fn publish_live(
     publication: &AeronPublication,
-    counters: &AeronCountersReader<impl ResourceStorage<bindings::aeron_counters_reader_t>>,
-    (counter_id, recording_id): (i32, i64),
+    recording: &RecordingProgress,
     published: &mut u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if counters.get_counter_value(counter_id)? < publication.position() {
-        // a stopped recording never catches up, and its counter id may be reused
-        if !RecordingPos::is_active(counters, counter_id, recording_id)? {
-            return Err(format!("recording {recording_id} stopped").into());
-        }
-        return Ok(());
+    match recording.check()? {
+        RecordingState::Recording(recorded) if recorded >= publication.position() => {}
+        RecordingState::Recording(_) => return Ok(()),
+        // a stopped recording never catches up
+        ended => return Err(format!("recording {}: {ended:?}", recording.recording_id()).into()),
     }
     match publication.offer(format!("message-{published}").as_bytes()) {
         Ok(_) => *published += 1,

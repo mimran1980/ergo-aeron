@@ -40,6 +40,7 @@ regen-all:
         exit 0
     fi
     cargo run -p ergo-aeron-regen -- --wrappers
+    echo "x86_64-pc-windows-msvc bindings are not regenerated here: take the 'bindings' artifact of the Windows workflow" >&2
 
 # Show the Aeron submodule version, commit and branch
 [group('regen')]

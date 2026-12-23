@@ -402,12 +402,15 @@ fn invalid_bounded_configuration_fails_at_setup() {
     assert!(BoundedTaggedFlowControl::<1, 0>::new(&args).is_err());
 }
 
+fn temp_dir(name: &str) -> String {
+    let name = format!("ergo-aeron-{name}-{}", std::process::id());
+    std::env::temp_dir().join(name).to_string_lossy().into_owned()
+}
+
 #[test]
 fn manual_driver_runs() {
     let context = AeronDriverContext::new().unwrap();
-    context
-        .set_dir(&format!("/tmp/ergo-aeron-manual-{}", std::process::id()).into_c_string())
-        .unwrap();
+    context.set_dir(&temp_dir("manual").into_c_string()).unwrap();
     context.set_dir_delete_on_start(true).unwrap();
     context.set_dir_delete_on_shutdown(true).unwrap();
     context.set_threading_mode(AeronThreadingMode::Invoker).unwrap();
@@ -723,16 +726,25 @@ fn panicking_extension_aborts() {
         }
         unreachable!();
     }
-    // macOS drops `DYLD_*` when it runs `sh`, and a dynamic build needs it to load Aeron
-    let libraries = std::env::var_os("DYLD_FALLBACK_LIBRARY_PATH").unwrap_or_default();
-    let output = std::process::Command::new("sh")
-        .args([
-            "-c",
-            "ulimit -c 0; export DYLD_FALLBACK_LIBRARY_PATH=\"$TEST_LIBRARIES\"; exec \"$@\"",
-            "extension-panic",
-        ])
-        .env("TEST_LIBRARIES", libraries)
-        .arg(std::env::current_exe().unwrap())
+    let test_binary = std::env::current_exe().unwrap();
+    #[cfg(windows)]
+    let mut child = std::process::Command::new(test_binary);
+    #[cfg(unix)]
+    let mut child = {
+        // macOS drops `DYLD_*` when it runs `sh`, and a dynamic build needs it to load Aeron
+        let libraries = std::env::var_os("DYLD_FALLBACK_LIBRARY_PATH").unwrap_or_default();
+        let mut shell = std::process::Command::new("sh");
+        shell
+            .args([
+                "-c",
+                "ulimit -c 0; export DYLD_FALLBACK_LIBRARY_PATH=\"$TEST_LIBRARIES\"; exec \"$@\"",
+                "extension-panic",
+            ])
+            .env("TEST_LIBRARIES", libraries)
+            .arg(test_binary);
+        shell
+    };
+    let output = child
         .args([
             "--exact",
             "media_driver::extensions::tests::panicking_extension_aborts",
@@ -741,8 +753,11 @@ fn panicking_extension_aborts() {
         .env("ERGO_AERON_TEST_EXTENSION_PANIC_CHILD", "1")
         .output()
         .unwrap();
-    use std::os::unix::process::ExitStatusExt;
-    assert_eq!(output.status.signal(), Some(6));
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::process::ExitStatusExt::signal(&output.status), Some(6));
+    // STATUS_STACK_BUFFER_OVERRUN, with which Windows ends a process that aborts
+    #[cfg(windows)]
+    assert_eq!(output.status.code(), Some(0xC000_0409_u32 as i32));
     assert!(String::from_utf8_lossy(&output.stderr).contains("extension panic marker"));
 }
 
@@ -1110,7 +1125,7 @@ fn threaded_start_rejects_invoker() {
     ] {
         let context = AeronDriverContext::new().unwrap();
         context
-            .set_dir(&format!("/tmp/ergo-aeron-threaded-{}-{mode:?}", std::process::id()).into_c_string())
+            .set_dir(&temp_dir(&format!("threaded-{mode:?}")).into_c_string())
             .unwrap();
         context.set_dir_delete_on_start(true).unwrap();
         context.set_dir_delete_on_shutdown(true).unwrap();

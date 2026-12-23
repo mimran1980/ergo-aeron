@@ -216,8 +216,7 @@ const WRAPPER_INPUTS: [WrapperInput; 3] = [
         file: "media_driver.rs",
         // The driver's wrappers also cover the socket types its API takes; pthread internals stay out.
         filter: |t| !t.contains("pthread") && !t.contains("_t_"),
-        // A method written by hand there replaces the generated one of the same name.
-        custom: &[include_str!("../../../ergo-aeron/src/media_driver/mod.rs")],
+        custom: ergo_aeron_code_gen::CUSTOM_DRIVER_CODE,
         sources: &["aeron-driver/src/main/c", CLIENT_C],
     },
 ];
@@ -234,7 +233,17 @@ fn parsed_component(
 ) -> Result<ergo_aeron_code_gen::CBinding, Box<dyn std::error::Error>> {
     let path = repo.join(COMPONENT_BINDINGS).join(target).join(input.file);
     let mut parsed = ergo_aeron_code_gen::parse_bindings_with_custom(&path, input.custom);
-    let defined = defined_functions(repo, input.sources)?;
+    let mut defined = defined_functions(repo, input.sources)?;
+    if target.contains("-windows-") {
+        // Aeron has functions for Windows alone, such as DLL hooks and look-alikes of pthread's.
+        // They are not part of its API, which is the same on every target.
+        let linux = repo
+            .join(COMPONENT_BINDINGS)
+            .join("x86_64-unknown-linux-gnu")
+            .join(input.file);
+        let linux = fs::read_to_string(linux)?;
+        defined.retain(|name| linux.contains(&format!("pub fn {name}(")));
+    }
     parsed.methods.retain(|m| defined.contains(&m.fn_name));
     for wrapper in parsed.wrappers.values_mut() {
         wrapper.methods.retain(|m| defined.contains(&m.fn_name));
@@ -245,19 +254,35 @@ fn parsed_component(
 /// The C functions that the `.c` files under `dirs` of the Aeron tree define, as opposed to
 /// declare or call.
 fn defined_functions(repo: &Path, dirs: &[&str]) -> std::io::Result<BTreeSet<String>> {
-    let mut defined = BTreeSet::new();
-    let mut pending: Vec<PathBuf> = dirs.iter().map(|dir| repo.join(AERON).join(dir)).collect();
+    let sources = files_with(repo, dirs, "c")?;
+    Ok(sources.iter().flat_map(|(_, text)| c_definitions(text)).collect())
+}
+
+/// Aeron's headers: the path of each in the Aeron tree, with `/` on every host, and its text.
+fn headers(repo: &Path) -> std::io::Result<Vec<(String, String)>> {
+    let dirs = WRAPPER_INPUTS.map(|input| input.sources[0]);
+    let headers = files_with(repo, &dirs, "h")?.into_iter();
+    let headers = headers.map(|(path, text)| (path.to_string_lossy().replace('\\', "/"), text));
+    Ok(headers.collect())
+}
+
+/// The files under `dirs` of the Aeron tree with this extension: their paths in the tree and texts.
+fn files_with(repo: &Path, dirs: &[&str], extension: &str) -> std::io::Result<Vec<(PathBuf, String)>> {
+    let aeron = repo.join(AERON);
+    let mut files = Vec::new();
+    let mut pending: Vec<PathBuf> = dirs.iter().map(|dir| aeron.join(dir)).collect();
     while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
             if path.is_dir() {
                 pending.push(path);
-            } else if path.extension().is_some_and(|e| e == "c") {
-                defined.extend(c_definitions(&fs::read_to_string(&path)?));
+            } else if path.extension().is_some_and(|e| e == extension) {
+                let text = fs::read_to_string(&path)?;
+                files.push((path.strip_prefix(&aeron).unwrap_or(&path).to_owned(), text));
             }
         }
     }
-    Ok(defined)
+    Ok(files)
 }
 
 /// The functions C source in Aeron's style defines: the name on an unindented line, its
@@ -287,6 +312,14 @@ fn c_definitions(source: &str) -> Vec<String> {
 
 /// Each generated wrapper file's path under [`GENERATED`] and its formatted text.
 fn wrapper_files(repo: &Path) -> Result<Vec<(PathBuf, String)>, Box<dyn std::error::Error>> {
+    let api = ergo_aeron_code_gen::Api::new(&headers(repo)?);
+    if !api.missing.is_empty() {
+        return Err(format!(
+            "Aeron has no header {:?} any more: update code-gen/src/internals.rs",
+            api.missing
+        )
+        .into());
+    }
     let mut inputs = Vec::new();
     for target in &targets(repo)? {
         let mut files = Vec::with_capacity(WRAPPER_INPUTS.len());
@@ -297,15 +330,20 @@ fn wrapper_files(repo: &Path) -> Result<Vec<(PathBuf, String)>, Box<dyn std::err
         for (input, tokens) in [
             (
                 client,
-                ergo_aeron_code_gen::generate_wrappers(&mut client_bindings, client.filter),
+                ergo_aeron_code_gen::generate_wrappers(&mut client_bindings, client.filter, &api),
             ),
             (
                 archive,
-                ergo_aeron_code_gen::generate_wrappers(&mut archive_bindings, archive.filter),
+                ergo_aeron_code_gen::generate_wrappers(&mut archive_bindings, archive.filter, &api),
             ),
             (
                 driver,
-                ergo_aeron_code_gen::generate_driver_wrappers(&mut driver_bindings, &client_bindings, driver.filter),
+                ergo_aeron_code_gen::generate_driver_wrappers(
+                    &mut driver_bindings,
+                    &client_bindings,
+                    driver.filter,
+                    &api,
+                ),
             ),
         ] {
             files.push(
@@ -469,12 +507,9 @@ fn generate(
     for var in component.extra_allowlist_vars {
         builder = builder.allowlist_var(*var);
     }
-    // Only UNWIND_POLL_FNS let a panic through, so only they and their handler types are
+    // Only these functions let a panic through, so only they and their handler types are
     // `C-unwind`. Every other handler catches its panic before returning to C.
-    for name in ergo_aeron_code_gen::UNWIND_HANDLER_TYPES
-        .iter()
-        .chain(ergo_aeron_code_gen::UNWIND_POLL_FNS)
-    {
+    for name in ergo_aeron_code_gen::unwinding_names() {
         builder = builder.override_abi(bindgen::Abi::CUnwind, format!("^{name}$"));
     }
     Ok(builder.generate()?)

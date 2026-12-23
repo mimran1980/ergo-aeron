@@ -3,6 +3,48 @@ use std::ffi::CString;
 
 pub use crate::bindings::aeron_udp_channel_transport_affinity_t as TransportAffinity;
 
+/// What [`OutgoingInterceptor::send`] hands back to Aeron for one batch.
+///
+/// Only [`OutgoingNext::send`], [`OutgoingPacket::drop_as_sent`] and [`OutgoingPacket::not_sent`] make one.
+/// A plain number does not compile:
+///
+/// ```compile_fail,E0308
+/// use ergo_aeron::extensions::{OutgoingInterceptor, OutgoingNext, OutgoingPacket, SendResult};
+/// struct Discard;
+/// impl OutgoingInterceptor for Discard {
+///     fn send<'a>(&mut self, _: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> SendResult<'a> {
+///         packet.len() as i32 * 1000
+///     }
+/// }
+/// ```
+///
+/// It cannot be kept and returned for a later batch:
+///
+/// ```compile_fail
+/// use ergo_aeron::extensions::{OutgoingInterceptor, OutgoingNext, OutgoingPacket, SendResult};
+/// struct Replay(Option<SendResult<'static>>);
+/// impl OutgoingInterceptor for Replay {
+///     fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> SendResult<'a> {
+///         self.0 = Some(next.send(packet));
+///         self.0.take().unwrap()
+///     }
+/// }
+/// ```
+pub struct SendResult<'a> {
+    // Aeron uses this as an index into the batch, so it must come from Aeron or be 0 or the batch length
+    datagrams: i32,
+    _life: PhantomData<&'a mut ()>,
+}
+impl SendResult<'_> {
+    #[inline]
+    fn new(datagrams: i32) -> Self {
+        Self {
+            datagrams,
+            _life: PhantomData,
+        }
+    }
+}
+
 /// A synchronous outgoing batch. It can only be forwarded once.
 /// Borrowed datagrams are read-only because C can pass aliased payload buffers.
 pub struct OutgoingPacket<'a> {
@@ -13,7 +55,7 @@ pub struct OutgoingPacket<'a> {
     bytes_sent: *mut i64,
     _life: PhantomData<&'a mut ()>,
 }
-impl OutgoingPacket<'_> {
+impl<'a> OutgoingPacket<'a> {
     pub fn address(&self) -> SockAddrRef<'_> {
         unsafe { SockAddrRef::from_raw(self.address) }
     }
@@ -35,7 +77,8 @@ impl OutgoingPacket<'_> {
             if iov.iov_len == 0 {
                 &[]
             } else {
-                std::slice::from_raw_parts(iov.iov_base.cast(), iov.iov_len)
+                // Windows declares a 32-bit length
+                std::slice::from_raw_parts(iov.iov_base.cast(), iov.iov_len as usize)
             }
         }
     }
@@ -58,13 +101,27 @@ impl OutgoingPacket<'_> {
         (0..self.length).map(|index| unsafe { self.datagram_unchecked(index) })
     }
     /// Report a deliberate drop as a successful send, so Aeron can retransmit it.
-    pub fn drop_as_sent(self) -> i32 {
+    pub fn drop_as_sent(self) -> SendResult<'a> {
         let mut bytes = 0i64;
         for i in 0..self.length {
             bytes = bytes.saturating_add(unsafe { (*self.iov.add(i)).iov_len } as i64);
         }
         unsafe { *self.bytes_sent = (*self.bytes_sent).saturating_add(bytes) };
-        self.length as i32
+        SendResult::new(self.length as i32)
+    }
+    /// Drop the batch and tell Aeron that it was not sent.
+    ///
+    /// Aeron counts it in its `Short sends` counter. What happens next depends on the batch:
+    ///
+    /// - Data: the publication does not move on, and the driver sends the same data again in a later pass.
+    /// - A retransmission: Aeron gives it up. The receiver asks again with another NAK.
+    /// - A control packet, such as a status message, NAK, setup or heartbeat: Aeron does not repeat it.
+    ///   It sends the next one at the usual time.
+    /// - A channel with several destinations: if another destination took the data, Aeron moves on, and
+    ///   this one asks for it with a NAK.
+    #[inline]
+    pub fn not_sent(self) -> SendResult<'a> {
+        SendResult::new(0)
     }
 }
 
@@ -76,8 +133,8 @@ pub struct OutgoingNext<'a> {
 }
 impl<'a> OutgoingNext<'a> {
     #[inline]
-    pub fn send(self, packet: OutgoingPacket<'a>) -> i32 {
-        unsafe {
+    pub fn send(self, packet: OutgoingPacket<'a>) -> SendResult<'a> {
+        SendResult::new(unsafe {
             ((*self.raw).outgoing_send_func.unwrap_unchecked())(
                 (*self.raw).interceptor_state,
                 (*self.raw).next_interceptor,
@@ -87,7 +144,7 @@ impl<'a> OutgoingNext<'a> {
                 packet.length,
                 packet.bytes_sent,
             )
-        }
+        })
     }
 }
 
@@ -150,9 +207,7 @@ impl<'a> IncomingNext<'a> {
 /// `send` to decide whether and when to forward within this callback.
 pub trait OutgoingInterceptor: Sized + Send + 'static {
     const NOTIFICATIONS: bool = false;
-    fn on_notification(&mut self, notification: InterceptorNotification<'_>) -> i32 {
-        0
-    }
+    fn on_notification(&mut self, notification: InterceptorNotification<'_>) {}
 
     /// Observe a batch before the default `send` forwards it. An override of
     /// `send` controls whether this method runs.
@@ -160,19 +215,18 @@ pub trait OutgoingInterceptor: Sized + Send + 'static {
     fn inspect(&mut self, packet: &OutgoingPacket<'_>) {}
 
     #[inline]
-    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> i32 {
+    fn send<'a>(&mut self, next: OutgoingNext<'a>, packet: OutgoingPacket<'a>) -> SendResult<'a> {
         self.inspect(&packet);
         next.send(packet)
     }
 }
 /// Per-agent incoming interception. Construction follows `OutgoingInterceptor`.
 /// Implement `inspect` to observe a packet and forward it unchanged. Override
-/// `on_datagram` to control forwarding.
+/// `on_datagram` to control forwarding. A packet that you do not pass to `next.receive`
+/// is dropped, as if the network had lost it.
 pub trait IncomingInterceptor: Sized + Send + 'static {
     const NOTIFICATIONS: bool = false;
-    fn on_notification(&mut self, notification: InterceptorNotification<'_>) -> i32 {
-        0
-    }
+    fn on_notification(&mut self, notification: InterceptorNotification<'_>) {}
 
     /// Observe a packet before the default `on_datagram` forwards it. An override
     /// of `on_datagram` controls whether this method runs.
@@ -316,20 +370,22 @@ unsafe extern "C" fn send<T: OutgoingInterceptor>(
     bytes_sent: *mut i64,
 ) -> i32 {
     unsafe {
-        (&mut *raw.cast::<T>()).send(
-            OutgoingNext {
-                raw: next,
-                _life: PhantomData,
-            },
-            OutgoingPacket {
-                transport,
-                address,
-                iov,
-                length,
-                bytes_sent,
-                _life: PhantomData,
-            },
-        )
+        (&mut *raw.cast::<T>())
+            .send(
+                OutgoingNext {
+                    raw: next,
+                    _life: PhantomData,
+                },
+                OutgoingPacket {
+                    transport,
+                    address,
+                    iov,
+                    length,
+                    bytes_sent,
+                    _life: PhantomData,
+                },
+            )
+            .datagrams
     }
 }
 unsafe extern "C" fn receive<T: IncomingInterceptor>(
@@ -628,6 +684,7 @@ pub struct InterceptorNotification<'a> {
     pub change: NotificationChange,
     pub resource: NotificationResource<'a>,
 }
+// Each returns 0: on a failure for a removal, C skips its own clean-up and then uses freed memory
 macro_rules! notifications {
     ($trait:ident, $transport:ident, $publication:ident, $image:ident) => {
         unsafe extern "C" fn $transport<T: $trait>(
@@ -646,7 +703,8 @@ macro_rules! notifications {
                     change: NotificationChange::from_native(change),
                     resource: NotificationResource::Transport(ChannelRef::from_raw(channel)),
                 })
-            }
+            };
+            0
         }
         unsafe extern "C" fn $publication<T: $trait>(
             state: *mut c_void,
@@ -666,7 +724,8 @@ macro_rules! notifications {
                         stream_id: (*publication).stream_id,
                     },
                 })
-            }
+            };
+            0
         }
         unsafe extern "C" fn $image<T: $trait>(
             state: *mut c_void,
@@ -686,7 +745,8 @@ macro_rules! notifications {
                         stream_id: (*image).stream_id,
                     },
                 })
-            }
+            };
+            0
         }
     };
 }
@@ -719,7 +779,7 @@ mod tests {
             let data = if vector.iov_len == 0 {
                 &[]
             } else {
-                unsafe { std::slice::from_raw_parts(vector.iov_base.cast::<u8>(), vector.iov_len) }
+                unsafe { std::slice::from_raw_parts(vector.iov_base.cast::<u8>(), vector.iov_len as usize) }
             };
             state.datagrams.push(data.to_vec());
             unsafe { *bytes_sent += vector.iov_len as i64 };
@@ -817,13 +877,15 @@ mod tests {
         let mut observer = BatchObserver::default();
         crate::test_alloc::assert_no_heap_allocation(|| {
             assert_eq!(
-                observer.send(
-                    OutgoingNext {
-                        raw: &mut next,
-                        _life: PhantomData
-                    },
-                    packet(&mut vectors, &mut bytes),
-                ),
+                observer
+                    .send(
+                        OutgoingNext {
+                            raw: &mut next,
+                            _life: PhantomData
+                        },
+                        packet(&mut vectors, &mut bytes),
+                    )
+                    .datagrams,
                 -7
             );
         });
@@ -865,13 +927,15 @@ mod tests {
         assert_eq!(packet.datagram(3), None);
         let mut observer = BatchObserver::default();
         assert_eq!(
-            observer.send(
-                OutgoingNext {
-                    raw: &mut next,
-                    _life: PhantomData
-                },
-                packet
-            ),
+            observer
+                .send(
+                    OutgoingNext {
+                        raw: &mut next,
+                        _life: PhantomData
+                    },
+                    packet
+                )
+                .datagrams,
             3
         );
         assert_eq!(observer.calls, 1);
@@ -888,10 +952,12 @@ mod tests {
             iov_len: 4,
         }];
         let mut bytes = i64::MAX - 2;
-        assert_eq!(packet(&mut vectors, &mut bytes).drop_as_sent(), 1);
+        assert_eq!(packet(&mut vectors, &mut bytes).drop_as_sent().datagrams, 1);
         assert_eq!(bytes, i64::MAX);
         let mut bytes = 9;
-        assert_eq!(packet(&mut [], &mut bytes).drop_as_sent(), 0);
+        assert_eq!(packet(&mut [], &mut bytes).drop_as_sent().datagrams, 0);
+        assert_eq!(bytes, 9);
+        assert_eq!(packet(&mut vectors, &mut bytes).not_sent().datagrams, 0);
         assert_eq!(bytes, 9);
     }
 
@@ -910,13 +976,15 @@ mod tests {
         let mut loss = SeededLoss::<3, 1>::default();
         for expected_calls in [1, 1, 2, 3, 3, 4] {
             let mut bytes = 0;
-            let result = loss.send(
-                OutgoingNext {
-                    raw: &mut next,
-                    _life: PhantomData,
-                },
-                packet(&mut vectors, &mut bytes),
-            );
+            let result = loss
+                .send(
+                    OutgoingNext {
+                        raw: &mut next,
+                        _life: PhantomData,
+                    },
+                    packet(&mut vectors, &mut bytes),
+                )
+                .datagrams;
             assert_eq!(result, 1);
             assert_eq!(bytes, 4);
             assert_eq!(sent.calls, expected_calls);
@@ -925,13 +993,15 @@ mod tests {
         for expected_calls in 5..8 {
             let mut bytes = 0;
             assert_eq!(
-                no_loss.send(
-                    OutgoingNext {
-                        raw: &mut next,
-                        _life: PhantomData
-                    },
-                    packet(&mut vectors, &mut bytes)
-                ),
+                no_loss
+                    .send(
+                        OutgoingNext {
+                            raw: &mut next,
+                            _life: PhantomData
+                        },
+                        packet(&mut vectors, &mut bytes)
+                    )
+                    .datagrams,
                 1
             );
             assert_eq!(sent.calls, expected_calls);
@@ -1009,7 +1079,8 @@ mod tests {
                                 _life: PhantomData
                             },
                             packet
-                        ),
+                        )
+                        .datagrams,
                         1
                     );
                 });
@@ -1055,7 +1126,8 @@ mod tests {
                         _life: PhantomData
                     },
                     packet,
-                ),
+                )
+                .datagrams,
                 1
             );
             assert_eq!(sent.calls, expected_sends);
@@ -1104,13 +1176,15 @@ mod tests {
         for index in 0..8 {
             let mut bytes = 7;
             crate::test_alloc::assert_no_heap_allocation(|| {
-                let result = loss.send(
-                    OutgoingNext {
-                        raw: &mut next,
-                        _life: PhantomData,
-                    },
-                    packet(&mut vectors, &mut bytes),
-                );
+                let result = loss
+                    .send(
+                        OutgoingNext {
+                            raw: &mut next,
+                            _life: PhantomData,
+                        },
+                        packet(&mut vectors, &mut bytes),
+                    )
+                    .datagrams;
                 assert_eq!(result, if index % 2 == 0 { -7 } else { 2 });
             });
             assert_eq!(bytes, if index % 2 == 0 { 7 } else { 15 });

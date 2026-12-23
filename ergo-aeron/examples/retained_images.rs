@@ -11,7 +11,6 @@
 
 use ergo_aeron::testing::EmbeddedDriver;
 use ergo_aeron::*;
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const STREAM_ID: i32 = 1201;
@@ -43,6 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let on_unavailable = SharedHandler::new_shared(|_sub: &AeronSubscriptionLent<'_>, image: &AeronImageLent<'_>| {
         println!("<< image unavailable, end of stream: {}", image.is_end_of_stream());
     });
+    // Both calls block until the driver answers. That is fine at start-up, before the loops
     let subscription = aeron
         .async_add_subscription_with_handlers(AERON_IPC_STREAM, STREAM_ID, Some(&on_available), Some(&on_unavailable))?
         .poll_blocking(Duration::from_secs(5))?;
@@ -51,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .poll_blocking(Duration::from_secs(5))?;
 
     let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
     let image = loop {
         if let Some(image) = subscription.image_by_session_id(publication.session_id()) {
             break image;
@@ -58,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if start.elapsed() > Duration::from_secs(5) {
             return Err("the publication's image never appeared".into());
         }
-        sleep(Duration::from_millis(1));
+        idle.idle(0);
     };
     println!("retained the image of session {}", publication.session_id());
 
@@ -77,7 +78,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if start.elapsed() > Duration::from_secs(5) {
             return Err(format!("read only {received} of {MESSAGES} messages").into());
         }
-        received += image.poll_fragments(|_message, _header| {}, 10)? as usize;
+        let fragments = image.poll_fragments(|_message, _header| {}, 10)?;
+        received += fragments as usize;
+        idle.idle(fragments);
     }
     println!(
         "image.poll_fragments read {received} messages, to position {}",
@@ -91,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("the image did not close after its publisher went".into());
         }
         // the client's conductor delivers the unavailable-image callback
-        sleep(Duration::from_millis(10));
+        idle.idle(0);
     }
     let after_close = image.poll_fragments(|_, _| {}, 10)?;
     println!(

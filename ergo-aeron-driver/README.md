@@ -1,5 +1,7 @@
 # ergo-aeron-driver
 
+**[Read the book](https://mimran1980.github.io/ergo-aeron/)** for guides, examples and tuning · [API reference](https://docs.rs/ergo-aeron/) · [Examples](https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/README.md)
+
 Install the three programs and start the driver in a terminal.
 
 ```sh
