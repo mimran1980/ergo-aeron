@@ -160,10 +160,7 @@ fn a_connection_sees_its_end_beside_another_one() {
     assert!(ending.proxy().close_session());
     let started = Instant::now();
     while ending.check_open().is_ok() {
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the ended connection looks open"
-        );
+        assert!(started.elapsed() < TIMEOUT, "the ended connection looks open");
         std::thread::park_timeout(Duration::from_millis(1));
     }
     staying.check_open().unwrap();

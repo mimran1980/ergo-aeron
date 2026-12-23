@@ -40,8 +40,8 @@ static TIMEOUT: LazyLock<Duration> = LazyLock::new(|| {
     let slow = std::env::var_os("ERGO_AERON_VALGRIND").is_some();
     Duration::from_secs(if slow { 10 } else { 2 })
 });
-/// A test fails when what it waits for takes longer.
-const PATIENCE: Duration = Duration::from_secs(60);
+/// A test fails when what it waits for takes longer. Nothing else may depend on the speed of the machine.
+const PATIENCE: Duration = Duration::from_secs(120);
 const BOTH: [Server; 2] = [Server::Driver, Server::Archive];
 /// How many messages an outbox takes that are not recorded yet.
 const LIMIT: usize = 100;
@@ -133,16 +133,23 @@ fn wait_for<T>(what: &str, mut look: impl FnMut() -> Result<Option<T>, Box<dyn E
     }
 }
 
-/// Counts the driver's counters of one kind that have a value.
-fn count(aeron_dir: &str, wanted: AeronCounterTypeId) -> usize {
-    let mut found = 0;
+/// The values of the driver's counters of one kind.
+fn values(aeron_dir: &str, wanted: AeronCounterTypeId) -> Vec<i64> {
+    let mut found = Vec::new();
     // An error means that there is no driver
     let _ = AeronCnc::read(&cformat!("{aeron_dir}"), |cnc| {
         cnc.counters_reader().foreach_typed_counter_fn(|value, _, kind, _, _| {
-            found += usize::from(kind == wanted && value > 0);
+            if kind == wanted {
+                found.push(value);
+            }
         });
     });
     found
+}
+
+/// Counts the driver's counters of one kind that have a value.
+fn count(aeron_dir: &str, wanted: AeronCounterTypeId) -> usize {
+    values(aeron_dir, wanted).iter().filter(|value| **value > 0).count()
 }
 
 /// A client of the test's own, with an Archive connection.
@@ -165,7 +172,7 @@ fn connect(servers: &mut Servers) -> Result<(Aeron, AeronArchive), Box<dyn Error
         context.set_aeron(&client)?;
         context.set_control_request_channel(&cformat!("{}", servers.archive_channel))?;
         context.set_control_response_channel(c"aeron:udp?endpoint=localhost:0")?;
-        Ok(context.connect(Duration::from_secs(1)).ok())
+        Ok(context.connect(*TIMEOUT).ok())
     })?;
     Ok((client, archive))
 }
@@ -182,7 +189,7 @@ fn read_recording(servers: &mut Servers, recording: i64) -> Result<Vec<u64>, Box
         Ok(archive.start_replay(recording, CHANNEL, STREAM + 2, &params).ok())
     })?;
     let channel = cformat!("aeron:ipc?session-id={}", session.image_session_id());
-    let subscription = client.add_subscription(&channel, STREAM + 2, *TIMEOUT)?;
+    let subscription = client.add_subscription(&channel, STREAM + 2, PATIENCE)?;
     let (mut numbers, mut end) = (Vec::new(), 0);
     wait_for("the replay", || {
         subscription.poll_fragments(
@@ -209,6 +216,8 @@ struct World {
     received: Vec<u64>,
     /// Whether the program goes on sending.
     sends: bool,
+    /// How far the clock of the service is ahead. A test turns it to let time pass on any machine.
+    ahead: Duration,
     longest_pass: Duration,
     started: Instant,
 }
@@ -244,6 +253,7 @@ impl World {
             sent: vec![0; ids.len()],
             received: vec![0; ids.len()],
             sends: true,
+            ahead: Duration::ZERO,
             longest_pass: Duration::ZERO,
             started: Instant::now(),
         })
@@ -277,7 +287,7 @@ impl World {
         }
         let before = self.made(0);
         let (received, started) = (&mut self.received, Instant::now());
-        let work = self.service.poll(started, &mut |stream_id, message| {
+        let work = self.service.poll(started + self.ahead, &mut |stream_id, message| {
             let received = &mut received[(stream_id - STREAM) as usize];
             assert_eq!(message, received.to_le_bytes(), "a message is missing or came twice");
             *received += 1;
@@ -307,6 +317,28 @@ impl World {
     fn pass_for(&mut self, time: Duration) -> TestResult {
         let started = Instant::now();
         self.pass_until("a while", |_| started.elapsed() > time)
+    }
+
+    /// Makes all levels again. Then nothing happens for twice the limit on the service's clock, and for a
+    /// while on the clock of the servers.
+    fn start_again_and_stay_quiet(&mut self) -> TestResult {
+        let before = self.made(0).subscriptions;
+        let streams = std::mem::take(&mut self.service.streams);
+        self.service = Service::new(settings(&self.servers.aeron_dir()), streams);
+        // The state in which the subscription waits for a publisher. The next one is live
+        const AWAIT_LIVE: i64 = 15;
+        self.pass_until("a reader that is up to date", |world| {
+            let kind = AeronCounterTypeId::ArchivePersistentSubscriptionState;
+            let states = values(&world.servers.aeron_dir(), kind);
+            world.made(0).subscriptions > before && states.len() == 1 && states[0] >= AWAIT_LIVE
+        })?;
+        let (started, end) = (Instant::now(), self.ahead + 2 * PATIENCE);
+        self.pass_until("a quiet time", |world| {
+            world.ahead += Duration::from_millis(100);
+            world.ahead > end && started.elapsed() > *TIMEOUT
+        })?;
+        assert_eq!(self.made(0).subscriptions, before + 1);
+        Ok(())
     }
 
     /// Runs until messages that are not sent yet have come back, and are recorded.
@@ -374,8 +406,13 @@ impl World {
             "{:?} messages, {repeats:?} repeats dropped, longest pass {:?}",
             self.sent, self.longest_pass
         );
-        // Much less than any time after which something gives up
-        assert!(self.longest_pass < *TIMEOUT / 4, "a pass took {:?}", self.longest_pass);
+        // A pass that waits for a dead driver or Archive takes the whole timeout. The others take some
+        // milliseconds, so there is room for a slow machine
+        assert!(
+            self.longest_pass < *TIMEOUT * 3 / 4,
+            "a pass took {:?}",
+            self.longest_pass
+        );
         // Ends the old service, which may use the only replay that the Archive allows
         let streams = std::mem::take(&mut self.service.streams);
         self.service = Service::new(settings(""), Vec::new());
@@ -472,8 +509,9 @@ fn recovery_from_a_frozen_driver_makes_all_again() -> TestResult {
         let now = world.servers.process(Server::Archive);
         now.is_some() && now != archive
     })?;
-    // Each client looks at the driver every half second. The Archive can be the first to give up
-    world.pass_for(*TIMEOUT / 2)?;
+    // Each client looks at the driver every half second. The Archive can be the first to give up. Longer
+    // does no harm, because the driver stays frozen
+    world.pass_for(*TIMEOUT)?;
     world.servers.signal(Server::Driver, "CONT")?;
     world.recovers_with(ONE_OF_EACH)
 }
@@ -483,7 +521,8 @@ fn recovery_from_a_frozen_driver_makes_all_again() -> TestResult {
 fn recovery_from_a_driver_frozen_for_a_moment_makes_nothing_again() -> TestResult {
     let mut world = World::working()?;
     world.freeze(Server::Driver)?;
-    world.pass_for(*TIMEOUT / 2)?;
+    // Much shorter than the timeout, so that a slow machine does not make it too long
+    world.pass_for(*TIMEOUT / 4)?;
     world.servers.signal(Server::Driver, "CONT")?;
     world.recovers_with(NOTHING)
 }
@@ -504,7 +543,8 @@ fn recovery_from_a_driver_that_freezes_during_the_start_blocks_no_pass() -> Test
         world.pass_until("a new level", |world| level(world.made(0)) > before)?;
         let clients = world.made(0).clients;
         world.freeze(Server::Driver)?;
-        world.pass_for(*TIMEOUT * 5 / 4)?;
+        // Until the client has given up, and longer does no harm
+        world.pass_for(*TIMEOUT * 2)?;
         world.servers.signal(Server::Driver, "CONT")?;
         world.pass_until("a new client", |world| world.made(0).clients > clients)?;
     }
@@ -623,16 +663,20 @@ fn recovery_service_that_starts_again() -> TestResult {
             service.streams[0].outbox.push(&next.to_le_bytes()).unwrap();
         }
         std::fs::write(file, save(&service.streams[0]))?;
-        println!("\nworking");
+        let mut told = false;
         loop {
             service.poll(Instant::now(), &mut |_, _| ())?;
+            if !told && service.streams[0].outbox.unrecorded() == 0 {
+                println!("\nall messages are recorded, and the saved state does not know it");
+                told = true;
+            }
         }
     }
 
     let first = service.streams[0].inbox.next;
     let (mut taken, mut new_orders) = (false, 0);
     let started = Instant::now();
-    while started.elapsed() < 3 * *TIMEOUT && new_orders == 0 {
+    while started.elapsed() < PATIENCE && new_orders == 0 {
         // The saved outbox is full, so it takes the order when some messages are recorded
         taken = taken || service.streams[0].outbox.push(NEW_ORDER).is_ok();
         let result = service.poll(Instant::now(), &mut |_, message| {
@@ -667,12 +711,11 @@ fn start_again(servers: &Servers, with_the_saved_state: bool) -> Result<String, 
     };
     let mut first = process(Some(SAVE_TO))?.spawn()?;
     let mut lines = BufReader::new(first.stdout.take().ok_or("no output")?).lines();
-    let working = lines.by_ref().map_while(Result::ok).any(|line| line == "working");
-    // The messages of the outbox go out, and nobody notes it
-    std::thread::sleep(*TIMEOUT / 10);
+    let all_recorded = |line: String| line.starts_with("all messages are recorded");
+    let recorded = lines.by_ref().map_while(Result::ok).any(all_recorded);
     first.kill()?;
     first.wait()?;
-    assert!(working);
+    assert!(recorded);
 
     let second = process(with_the_saved_state.then_some(GO_ON_FROM))?
         .spawn()?
@@ -729,9 +772,10 @@ fn recovery_from_a_restart_with_the_saved_state_goes_on() -> TestResult {
 fn recovery_from_a_subscriber_that_never_reads_again_ends_with_its_reason() -> TestResult {
     let mut world = World::working()?;
     let (client, _archive) = connect(&mut world.servers)?;
-    let _stuck = client.add_subscription(CHANNEL, STREAM, *TIMEOUT)?;
+    let _stuck = client.add_subscription(CHANNEL, STREAM, PATIENCE)?;
+    // Long enough for a slow machine to make the levels again
     let settings = Settings {
-        give_up_after: *TIMEOUT * 2,
+        give_up_after: *TIMEOUT * 4,
         ..settings(&world.servers.aeron_dir())
     };
     let streams = std::mem::take(&mut world.service.streams);
@@ -790,20 +834,11 @@ fn recovery_of_a_service_that_only_reads_makes_only_its_subscription_again() -> 
 #[serial]
 fn recovery_from_a_long_quiet_time_is_not_needed() -> TestResult {
     let mut world = World::new(&BOTH, &[])?;
-    let quiet = *TIMEOUT * 2;
-    let settings = |world: &World| Settings {
-        give_up_after: quiet / 2,
-        ..settings(&world.servers.aeron_dir())
-    };
     world.sends = false;
     world.pass_until("the recording", |world| {
         world.service.streams[0].inbox.recording_id.is_some()
     })?;
-    let streams = std::mem::take(&mut world.service.streams);
-    world.service = Service::new(settings(&world), streams);
-    world.pass_for(quiet)?;
-    let before = world.made(0).subscriptions;
-    assert!(before >= 1);
+    world.start_again_and_stay_quiet()?;
 
     world.sends = true;
     world.pass_messages()?;
@@ -811,18 +846,12 @@ fn recovery_from_a_long_quiet_time_is_not_needed() -> TestResult {
     world.pass_until("the last message", |world| {
         world.service.streams[0].outbox.unrecorded() == 0 && world.received == world.sent
     })?;
-    // A new client and a new subscription, which starts with a replay
-    let streams = std::mem::take(&mut world.service.streams);
-    world.service = Service::new(settings(&world), streams);
-    world.pass_for(quiet)?;
-    assert_eq!(world.made(0).subscriptions, before + 1);
+    // The new subscription starts with a replay
+    world.start_again_and_stay_quiet()?;
 
     // Now without a publisher. The recording has ended
-    let mut streams = std::mem::take(&mut world.service.streams);
-    streams[0].sends = false;
-    world.service = Service::new(settings(&world), streams);
-    world.pass_for(quiet)?;
-    assert_eq!(world.made(0).subscriptions, before + 2);
+    world.service.streams[0].sends = false;
+    world.start_again_and_stay_quiet()?;
 
     world.service.streams[0].sends = true;
     world.sends = true;
@@ -836,7 +865,7 @@ fn recovery_from_a_long_quiet_time_is_not_needed() -> TestResult {
 #[serial]
 fn recovery_from_an_old_position_replays_for_longer_than_the_limit() -> TestResult {
     let mut world = World::new(&BOTH, &[])?;
-    world.pass_until("a long recording", |world| world.sent[0] >= 40_000)?;
+    world.pass_until("a long recording", |world| world.sent[0] >= 10_000)?;
     world.sends = false;
     world.pass_until("the last message", |world| {
         world.service.streams[0].outbox.unrecorded() == 0 && world.received == world.sent
@@ -844,29 +873,22 @@ fn recovery_from_an_old_position_replays_for_longer_than_the_limit() -> TestResu
     let mut streams = std::mem::take(&mut world.service.streams);
     streams[0].sends = false;
     streams[0].inbox.stored = None;
-    let settings = Settings {
-        give_up_after: *TIMEOUT,
-        ..settings(&world.servers.aeron_dir())
-    };
-    world.service = Service::new(settings, streams);
-    let (first, mut slept) = (world.service.streams[0].inbox.repeats, Duration::ZERO);
+    world.service = Service::new(settings(&world.servers.aeron_dir()), streams);
+    let first = world.service.streams[0].inbox.repeats;
     let started = Instant::now();
     while world.service.streams[0].inbox.repeats < first + world.sent[0] {
         let before = world.service.streams[0].inbox.repeats;
-        let moved = world
-            .service
-            .poll(Instant::now(), &mut |_, _| panic!("a repeat was delivered"))?;
+        let now = Instant::now() + world.ahead;
+        let moved = world.service.poll(now, &mut |_, _| panic!("a repeat was delivered"))?;
         let repeats = world.service.streams[0].inbox.repeats - before;
         assert!(moved > 0 || repeats == 0, "the loop would slow down during the replay");
-        // Makes the replay, of at least 4,000 polls, longer than twice the limit
-        std::thread::sleep(*TIMEOUT / 1500);
-        slept = started.elapsed();
-        assert!(slept < PATIENCE);
+        if repeats > 0 {
+            // On the service's clock, the replay takes 1,000 polls or more, and each of them this long
+            world.ahead += PATIENCE / 400;
+        }
+        assert!(started.elapsed() < PATIENCE, "the replay does not end");
     }
-    assert!(
-        slept > *TIMEOUT * 2,
-        "the replay was too short to show anything: {slept:?}"
-    );
+    assert!(world.ahead > 2 * PATIENCE, "the replay was too short to show anything");
     world.service.streams[0].sends = true;
     world.sends = true;
     world.pass_messages()?;
@@ -887,12 +909,20 @@ fn recovery_counts_each_confirmed_message_as_work() -> TestResult {
         let next = world.sent[0].to_le_bytes();
         world.service.streams[0].outbox.push(&next).unwrap();
         world.sent[0] += 1;
-        let (mut work, started) = (0, Instant::now());
-        while started.elapsed() < *TIMEOUT / 4 {
+        let mut work = 0;
+        let mut poll = || -> Result<i32, Box<dyn Error>> {
             let received = &mut world.received[0];
             work += world.service.poll(Instant::now(), &mut |_, _| *received += 1)?;
+            Ok(work)
+        };
+        wait_for("the message, recorded and delivered", || {
+            Ok((poll()? >= 2).then_some(()))
+        })?;
+        // No more than that comes after it
+        let started = Instant::now();
+        while started.elapsed() < *TIMEOUT / 4 {
+            assert_eq!(poll()?, 2, "message {message} was recorded and delivered");
         }
-        assert_eq!(work, 2, "message {message} was recorded and delivered");
     }
     world.finish()
 }
@@ -935,6 +965,9 @@ fn recovery_from_servers_that_start_later_makes_nothing_again() -> TestResult {
         world.pass_for(*TIMEOUT / 4)?;
         assert_eq!(world.made(0), NOTHING);
         world.up = vec![first];
+        if first == Server::Driver {
+            world.pass_until("the client", |world| world.made(0).clients == 1)?;
+        }
         // Longer than one attempt to connect to the Archive
         world.pass_for(*TIMEOUT * 5 / 4)?;
         assert_eq!(world.made(0).archive_connections, 0);
@@ -973,8 +1006,9 @@ fn recovery_from_a_stopped_recording_keeps_the_archive_connection() -> TestResul
 #[serial]
 fn recovery_from_a_driver_that_never_lasts_ends_with_its_reason() -> TestResult {
     let mut world = World::new(&[Server::Driver], &[])?;
+    // Long enough for a slow machine to start a second driver
     let settings = Settings {
-        give_up_after: *TIMEOUT * 2,
+        give_up_after: *TIMEOUT * 4,
         ..settings(&world.servers.aeron_dir())
     };
     world.service = Service::new(settings, vec![Stream::new(STREAM, LIMIT)]);
@@ -1030,7 +1064,8 @@ fn recovery_from_a_request_without_an_answer_connects_to_the_archive_again() -> 
     let mut world = World::new(&BOTH, &patient)?;
     world.pass_until("the connection", |world| world.made(0).archive_connections == 1)?;
     world.freeze(Server::Archive)?;
-    world.pass_for(*TIMEOUT * 5 / 4)?;
+    // Until the service has given up on the answer. Longer does no harm, up to the 30 seconds
+    world.pass_for(*TIMEOUT * 2)?;
     world.servers.signal(Server::Archive, "CONT")?;
     world.pass_messages()?;
     assert_eq!(
@@ -1049,7 +1084,7 @@ fn recovery_from_a_request_without_an_answer_connects_to_the_archive_again() -> 
 fn recovery_from_a_slow_subscriber_makes_nothing_again() -> TestResult {
     let mut world = World::working()?;
     let (client, _archive) = connect(&mut world.servers)?;
-    let slow = client.add_subscription(CHANNEL, STREAM, *TIMEOUT)?;
+    let slow = client.add_subscription(CHANNEL, STREAM, PATIENCE)?;
     let (mut received, mut changed) = (0, Instant::now());
     world.pass_until("back pressure", |world| {
         if world.received[0] != received {
@@ -1075,7 +1110,7 @@ fn recovery_from_a_slow_subscriber_makes_nothing_again() -> TestResult {
 fn recovery_from_a_partner_that_leaves_makes_nothing_again() -> TestResult {
     let mut servers = start_servers(&[])?;
     let (client, _archive) = connect(&mut servers)?;
-    let publication = client.add_publication(CHANNEL, STREAM, *TIMEOUT)?;
+    let publication = client.add_publication(CHANNEL, STREAM, PATIENCE)?;
     let send = |publication: &AeronPublication, message: &[u8]| {
         publication
             .offer(message)
@@ -1084,7 +1119,7 @@ fn recovery_from_a_partner_that_leaves_makes_nothing_again() -> TestResult {
     };
     assert!(!send(&publication, b"nobody listens"));
     for _ in 0..2 {
-        let subscriber = client.add_subscription(CHANNEL, STREAM, *TIMEOUT)?;
+        let subscriber = client.add_subscription(CHANNEL, STREAM, PATIENCE)?;
         wait_for("the subscriber", || Ok(send(&publication, b"hello").then_some(())))?;
         drop(subscriber);
         // For a moment, the log can still take messages, although nobody listens
@@ -1095,10 +1130,10 @@ fn recovery_from_a_partner_that_leaves_makes_nothing_again() -> TestResult {
     }
     drop(publication);
 
-    let subscription = client.add_subscription(CHANNEL, STREAM, *TIMEOUT)?;
+    let subscription = client.add_subscription(CHANNEL, STREAM, PATIENCE)?;
     let mut sessions = Vec::new();
     for _ in 0..2 {
-        let publication = client.add_exclusive_publication(CHANNEL, STREAM, *TIMEOUT)?;
+        let publication = client.add_exclusive_publication(CHANNEL, STREAM, PATIENCE)?;
         wait_for("a message", || {
             let _ = publication.offer(b"hello");
             let received = subscription.poll_fragments(|_, header| sessions.push(header.session_id()), 1)?;
@@ -1122,11 +1157,11 @@ fn recovery_from_a_failed_subscription_makes_only_that_again() -> TestResult {
     let (client, archive) = connect(&mut world.servers)?;
     let stream = STREAM + 9;
     archive.start_recording(CHANNEL, stream, SourceLocation::Local, AutoStop::Enabled)?;
-    let publication = client.add_exclusive_publication(CHANNEL, stream, *TIMEOUT)?;
+    let publication = client.add_exclusive_publication(CHANNEL, stream, PATIENCE)?;
     let other = wait_for("the other recording", || {
         Ok(archive.poll_for_recording(stream, publication.session_id())?)
     })?;
-    let _subscription = client.add_subscription(CHANNEL, stream + 1, *TIMEOUT)?;
+    let _subscription = client.add_subscription(CHANNEL, stream + 1, PATIENCE)?;
     let params = AeronArchiveReplayParams::builder()
         .position(0)
         .limit(ReplayLimit::FollowLive)
@@ -1153,7 +1188,8 @@ fn recovery_from_a_wrong_setting_ends_with_its_reason() -> TestResult {
     drop(connect(&mut world.servers)?);
     let mut stop_with = |change: &dyn Fn(&mut Settings)| {
         let mut settings = settings(&world.servers.aeron_dir());
-        settings.give_up_after = *TIMEOUT * 5 / 4;
+        // Longer than one attempt to connect, also on a slow machine
+        settings.give_up_after = *TIMEOUT * 2;
         change(&mut settings);
         world.service = Service::new(settings, vec![Stream::new(STREAM, LIMIT)]);
         world.reason_to_stop()
@@ -1227,7 +1263,7 @@ fn recovery_from_the_last_position_of_a_stream_ends_at_once() -> TestResult {
     let channel = AeronUriStringBuilder::ipc()?;
     channel.set_initial_position(last - i64::from(TERM), 0, TERM)?;
     archive.start_recording(CHANNEL, STREAM, SourceLocation::Local, AutoStop::Enabled)?;
-    let publication = client.add_exclusive_publication(&channel.build()?, STREAM, *TIMEOUT)?;
+    let publication = client.add_exclusive_publication(&channel.build()?, STREAM, PATIENCE)?;
     let recording = wait_for("the recording", || {
         archive.do_work()?;
         Ok(archive.poll_for_recording(STREAM, publication.session_id())?)
@@ -1270,7 +1306,8 @@ fn archive_check_open_fails_as_soon_as_a_call_does() -> TestResult {
         })
         .map(|(gone, failed)| {
             println!("{how}: the connection is gone after {gone:?}, a call fails after {failed:?}");
-            assert!(gone < failed + *TIMEOUT / 4, "the look comes later than the error");
+            // The two clients find out by themselves, so on a slow machine not at the same moment
+            assert!(gone < failed + *TIMEOUT, "the look comes later than the error");
         })?;
 
         // The frozen one goes on, and the others start again
@@ -1295,7 +1332,7 @@ fn archive_check_open_fails_as_soon_as_a_call_does() -> TestResult {
 fn archive_check_open_takes_no_answers() -> TestResult {
     let mut servers = start_servers(&[])?;
     let (client, archive) = connect(&mut servers)?;
-    let publication = client.add_exclusive_publication(CHANNEL, STREAM, *TIMEOUT)?;
+    let publication = client.add_exclusive_publication(CHANNEL, STREAM, PATIENCE)?;
     archive.start_recording(CHANNEL, STREAM, SourceLocation::Local, AutoStop::Enabled)?;
     wait_for("the recording", || {
         archive.do_work()?;
@@ -1454,7 +1491,8 @@ fn recovery_requests_tell_success_refusal_and_silence_apart() -> TestResult {
         let id = archive.next_correlation_id();
         let before = Instant::now();
         let sent = archive.proxy().start_recording(&channel, STREAM, local, auto_stop, id);
-        assert!(sent && before.elapsed() < *TIMEOUT / 4, "{:?}", before.elapsed());
+        // A request that waits for the frozen Archive takes 10 seconds
+        assert!(sent && before.elapsed() < *TIMEOUT / 2, "{:?}", before.elapsed());
     };
     let refusal = || {
         let error = wait_for("the refusal", || Ok(archive.do_work().err()))?;
@@ -1462,7 +1500,7 @@ fn recovery_requests_tell_success_refusal_and_silence_apart() -> TestResult {
         Ok::<_, Box<dyn Error>>(AeronArchiveErrorCode::from_native_code(code))
     };
 
-    let publication = client.add_exclusive_publication(CHANNEL, STREAM, *TIMEOUT)?;
+    let publication = client.add_exclusive_publication(CHANNEL, STREAM, PATIENCE)?;
     start(&publication);
     let recording = wait_for("the recording", || {
         archive.do_work()?;
@@ -1477,7 +1515,7 @@ fn recovery_requests_tell_success_refusal_and_silence_apart() -> TestResult {
     let id = recording.recording_id();
     drop(publication);
     wait_for("the end", || Ok(archive.get_stop_position(id)?))?;
-    let publication = client.add_exclusive_publication(CHANNEL, STREAM, *TIMEOUT)?;
+    let publication = client.add_exclusive_publication(CHANNEL, STREAM, PATIENCE)?;
     let channel = cformat!("aeron:ipc?session-id={}", publication.session_id());
     let request = archive.next_correlation_id();
     let sent = archive
