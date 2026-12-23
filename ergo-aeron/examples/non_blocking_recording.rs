@@ -198,7 +198,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut idle = BackoffIdleStrategy::new();
     let (recording_id, position) = loop {
         // An error ends this program. A service goes on with its other work and connects again in the
-        // same loop, as the `reconnect` example does
+        // same loop, as the `failure_recovery` example does
         let (next, work) = state.step(&client)?;
         if let State::Finished { recording_id, position } = next {
             break (recording_id, position);

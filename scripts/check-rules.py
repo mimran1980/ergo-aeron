@@ -55,8 +55,7 @@ BLOCKING_RULES = [
       "ergo-aeron/examples/recording_throughput.rs": "a measurement: it waits before the clock starts"}),
     (re.compile(r"\bsleep\((?!.*\.await)"),
      "a loop waits with an idle strategy, and paces itself with a timer",
-     {"ergo-aeron/examples/embedded_ping_pong.rs": "a measurement: it lets the driver settle before the clock starts",
-      "ergo-aeron/examples/reconnect.rs": "only the thread that plays systemd: it starts and kills the server"}),
+     {"ergo-aeron/examples/embedded_ping_pong.rs": "a measurement: it lets the driver settle before the clock starts"}),
 ]
 BLOCKING_FILES = ("README.md", "docs/*.md", "docker-samples/**/*.md", "docker-samples/**/*.rs", "ergo-aeron/examples/**/*.md",
                   "ergo-aeron/examples/**/*.rs", "ergo-aeron/tests/book_snippets.rs")

@@ -41,7 +41,7 @@ It runs without root and meets the `restricted` Pod Security Standard. Put your 
 - **Crash.** Kubernetes starts the driver again. The first start can fail with `Active media driver detected`, and a
   later one works. In our tests that took 15 to 35 seconds. After each further crash Kubernetes waits longer, up to 5
   minutes (`CrashLoopBackOff`). Your application must [connect
-  again](client-guide.md#driver-failure-and-reconnecting), or end with an error so that Kubernetes restarts it.
+  again](failure-recovery.md), or end with an error so that Kubernetes restarts it.
 - **Access.** A process that can open the `shm` volume can read and send on every stream. Mount it only in containers
   that you trust.
 - **Statistics.** `kubectl exec my-app -c aeronmd -- aeron-stat` prints the driver's counters, errors and losses.
@@ -52,9 +52,9 @@ This makes the flag that SIGTERM clears:
 {{#include ../ergo-aeron/tests/book_snippets.rs:stop_on_sigterm}}
 ```
 
-Check it in your message loop and in the loop that [connects again](client-guide.md#driver-failure-and-reconnecting). If
+Check it in your message loop, also while the program [connects again](failure-recovery.md). If
 the driver is down, creating a client blocks for the driver timeout, 10 seconds by default, and delays the stop. So first
-check that `Aeron::is_driver_active` returns `true`, as that loop does.
+check that `Aeron::is_driver_active` returns `true`, as the `failure_recovery` example does.
 
 If you use only `aeron:ipc`, the sender and receiver have nothing to do. Set `AERON_THREADING_MODE=SHARED`, leave out the
 `AFFINITY` and `IDLE_STRATEGY` settings, and give the driver `cpu: "1"`.

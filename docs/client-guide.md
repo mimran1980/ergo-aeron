@@ -265,22 +265,10 @@ To reconnect:
 3. Connect to the Archive again, with `async_connect` and `poll`.
 4. Create your publications and subscriptions again, with the `async_add_` calls and `poll`.
 
-**A service does this in its loop, one look on each pass, and goes on with its other work.** The [reconnect
-example](../ergo-aeron/examples/reconnect.rs) is a state machine for it. This part connects:
-
-```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:connect}}
-```
-
-Some steps still wait for an answer: `async_connect` and the `build` of a persistent subscription for the media driver,
-and each Archive request for the Archive. They come at the start of a session, before messages flow. If your other work
-cannot wait for some milliseconds, give the Archive a thread of its own.
-
-This is the loop. After an error it drops everything, pauses, and connects again:
-
-```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:run}}
-```
+**A service does this in its loop, one look on each pass, and goes on with its other work.** [When something
+fails](failure-recovery.md) says for each failure what to make again, and has an example that you can copy. `async_connect`
+and the `build` of a persistent subscription still wait some milliseconds for the media driver, and each Archive request
+waits for the Archive. The example [avoids these waits](failure-recovery.md#no-step-waits) too.
 
 To end the process instead, call `context.exit_on_error()?` before you create the client. On a client error it
 prints `ERROR: (<code>): <message>` to stderr and exits with status 1, as Aeron's own handler does. It replaces
@@ -345,52 +333,46 @@ Where you keep the copy depends on the message:
 5. When `check` says that the recording stopped, connect to the Archive again. Then look for the recording again with
    `poll_for_recording_id`.
 
-The [reconnect example](../ergo-aeron/examples/reconnect.rs) kills the driver and the Archive, restarts them, and
-checks that the consumer and the recording have every message. Its publisher and consumer are threads that stay
-alive, so it keeps their state in memory. It has one recording and finds it by its stream ID. **In your program, save
-the recording ID with each position**, because two channels can use the same stream ID.
+The [`failure_recovery` example](failure-recovery.md#the-example) follows these rules. Its tests kill the driver and the
+Archive, and check that the consumer and the recording have every message. It keeps its state in memory, because its
+process stays alive. It has one recording for each stream, and finds it by the stream ID. **In your program, save the
+recording ID with each position**, because two channels can use the same stream ID.
 
-On a new connection, the publisher adds a publication that continues the recording. `sent` counts the messages in the
-queue that this session has sent:
+The publisher keeps its messages in an outbox. `sent` counts the messages that went out on the present publication:
 
 ```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:resume_recording}}
+{{#include ../ergo-aeron/examples/failure_recovery/writer.rs:outbox}}
 ```
 
-Then the loop calls this on each pass:
+After a failure, it adds a publication that continues the recording. [The steps before and
+after](failure-recovery.md#the-writer) ask the Archive, and wait until it records:
 
 ```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:publish}}
-```
-
-`record` makes the one request that is left:
-
-```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:record}}
+{{#include ../ergo-aeron/examples/failure_recovery/writer.rs:add_publication}}
 ```
 
 The consumer subscribes at its stored position:
 
 ```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:subscribe}}
+{{#include ../ergo-aeron/examples/failure_recovery/reader.rs:subscribe}}
 ```
 
 On each pass it reads. `left_live` is set by the listener's `on_live_left`:
 
 ```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:consume}}
+{{#include ../ergo-aeron/examples/failure_recovery/reader.rs:read}}
 ```
 
 It reads how far the recording has got from shared memory, not with a request:
 
 ```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:look_at_the_recording}}
+{{#include ../ergo-aeron/examples/failure_recovery/reader.rs:store_position}}
 ```
 
 And what it does with each message:
 
 ```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:on_message}}
+{{#include ../ergo-aeron/examples/failure_recovery/reader.rs:inbox}}
 ```
 
 Some cases need more:

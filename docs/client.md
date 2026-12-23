@@ -64,7 +64,7 @@ returns an error at once. Retry while `is_retryable()` is true, until a deadline
 | `AdminAction` | Yes | Aeron was moving to the next part of its log. |
 | `MessageTooLong(lengths)` | No | Split the message. `lengths.max_length()` is the limit. |
 | `TooManyParts` | No | `offer_parts` takes up to 64 parts. |
-| `Closed` | No | The publication is closed. If `client.check_open()` fails too, [connect again](client-guide.md#driver-failure-and-reconnecting). |
+| `Closed` | No | The publication is closed. If `client.check_open()` fails too, [connect again](failure-recovery.md). |
 | `MaxPositionExceeded` | No | The stream has reached its last position. Close every publication on it, then add a new one. |
 | `Error(cause)` | No | Another failure. `cause` names it. |
 

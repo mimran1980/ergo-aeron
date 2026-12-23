@@ -61,6 +61,7 @@ Your client needs a media driver on its own host. Here it shares the driver that
 - `connect` blocks until the Archive answers. That is fine at start-up. In the loop of a service, call
   `context.async_connect()` once, and then `poll()` on what it returns on each pass. `async_connect` waits only for the
   media driver: some 30 ms, or less if you give the client's [thread a shorter sleep](client-guide.md#the-conductor-thread).
+  [One response channel avoids that wait](failure-recovery.md#no-step-waits).
 - The request channel is the Archive's address. The response channel is an address of your host that the Archive can
   reach. With port 0, the system chooses a free port.
 - After a [reconnect](client-guide.md#driver-failure-and-reconnecting), call `context.set_aeron(&client)?` with
@@ -156,7 +157,7 @@ or `AERON_ARCHIVE_MESSAGE_TIMEOUT=10s`. The Archive may still have done what you
 | Example | Shows |
 | --- | --- |
 | [non_blocking_recording](../ergo-aeron/examples/non_blocking_recording.rs) | A state machine for a service: connect, record and publish in one loop that does not wait |
-| [reconnect](../ergo-aeron/examples/reconnect.rs) | A crash of the driver and the Archive, with no message lost |
+| [failure_recovery](failure-recovery.md) | A service that survives every failure of the driver, the Archive and its partners, with no message lost |
 | [recording_replication](../ergo-aeron/examples/recording_replication.rs) | A copy of a recording on a second Archive |
 | [recording_throughput](../ergo-aeron/examples/recording_throughput.rs) | How fast your disk records |
 | [archive_error_handling](../ergo-aeron/examples/archive_error_handling.rs) | Errors, signals and a restarted Archive |

@@ -142,7 +142,7 @@ next to nothing for it.
 
 1. Run the driver as [its own program](https://mimran1980.github.io/ergo-aeron/docs/media-driver.html#the-aeronmd-and-media_driver-programs),
    so that it survives a restart of your application.
-2. Decide what your program does when [the driver stops](https://mimran1980.github.io/ergo-aeron/docs/client-guide.html#driver-failure-and-reconnecting).
+2. Decide what your program does when [the driver stops](https://mimran1980.github.io/ergo-aeron/docs/failure-recovery.html).
    The client closes, and your program must connect again or end.
 3. If you may not lose a message, record the stream and follow the
    [rules to resume](https://mimran1980.github.io/ergo-aeron/docs/client-guide.html#resume-without-losing-messages).

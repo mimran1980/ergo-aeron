@@ -11,16 +11,18 @@ subscriptions](https://github.com/aeron-io/aeron/wiki/Persistent-Subscriptions).
 
 ## What each call costs
 
-Only the first two calls belong in a busy loop. The next three do not wait for the Archive, but they take a lock or
+Only the first three calls belong in a busy loop. The next three do not wait for the Archive, but they take a lock or
 scan counters. A request blocks the thread, so make it at start-up or on a thread that may wait.
 
 | Call | Cost |
 | --- | --- |
 | `progress.check()` on a [recording](#waiting-for-a-recording) | Reads shared memory. Never waits |
 | `ps.poll_messages(..)` on a [persistent subscription](#persistent-subscriptions) | Polls its Archive connection, then delivers messages |
+| `archive.check_open()` | Reads shared memory. Never waits |
 | `archive.do_work()`, `archive.poll_for_error()` | A lock, and one look for an answer from the Archive |
 | `publication.get_archive_position()` | A lock and a scan of all the driver's counters |
 | `archive.poll_for_recording(..)` | Two scans of all the driver's counters. Stop calling it once it has found the recording |
+| `context.async_connect()` | Waits for one answer of the media driver, some 30 ms. On the Archive's host, the response channel `aeron:ipc?control-mode=response` avoids that |
 | Every request, such as `start_recording`, `start_replay` or `list_recordings_fn` | **Blocks** until the Archive answers. By default it gives up after 10 seconds without an answer. Sleeps for up to 1 ms between looks |
 
 To change how requests wait, create the context with
@@ -61,8 +63,8 @@ This part of `step` looks for the recording:
 ```
 
 **`start_recording` still blocks**, as every Archive request does. It waits for one round trip to the Archive, and at
-most for the message timeout, 10 seconds by default. Call it before your loop takes on time-critical work, or run the
-Archive's part on a thread of its own.
+most for the message timeout, 10 seconds by default. Call it before your loop takes on time-critical work, or [send the
+request without waiting](failure-recovery.md#no-step-waits).
 
 | `check()` returns | What to do |
 | --- | --- |
@@ -219,7 +221,7 @@ To continue a recording that stopped:
 3. Call `archive.extend_recording`.
 4. Send nothing until `archive.poll_for_recording_id` [has found the recording](#waiting-for-a-recording).
 
-The publisher of the [reconnect example](../ergo-aeron/examples/reconnect.rs) does this.
+The writer of the [`failure_recovery` example](failure-recovery.md#the-writer) does this.
 
 If only the Archive crashes, your client and the live stream keep running, but nothing is recorded:
 
@@ -287,8 +289,9 @@ change one later, keep the `SharedHandler` that the setter returned, and change 
 After a crash, it takes the client some 10 seconds, by default, to find the Archive's connection gone. Until then a
 request can fail with a timeout or a connection error, after waiting up to 10 seconds. Then one call returns
 `NotConnected`, and later calls on that connection return `IllegalState`. If a request times out or fails to connect, take
-the Archive as gone and follow the steps below. Call `archive.do_work()` every few seconds
-on a connection that you keep: the Archive can close one that nobody reads.
+the Archive as gone and follow the steps below. To look without a request, call
+`archive.check_open()?` on each pass, as you call `client.check_open()?`. It never waits, and fails with `NotConnected` from
+the same moment on. Call `archive.do_work()` every few seconds on a connection that you keep: the Archive can close one that nobody reads.
 
 1. Drop the connection, its clones and the contexts from `retain_archive_context()`.
 2. Call `client.check_open()`. If the client has closed too, [create everything
@@ -296,5 +299,6 @@ on a connection that you keep: the Archive can close one that nobody reads.
 3. Connect again. A request that timed out may have worked, so look at which recordings and replays run
    before you repeat it.
 
-The [error handling example](../ergo-aeron/examples/archive_error_handling.rs) shows the errors. In a service, connect
-again [without blocking your loop](client-guide.md#driver-failure-and-reconnecting).
+[When something fails](failure-recovery.md) has a table for this and every other failure. The [error handling
+example](../ergo-aeron/examples/archive_error_handling.rs) shows the errors. In a service, connect
+again [without blocking your loop](failure-recovery.md).

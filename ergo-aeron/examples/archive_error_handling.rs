@@ -18,7 +18,7 @@
 //!    media driver with the archive, so it reconnects with a new client too.
 //!
 //! It goes through these one after the other, with calls that block. A service connects and
-//! reconnects inside its loop, without waiting: see the `reconnect` example.
+//! reconnects inside its loop, without waiting: see the `failure_recovery` example.
 //!
 //! Requires `java` on PATH (an embedded Java Archive is started for you). Outside the repository,
 //! set `ERGO_AERON_ARCHIVE_JAR` to an `aeron-all` jar.

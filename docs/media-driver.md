@@ -74,7 +74,7 @@ is shared memory. It is `aeron-<user name>` in `$TMPDIR` on macOS and in `%TEMP%
   every run leaves 47 MB.
 - After a crash, `aeronmd` refuses the directory for about 10 seconds, by default, with `Active media driver
   detected`. Let your supervisor keep restarting it. Then [the clients connect
-  again](client-guide.md#driver-failure-and-reconnecting).
+  again](failure-recovery.md).
 - When `/dev/shm` is full, a driver or client fails with `No space left on device`, or dies with SIGBUS (exit status
   135). Delete the directories of drivers that no longer run.
 - A Docker container has 64 MB of `/dev/shm` by default, which is too small. Start it with

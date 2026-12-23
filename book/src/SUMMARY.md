@@ -8,6 +8,7 @@
   - [Several receivers or several sources](docs/mdc_mds_guide.md)
 - [Archive](docs/archive.md)
   - [Archive guide](docs/archive-guide.md)
+- [When something fails](docs/failure-recovery.md)
 - [Media driver](docs/media-driver.md)
   - [Threads, buffers and back pressure](docs/media_driver_configuration_and_backpressure_guide.md)
   - [Driver extensions](docs/driver-extensions.md)

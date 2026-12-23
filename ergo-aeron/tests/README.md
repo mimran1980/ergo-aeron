@@ -9,6 +9,7 @@ The package on crates.io has these tests too. In the unpacked crate, run `cargo 
 | Client behaviour | `edge_cases`, `failed_connect` (Linux only), `lifecycle`, `non_ascii_paths`, `recording_position`, `soundness_regression` |
 | What arrives when a consumer stalls, a network path drops or a publisher stops | `delivery` |
 | Closing handles after the driver has gone | `recovery` |
+| A service against drivers and Archives that are killed, frozen and stopped (Unix, needs `java`) | `failure_recovery` (the example of that name) |
 | Archive (each starts a Java Archive: they need `java`, and build Aeron's jars with Gradle on first use) | `archive_edge_cases`, `authentication`, `non_blocking_recording` (the example of that name) |
 | Driver extensions | `driver_extensions` |
 | Idle strategies, chosen and read back in a crate that forbids `unsafe` | `idle_strategies` |

@@ -556,6 +556,9 @@ impl AeronArchive {
     /// - A response could not be read, for example one from an incompatible Archive version.
     /// - The conductor of an agent-invoker client failed. With a conductor thread, client faults go
     ///   to the client's error handler and [`Aeron::last_error`].
+    ///
+    /// To ask only whether the connection still lives, call [`Self::check_open`]. It takes no lock and
+    /// no response.
     #[inline]
     pub fn do_work(&self) -> Result<i32, AeronCError> {
         let aeron = self.aeron();
@@ -565,6 +568,48 @@ impl AeronArchive {
             0
         };
         Ok(conductor + self.poll_for_recording_signals()?)
+    }
+
+    /// Whether the connection to the Archive still lives. Looks once and never waits, so call it on each
+    /// pass of your loop, as you call [`Aeron::check_open`] for the client.
+    ///
+    /// It takes no response off the connection, so you can call it while a listing or an
+    /// [`AeronArchiveReplayMerge`] runs. It does not replace [`Self::do_work`], which returns the late
+    /// refusals of an Archive that is still there.
+    ///
+    /// ```no_run
+    /// # use ergo_aeron::*;
+    /// # fn pass(connection: &mut Option<AeronArchive>) {
+    /// if connection.as_ref().is_some_and(|archive| archive.check_open().is_err()) {
+    ///     // Drop it with everything that needs it, and connect again
+    ///     *connection = None;
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The Archive or the client has gone: [`AeronArchiveErrorCode::NotConnected`]. The connection does
+    /// not come back, so drop this handle and connect again. By default this shows about 10 seconds after
+    /// a crash of the Archive, and within a second after a clean stop. Until then, a request can fail
+    /// first.
+    #[inline]
+    pub fn check_open(&self) -> Result<(), AeronCError> {
+        if self.get_control_response_subscription().is_connected() {
+            Ok(())
+        } else {
+            Err(Self::not_connected())
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn not_connected() -> AeronCError {
+        AeronArchiveError {
+            code: AeronArchiveErrorCode::NotConnected,
+            message: "the connection to the Archive has ended: drop it and connect again".into(),
+        }
+        .into()
     }
 
     /// Looks once for this Archive's recording of session `session_id` on stream `stream_id`. Never

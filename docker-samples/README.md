@@ -54,7 +54,7 @@ When the driver dies:
 - The writer connects again in its loop. It tries for 30 seconds, then exits with the error.
 - The reader exits with an error, also when a recording ends. Kubernetes starts it again: at once the first time,
   then after 10 seconds, and later after up to 5 minutes. To connect again without that pause, use the
-  [loop of the guide](../docs/client-guide.md#driver-failure-and-reconnecting).
+  [loop of the guide](../docs/failure-recovery.md#the-example).
 - The writer sends a waiting price again on the new connection. If the writer's own process
   restarts, that price is lost.
 - Each connection of the writer makes a new recording. The reader always starts at the beginning
