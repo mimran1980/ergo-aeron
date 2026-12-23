@@ -12,7 +12,6 @@
 
 use ergo_aeron::testing::EmbeddedDriver;
 use ergo_aeron::*;
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const STREAM_ID: i32 = 1005;
@@ -29,6 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let aeron = Aeron::connect_dir(driver.dir())?;
 
+    // Both calls block until the driver answers. That is fine at start-up, before the transfer
     let publication = aeron
         .async_add_publication(AERON_IPC_STREAM, STREAM_ID)?
         .poll_blocking(Duration::from_secs(5))?;
@@ -129,10 +129,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // drain the tail until every byte has arrived
     let drain = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
     while receiver.received < FILE_SIZE as u64 && drain.elapsed() < Duration::from_secs(10) {
-        if assembler.poll(&subscription, |buf, hdr| on_message(&mut receiver, buf, hdr), 64)? == 0 {
-            sleep(Duration::from_millis(1));
-        }
+        idle.idle(assembler.poll(&subscription, |buf, hdr| on_message(&mut receiver, buf, hdr), 64)?);
     }
     let elapsed = start.elapsed();
 

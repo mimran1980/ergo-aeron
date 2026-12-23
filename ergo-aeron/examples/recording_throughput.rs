@@ -12,9 +12,8 @@
 //! cargo run --release --features archive,media-driver --example recording_throughput
 //! ```
 
-use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports};
+use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports, wait_for_recording};
 use ergo_aeron::*;
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const STREAM_ID: i32 = 1050;
@@ -34,6 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let aeron = Aeron::connect_dir(process.aeron_dir())?;
 
     let archive_context = process.archive_context(&aeron)?;
+    // Everything up to the measurement may block
     let archive = archive_context.connect(Duration::from_secs(20))?;
     println!("connected to archive");
 
@@ -43,7 +43,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let publication = aeron
         .async_add_exclusive_publication(AERON_IPC_STREAM, STREAM_ID)?
         .poll_blocking(Duration::from_secs(5))?;
-    let recording = archive.wait_for_recording(STREAM_ID, publication.session_id(), Duration::from_secs(5))?;
+    // For tests and measurements. A service never waits: see the non_blocking_recording example
+    let recording = wait_for_recording(&archive, STREAM_ID, publication.session_id(), Duration::from_secs(5))?;
 
     let message = vec![7u8; MESSAGE_LENGTH];
     let mut back_pressure = 0u64;
@@ -75,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if catchup_start.elapsed() > Duration::from_secs(30) {
             return Err("archiver did not catch up".into());
         }
-        sleep(Duration::from_millis(1));
+        idle.idle(0);
     }
     println!(
         "archiver caught up to position {target} {:.2?} after publishing finished",

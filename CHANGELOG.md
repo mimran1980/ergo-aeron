@@ -9,9 +9,14 @@
 - Windows on x86-64 (`x86_64-pc-windows-msvc`): the client, the Archive client, the media driver and the three driver
   programs, with prebuilt Aeron libraries. See [what differs
   there](https://mimran1980.github.io/ergo-aeron/BUILD.html#supported-targets).
-- `archive.wait_for_recording(stream_id, session_id, timeout)` waits until the Archive records a stream and returns its
-  `RecordingProgress`. `wait_for_recording_id` does it by recording ID. If there is no recording, the error says why
-  when time permits.
+- `archive.poll_for_recording(stream_id, session_id)` looks once for a running recording and returns its
+  `RecordingProgress`, or `None`. It never waits, so call it on each pass of your loop. `poll_for_recording_id` does it by
+  recording ID.
+- The [`non_blocking_recording`](https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/non_blocking_recording.rs)
+  example, a state machine for a service: it connects to the Archive, records and publishes in one loop that does not
+  wait.
+- For your tests, `testing::wait_for_recording(&archive, stream_id, session_id, timeout)` waits until the Archive records
+  a stream. `wait_for_recording_id` does it by recording ID. If there is no recording, the error says why when time permits.
 - `RecordingPos::find_counter_id_by_stream` finds a recording by its stream ID and session ID.
 - `MessageTooLong::new` is public, so that you can make an `AeronOfferError::MessageTooLong` in your own tests.
 - In a checkout, `just benchmark-embedded-ping-pong-rust-profiler` (macOS) and `just benchmark-ipc-throughput-rust-profiler`
@@ -20,6 +25,12 @@
 
 ### Changed
 
+- `Aeron::is_driver_active` looks once and never waits, so you can call it in a loop before you create a client, which
+  blocks while no driver runs. It no longer needs the `media-driver` feature, and it works where the driver's directory is
+  read-only.
+- The [`reconnect`](https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/reconnect.rs) example and the
+  writer of the Docker ticker sample connect again without blocking their loops. The other examples wait with an idle strategy, not with
+  a sleep.
 - `AeronImageConstants::subscription()` returns an `Option`. It is `None` in constants that you read after the stream of
   the image has ended.
 

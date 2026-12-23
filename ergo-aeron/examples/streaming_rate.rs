@@ -34,6 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let aeron = Aeron::connect_dir(driver.dir())?;
 
+    // Blocks until the driver answers. That is fine at start-up, before the loop
     let publication = aeron
         .async_add_publication(AERON_IPC_STREAM, STREAM_ID)?
         .poll_blocking(Duration::from_secs(5))?;

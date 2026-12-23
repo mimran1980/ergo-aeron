@@ -102,6 +102,19 @@ echo "test result: ok. 1 passed; 0 failed;"
                           ("- uses: a/b@v4", "full commit")]:
             self.rules("ci", {workflow: line + "\n"}, bad)
 
+    def test_blocking_rule(self):
+        example = "ergo-aeron/examples/new.rs"
+        self.rules("blocking", {example: "archive.poll_for_recording(7, session)?;\nsleep(MILLISECOND).await;\n"
+                                         "idle.idle(0);\n",
+                                "ergo-aeron/tests/new.rs": "testing::wait_for_recording(&archive, 7, session, TIMEOUT)?;\n",
+                                "ergo-aeron/examples/recording_throughput.rs": "wait_for_recording(&archive, 7, 1, TIMEOUT)?;\n"},
+                   None)
+        for line, bad in [("let r = archive.wait_for_recording(id, publication.session_id(), TIMEOUT)?;", "poll_for_recording"),
+                          ("let p = RecordingProgress::resolve(..); use ergo_aeron::testing::RecordingProgressExt;", "for tests only"),
+                          ("std::thread::sleep(Duration::from_millis(1));", "idle strategy")]:
+            self.rules("blocking", {example: line + "\n"}, bad)
+        self.rules("blocking", {example: "", "docs/new.md": "Call `wait_for_recording`.\n"}, "docs/new.md:1")
+
     def test_docs_rule(self):
         def git(*args):
             subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@localhost", *args], check=True,

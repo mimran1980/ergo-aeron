@@ -51,11 +51,14 @@ When the driver dies:
 
 - Kubernetes restarts it. The first restart fails with `Active media driver detected`,
   because the old files still look alive for 10 seconds. A later restart works.
-- The clients retry for 30 seconds, then exit with the error. Kubernetes restarts them.
+- The writer connects again in its loop. It tries for 30 seconds, then exits with the error.
+- The reader exits with an error, also when a recording ends. Kubernetes starts it again: at once the first time,
+  then after 10 seconds, and later after up to 5 minutes. To connect again without that pause, use the
+  [loop of the guide](../docs/client-guide.md#driver-failure-and-reconnecting).
 - The writer sends a waiting price again on the new connection. If the writer's own process
   restarts, that price is lost.
 - Each connection of the writer makes a new recording. The reader always starts at the beginning
-  of the newest one. A real service saves the recording ID and position,
+  of the newest one, once the writer records it. A real service saves the recording ID and position,
   [resumes there](../docs/client-guide.md#driver-failure-and-reconnecting) and then reads the later recordings.
 - Prices the driver accepted but the Archive had not yet written are lost.
 

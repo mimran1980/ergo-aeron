@@ -57,6 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let driver = EmbeddedDriver::launch()?;
     let aeron = Aeron::connect_dir(driver.dir())?;
 
+    // Both calls block until the driver answers. That is fine at start-up, before the loops
     let subscription = aeron.add_subscription(AERON_IPC_STREAM, STREAM_ID, Duration::from_secs(5))?;
     let publication = aeron.add_exclusive_publication(AERON_IPC_STREAM, STREAM_ID, Duration::from_secs(5))?;
 

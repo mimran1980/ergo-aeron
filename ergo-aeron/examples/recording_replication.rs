@@ -14,9 +14,9 @@
 //! cargo run --release --features archive,media-driver --example recording_replication
 //! ```
 
-use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports};
+use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports, wait_for_recording};
 use ergo_aeron::*;
-use std::thread::sleep;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const STREAM_ID: i32 = 1060;
@@ -25,6 +25,8 @@ const MESSAGES: u64 = 10_000;
 struct ArchiveInstance {
     aeron: Aeron,
     archive: AeronArchive,
+    /// The recording that stopped last.
+    stopped: Arc<Mutex<Option<i64>>>,
     control_request_channel: String,
     _process: EmbeddedArchiveMediaDriverProcess,
     _contexts: AeronContext,
@@ -46,17 +48,21 @@ fn start_archive(name: &str, first_port: u16) -> Result<ArchiveInstance, Box<dyn
     let aeron = Aeron::new(&aeron_context)?;
     aeron.start()?;
 
-    let archive = AeronArchive::connect(
-        &aeron,
-        process.control_request_channel(),
-        process.control_response_channel(),
-        Some(process.recording_events_channel()),
-        Duration::from_secs(20),
-    )?;
+    // `archive.do_work()` passes the Archive's signals to this closure
+    let stopped = Arc::new(Mutex::new(None));
+    let on_stop = stopped.clone();
+    let archive_context = process.archive_context(&aeron)?;
+    archive_context.set_recording_signal_consumer(Some(move |signal: &AeronArchiveRecordingSignalRef| {
+        if signal.signal() == Some(RecordingSignal::Stop) {
+            *on_stop.lock().unwrap() = Some(signal.recording_id());
+        }
+    }))?;
+    let archive = archive_context.connect(Duration::from_secs(20))?;
     println!("[{name}] archive up (control {control_request_channel})");
     Ok(ArchiveInstance {
         aeron,
         archive,
+        stopped,
         control_request_channel,
         _process: process,
         _contexts: aeron_context,
@@ -82,10 +88,11 @@ fn wait_until_recorded(
     timeout: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
     loop {
         match recording.check()? {
             RecordingState::Recording(recorded) if recorded >= position => return Ok(()),
-            RecordingState::Recording(_) if start.elapsed() < timeout => sleep(Duration::from_millis(1)),
+            RecordingState::Recording(_) if start.elapsed() < timeout => idle.idle(0),
             state => return Err(format!("the recording did not reach position {position}: {state:?}").into()),
         }
     }
@@ -105,7 +112,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .poll_blocking(Duration::from_secs(5))?;
     let timeout = Duration::from_secs(15);
     let session_id = publication.session_id();
-    let recording = src.archive.wait_for_recording(STREAM_ID, session_id, timeout)?;
+    // For tests, and here to prepare the source. A service never waits: see the non_blocking_recording example
+    let recording = wait_for_recording(&src.archive, STREAM_ID, session_id, timeout)?;
     let src_recording_id = recording.recording_id();
     let mut stop_position = 0;
     for i in 0..MESSAGES {
@@ -130,34 +138,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     println!("[dst] replication {replication_id} started");
 
-    // 3. Wait for the destination copy to reach the source stop position
+    // 3. The destination's copy stops when it is complete. Its signal says so without a request
     let start = Instant::now();
-    let mut replicated = None;
-    while start.elapsed() < Duration::from_secs(30) {
+    let mut idle = BackoffIdleStrategy::new();
+    let recording_id = loop {
         // One duty-cycle step: dispatches a recording signal, or returns the archive error
         // (this context has no archive error handler).
-        dst.archive
+        let work = dst
+            .archive
             .do_work()
             .map_err(|e| format!("destination archive error: {e}"))?;
-        let mut found = None;
-        dst.archive.list_recordings_fn(0, 100, |descriptor| {
-            if descriptor.stop_position() == stop_position {
-                found = Some((
-                    descriptor.recording_id(),
-                    descriptor.start_position(),
-                    descriptor.stop_position(),
-                    descriptor.session_id(),
-                ));
-            }
-        })?;
-        if let Some(descriptor) = found {
-            replicated = Some(descriptor);
-            break;
+        if let Some(recording_id) = *dst.stopped.lock().unwrap() {
+            break recording_id;
         }
-        sleep(Duration::from_millis(50));
-    }
-    let (recording_id, start_position, replicated_stop, replicated_session) =
-        replicated.ok_or("replication did not complete in time")?;
+        if start.elapsed() > Duration::from_secs(30) {
+            return Err("replication did not complete in time".into());
+        }
+        idle.idle(work);
+    };
+    // Now one request is enough. It blocks for a round trip, after the loop
+    let mut copy = (0, 0, 0);
+    dst.archive.list_recording_fn(recording_id, |descriptor| {
+        copy = (
+            descriptor.start_position(),
+            descriptor.stop_position(),
+            descriptor.session_id(),
+        );
+    })?;
+    let (start_position, replicated_stop, replicated_session) = copy;
     println!(
         "[dst] recording {} replicated: [{} .. {}] ({} bytes), source session {}",
         recording_id,

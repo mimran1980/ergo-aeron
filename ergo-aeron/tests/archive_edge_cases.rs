@@ -412,13 +412,11 @@ fn waiting_for_a_recording_tells_streams_with_one_session_id_apart() {
         aeron.add_exclusive_publication(channel, stream_id, TIMEOUT).unwrap()
     });
     let recordings = publications.each_ref().map(|publication| {
-        archive
-            .wait_for_recording(publication.stream_id(), publication.session_id(), TIMEOUT)
-            .unwrap()
+        testing::wait_for_recording(archive, publication.stream_id(), publication.session_id(), TIMEOUT).unwrap()
     });
     let [first, second] = &recordings;
     assert_ne!(first.recording_id(), second.recording_id());
-    let by_id = archive.wait_for_recording_id(second.recording_id(), TIMEOUT).unwrap();
+    let by_id = testing::wait_for_recording_id(archive, second.recording_id(), TIMEOUT).unwrap();
     assert_eq!(by_id.recording_id(), second.recording_id());
 
     eventually(|| publications[1].offer(b"only on the second stream").ok());
@@ -435,10 +433,10 @@ fn waiting_for_a_recording_tells_streams_with_one_session_id_apart() {
         .start_recording(&other_channel, 7421, SourceLocation::Local, AutoStop::Enabled)
         .unwrap();
     let _other = aeron.add_exclusive_publication(&other_channel, 7421, TIMEOUT).unwrap();
-    let error = eventually(|| archive.wait_for_recording(7421, 17, TIMEOUT).err());
+    let error = eventually(|| testing::wait_for_recording(archive, 7421, 17, TIMEOUT).err());
     assert!(error.to_string().contains("on different channels"), "{error}");
     assert!(publications[1].get_archive_position().is_err());
-    assert!(archive.wait_for_recording_id(second.recording_id(), TIMEOUT).is_ok());
+    assert!(testing::wait_for_recording_id(archive, second.recording_id(), TIMEOUT).is_ok());
 }
 
 #[test]
@@ -455,14 +453,17 @@ fn waiting_for_a_recording_says_why_there_is_none() {
     };
 
     timed_out(
-        archive.wait_for_recording(7430, 99, short),
+        testing::wait_for_recording(archive, 7430, 99, short),
         "no recording of session 99 on stream 7430",
     );
-    timed_out(archive.wait_for_recording_id(12345, short), "no recording 12345");
+    timed_out(
+        testing::wait_for_recording_id(archive, 12345, short),
+        "no recording 12345",
+    );
 
     let Recorded { recording_id, end, .. } = record(archive, aeron, &[b"message"], false);
     let stopped = format!("recording {recording_id} stopped at position {end}");
-    timed_out(archive.wait_for_recording_id(recording_id, short), &stopped);
+    timed_out(testing::wait_for_recording_id(archive, recording_id, short), &stopped);
 
     // The Archive accepts the request, and refuses once it sees that the publication starts at 0
     let channel = c"aeron:ipc?term-length=64k";
@@ -478,7 +479,7 @@ fn waiting_for_a_recording_says_why_there_is_none() {
         )
         .unwrap();
     let _publication = aeron.add_exclusive_publication(channel, stream_id, TIMEOUT).unwrap();
-    let error = archive.wait_for_recording_id(recording_id, TIMEOUT).unwrap_err();
+    let error = testing::wait_for_recording_id(archive, recording_id, TIMEOUT).unwrap_err();
     assert!(error.to_string().contains("cannot extend recording"), "{error}");
 }
 
@@ -501,7 +502,7 @@ fn waiting_for_a_recording_needs_a_client_of_the_archives_driver() {
         .unwrap()
         .connect(TIMEOUT)
         .unwrap();
-    let progress = archive.wait_for_recording_id(recorded.recording_id, TIMEOUT).unwrap();
+    let progress = testing::wait_for_recording_id(&archive, recorded.recording_id, TIMEOUT).unwrap();
     assert_eq!(progress.check().unwrap(), RecordingState::Recording(recorded.end));
 
     let other_driver = ergo_aeron::testing::EmbeddedDriver::launch().unwrap();
@@ -512,13 +513,78 @@ fn waiting_for_a_recording_needs_a_client_of_the_archives_driver() {
         .unwrap()
         .connect(TIMEOUT)
         .unwrap();
-    let error = archive
-        .wait_for_recording_id(recorded.recording_id, Duration::from_millis(50))
-        .unwrap_err();
+    let error = testing::wait_for_recording_id(&archive, recorded.recording_id, Duration::from_millis(50)).unwrap_err();
     assert!(
         error.to_string().contains("not on this client's media driver"),
         "{error}"
     );
+}
+
+#[test]
+#[serial]
+fn one_look_finds_a_recording_only_while_it_runs() {
+    let running = start_archive();
+    let (archive, aeron) = (&running.archive, &running.aeron);
+    let channel = c"aeron:ipc?term-length=64k";
+    let publication = aeron.add_exclusive_publication(channel, 7440, TIMEOUT).unwrap();
+    let look = || archive.poll_for_recording(7440, publication.session_id()).unwrap();
+    assert!(look().is_none(), "nothing has asked for a recording");
+    assert!(archive.poll_for_recording_id(0).unwrap().is_none());
+
+    let subscription_id = archive
+        .start_recording(channel, 7440, SourceLocation::Local, AutoStop::Enabled)
+        .unwrap();
+    let recording = eventually(look);
+    let recording_id = recording.recording_id();
+    let by_id = archive.poll_for_recording_id(recording_id).unwrap().unwrap();
+    assert_eq!(by_id.recording_id(), recording_id);
+    assert_eq!(by_id.check().unwrap(), RecordingState::Recording(0));
+
+    archive.stop_recording_subscription(subscription_id).unwrap();
+    eventually(|| (recording.check().unwrap() == RecordingState::Stopped).then_some(()));
+    assert!(look().is_none(), "the recording has stopped");
+    assert!(archive.poll_for_recording_id(recording_id).unwrap().is_none());
+}
+
+#[test]
+#[serial]
+fn one_look_does_not_choose_between_two_recordings() {
+    let running = start_archive();
+    let (archive, aeron) = (&running.archive, &running.aeron);
+    let [port] = find_unused_udp_ports(17650).unwrap();
+    let udp = format!("aeron:udp?endpoint=localhost:{port}|session-id=18|term-length=64k").into_c_string();
+    let _publications = [c"aeron:ipc?session-id=18|term-length=64k", udp.as_c_str()].map(|channel| {
+        archive
+            .start_recording(channel, 7441, SourceLocation::Local, AutoStop::Enabled)
+            .unwrap();
+        aeron.add_exclusive_publication(channel, 7441, TIMEOUT).unwrap()
+    });
+    let error = eventually(|| archive.poll_for_recording(7441, 18).err());
+    assert!(error.to_string().contains("on different channels"), "{error}");
+    for recording_id in [0, 1] {
+        let recording = archive.poll_for_recording_id(recording_id).unwrap().unwrap();
+        assert_eq!(recording.recording_id(), recording_id);
+    }
+}
+
+#[test]
+#[serial]
+fn one_look_from_another_driver_is_an_error() {
+    let running = start_archive();
+    let recorded = record(&running.archive, &running.aeron, &[b"message"], true);
+    let other_driver = ergo_aeron::testing::EmbeddedDriver::launch().unwrap();
+    let client = Aeron::connect_dir(other_driver.dir()).unwrap();
+    let context = running.process.archive_context(&client).unwrap();
+    let archive = context.connect(TIMEOUT).unwrap();
+    for error in [
+        archive.poll_for_recording(7311, 1).unwrap_err(),
+        archive.poll_for_recording_id(recorded.recording_id).unwrap_err(),
+    ] {
+        assert!(
+            error.to_string().contains("not on this client's media driver"),
+            "{error}"
+        );
+    }
 }
 
 /// The test Archive keeps Aeron's default, so a test sees what production would: the spy that

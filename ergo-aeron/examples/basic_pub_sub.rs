@@ -86,6 +86,7 @@ fn publish(publication: &AeronPublication, message: &[u8], running: &AtomicBool)
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (driver, aeron) = embedded_client()?;
 
+    // Blocks until the driver answers. That is fine at start-up, before the loop
     let subscription = aeron.add_subscription(AERON_IPC_STREAM, STREAM_ID, Duration::from_secs(5))?;
 
     let running = Arc::new(AtomicBool::new(true));

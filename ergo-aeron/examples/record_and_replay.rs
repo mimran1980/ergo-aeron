@@ -1,8 +1,8 @@
 //! # Record and Replay example
 //!
 //! Ports Aeron's `RecordedBasicPublisher` + `ReplayedBasicSubscriber`: record a stream to the
-//! Aeron Archive, then replay it from the start. Registration and publishing use
-//! bounded waits and back off when a retry can succeed.
+//! Aeron Archive, then replay it from the start. It does one thing after the other, as a tool can.
+//! The `non_blocking_recording` example does it in the loop of a service.
 //!
 //! Requires a running Aeron **Java** Archive. This example starts one for you via the
 //! `ergo_aeron::testing` harness, so `java` must be on `PATH`. In the repository checkout the
@@ -17,7 +17,6 @@
 
 use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports};
 use ergo_aeron::*;
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 /// Offers `message`, trying again for up to 5 s while the publication refuses it.
@@ -32,18 +31,43 @@ fn offer(publication: &AeronPublication, message: &[u8]) -> Result<i64, AeronOff
     }
 }
 
+// ANCHOR: find_recording
+/// Looks for the recording of `publication` until the Archive records it.
+fn find_recording(
+    archive: &AeronArchive,
+    publication: &AeronPublication,
+    timeout: Duration,
+) -> Result<RecordingProgress, Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
+    loop {
+        // Returns the error of an Archive that cannot record
+        let work = archive.do_work()?;
+        // Looks once, and never waits
+        if let Some(recording) = archive.poll_for_recording(publication.stream_id(), publication.session_id())? {
+            return Ok(recording);
+        }
+        if start.elapsed() > timeout {
+            return Err("the Archive does not record the stream".into());
+        }
+        idle.idle(work);
+    }
+}
+// ANCHOR_END: find_recording
+
 // ANCHOR: recording_progress
-/// Waits until the Archive has recorded everything up to `position`.
+/// Checks the recording until the Archive has everything up to `position`.
 fn wait_until_recorded(
     recording: &RecordingProgress,
     position: i64,
     timeout: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
     loop {
         match recording.check()? {
             RecordingState::Recording(recorded) if recorded >= position => return Ok(()),
-            RecordingState::Recording(_) if start.elapsed() < timeout => sleep(Duration::from_millis(1)),
+            RecordingState::Recording(_) if start.elapsed() < timeout => idle.idle(0),
             state => return Err(format!("the recording did not reach position {position}: {state:?}").into()),
         }
     }
@@ -70,7 +94,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("connected to archive");
 
     // ANCHOR: record
-    // Start recording, wait until the Archive has joined the stream, then publish.
+    // Start recording, look until the Archive has joined the stream, then publish.
+    // `start_recording` and `add_publication` block. That is fine at start-up, before your loop.
     let channel = "aeron:ipc";
     let stream_id = 4001;
     let timeout = Duration::from_secs(10);
@@ -81,7 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         AutoStop::Enabled,
     )?;
     let publication = aeron.add_publication(&cformat!("{channel}"), stream_id, timeout)?;
-    let recording = archive.wait_for_recording(stream_id, publication.session_id(), timeout)?;
+    let recording = find_recording(&archive, &publication, timeout)?;
 
     const MSG_COUNT: usize = 50;
     let mut published_position = 0;
@@ -100,6 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ANCHOR: replay
     // Replay from the start to a stream of its own. By default the replay ends at the recorded position.
+    // `start_replay` and `add_subscription` block, so call them before the loop that reads.
     let replay_stream_id = 4002;
     let replay_params = AeronArchiveReplayParams::builder().position(0).build()?;
     let replay_session_id = archive.start_replay(
@@ -114,10 +140,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // These messages fit in one fragment each, so every call of the closure is a whole message.
     let mut received = 0usize;
     let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
     while received < MSG_COUNT && start.elapsed() < Duration::from_secs(20) {
-        if replay_sub.poll_fragments(|_message, _header| received += 1, 100)? == 0 {
-            sleep(Duration::from_millis(1));
-        }
+        let fragments = replay_sub.poll_fragments(|_message, _header| received += 1, 100)?;
+        idle.idle(fragments);
     }
     // ANCHOR_END: replay
     println!("replayed {received}/{MSG_COUNT} messages");

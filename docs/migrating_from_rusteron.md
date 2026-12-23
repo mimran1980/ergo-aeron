@@ -115,9 +115,9 @@ has the complete list, with what is safe and what is `unsafe`.
 | `poll_fn` and `controlled_poll_fn` on a persistent subscription | `poll_messages` and `controlled_poll_messages`. Every poll there returns a `WorkCount` |
 | `archive.archive_proxy()` | `archive.proxy()` |
 | `RecordingPos::find_counter_id_by_session_in_archive(r, id, archive)` | `find_counter_id_by_session(r, id, Some(archive))`, which returns `Option<i32>`. The same for `find_counter_id_by_recording_id_in_archive`. `find_counter_id_by_recording_id(r, id)` takes a third argument, `None` for any Archive |
-| `publication.is_archive_position_with(length)` | `RecordingProgress::new(&client, counter_id)?`, then `check()?` in your loop |
+| `publication.is_archive_position_with(length)` | `archive.poll_for_recording(stream_id, session_id)?` until it returns a `RecordingProgress`, then its `check()?` in your loop |
 | `counters.aeron_archive_recording_pos_find_counter_id_by_recording_id(id, archive)` and the raw calls beside it | The same calls return `Option`. `RecordingPos` has the easier ones |
-| `RecordingPos::get_recording_id_block` | `archive.wait_for_recording(stream_id, session_id, timeout)?.recording_id()` |
+| `RecordingPos::get_recording_id_block` | [`archive.poll_for_recording(stream_id, session_id)?`](archive-guide.md#waiting-for-a-recording) on each pass of your loop, until it returns a `RecordingProgress`. Then `progress.recording_id()`. It does not block |
 | `AeronArchiveReplayMerge::new(.., Aeron::epoch_clock(), 10_000)` | `new(.., Duration::from_secs(10))`, or `new_at` with a `ReplayMergeClock` |
 | `persistent_subscription_builder()?` | `PersistentSubscriptionBuilder::new()?`. `live_stream_id`, `replay_stream_id`, `recording_id`, `start_position` and `listener` return the builder, not a `Result`: drop the `?` |
 | `start_from_live()?`, `start_from_beginning()?`, `start_position(n)?` | `start_position(StartPosition::Live)`, `StartPosition::Beginning`, `StartPosition::At(n)` |
@@ -129,7 +129,7 @@ has the complete list, with what is safe and what is `unsafe`.
 | `find_unused_udp_port`, `is_udp_port_available` at the crate root | The same names in `ergo_aeron::testing` |
 | `context.set_receiver_group_tag(true, tag)` | `set_receiver_group_tag(Some(tag))`, or `None` for no tag |
 | `context.apply_cgroup_cpuset_affinity()?`, then `set_thread_affinity_on_start()` | `set_thread_affinity_on_start()?` alone, after you set the CPUs. Both now fail when a thread cannot run on its CPU |
-| `Aeron::is_driver_active(dir, timeout_ms, Some(log))` | `Aeron::is_driver_active(dir, Duration)`, which returns `bool` and needs the `media-driver` feature |
+| `Aeron::is_driver_active(dir, timeout_ms, Some(log))` | `Aeron::is_driver_active(dir, Duration)`, which returns `bool` and never waits |
 | `context.set_unicast_flow_control::<T>()?`, `set_name_resolver::<T>()?`, `set_port_manager(..)?` and the other extension setters | Drop the `?` where the compiler refuses it: those setters return nothing. `set_name_resolver_fn`, `set_name_resolver_instance` and the interceptor calls can still fail |
 | `AeronArchiveContext::set_aeron_directory_name(dir)`, which had no effect on a connection | `Aeron::connect_dir(dir)`, then `set_aeron(&client)` |
 | `context.set_resolver_name(name)` | `AeronDriverContext::new_with_resolver_name(name, DriverIdleStrategies::default())` |

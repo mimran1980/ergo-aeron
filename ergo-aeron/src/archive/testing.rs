@@ -1,7 +1,7 @@
 use crate::IntoCString;
 use crate::{
-    Aeron, AeronArchive, AeronArchiveContext, AeronCError, AeronContext, AeronErrorType, RecordingPos,
-    RecordingProgress, RecordingState,
+    Aeron, AeronArchive, AeronArchiveContext, AeronArchiveError, AeronArchiveErrorCode, AeronCError, AeronContext,
+    AeronErrorType, RecordingPos, RecordingProgress, RecordingState,
 };
 use log::{error, info};
 use std::path::{Path, PathBuf};
@@ -579,7 +579,154 @@ macro_rules! skip_unless_java {
     };
 }
 
-/// Waits up to `wait` for [`RecordingPos::find_counter_id_by_session`] to find a counter.
+/// The loop of every wait in this module: calls `look` at least once, then once a millisecond until it
+/// finds something. Returns `None` once `wait` has passed.
+fn look_until<T>(
+    wait: Duration,
+    mut look: impl FnMut() -> Result<Option<T>, AeronCError>,
+) -> Result<Option<T>, AeronCError> {
+    let start = Instant::now();
+    loop {
+        if let Some(found) = look()? {
+            return Ok(Some(found));
+        }
+        let left = wait.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(left.min(Duration::from_millis(1)));
+    }
+}
+
+fn time_until(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+/// For tests: blocks until `archive` records session `session_id` on stream `stream_id`, for at most
+/// `timeout`. A service must not wait. It calls [`AeronArchive::poll_for_recording`] on each pass of
+/// its loop, as the [`non_blocking_recording`] example does.
+///
+/// Call it after [`AeronArchive::start_recording`] or [`AeronArchive::extend_recording`], once the
+/// publication exists. It calls [`AeronArchive::do_work`] and looks once a millisecond. Shortly before
+/// the time is up, it asks the Archive why there is no recording.
+///
+/// ```no_run
+/// # use ergo_aeron::*;
+/// # use std::time::Duration;
+/// # fn f(client: &Aeron, archive: &AeronArchive) -> Result<(), Box<dyn std::error::Error>> {
+/// let timeout = Duration::from_secs(5);
+/// archive.start_recording(c"aeron:ipc", 7, SourceLocation::Local, AutoStop::Enabled)?;
+/// let publication = client.add_publication(c"aeron:ipc", 7, timeout)?;
+/// let recording = testing::wait_for_recording(archive, 7, publication.session_id(), timeout)?;
+/// assert_eq!(recording.check()?, RecordingState::Recording(0));
+/// # Ok(()) }
+/// ```
+///
+/// [`non_blocking_recording`]: https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/non_blocking_recording.rs
+///
+/// # Errors
+///
+/// - Time is up: [`AeronErrorType::TimedOut`]. The message says whether the Archive has no such
+///   recording or has one that stopped. With a timeout of a few milliseconds there may be no time to
+///   ask the Archive.
+/// - The errors of [`AeronArchive::do_work`] and [`AeronArchive::poll_for_recording`].
+pub fn wait_for_recording(
+    archive: &AeronArchive,
+    stream_id: i32,
+    session_id: i32,
+    timeout: Duration,
+) -> Result<RecordingProgress, AeronCError> {
+    wait_or_explain(
+        archive,
+        timeout,
+        || archive.poll_for_recording(stream_id, session_id),
+        |deadline| {
+            let last = request_until(archive, deadline, || {
+                archive.find_last_matching_recording(0, c"", stream_id, session_id)
+            });
+            match last {
+                Ok(Some(recording_id)) => why_not_recording(archive, recording_id, deadline),
+                Ok(None) => format!("the Archive has no recording of session {session_id} on stream {stream_id}"),
+                Err(error) => error.to_string(),
+            }
+        },
+    )
+}
+
+/// For tests: [`wait_for_recording`] for a recording whose ID you know. A service calls
+/// [`AeronArchive::poll_for_recording_id`] on each pass of its loop.
+///
+/// # Errors
+///
+/// As for [`wait_for_recording`], but an ID always matches one recording.
+pub fn wait_for_recording_id(
+    archive: &AeronArchive,
+    recording_id: i64,
+    timeout: Duration,
+) -> Result<RecordingProgress, AeronCError> {
+    wait_or_explain(
+        archive,
+        timeout,
+        || archive.poll_for_recording_id(recording_id),
+        |deadline| why_not_recording(archive, recording_id, deadline),
+    )
+}
+
+/// Looks until `timeout`. In its last quarter, or its last second, `why` asks the Archive for the reason.
+fn wait_or_explain(
+    archive: &AeronArchive,
+    timeout: Duration,
+    look: impl Fn() -> Result<Option<RecordingProgress>, AeronCError>,
+    why: impl FnOnce(Instant) -> String,
+) -> Result<RecordingProgress, AeronCError> {
+    let deadline = Instant::now() + timeout;
+    let look = || {
+        // The Archive can accept a request and report only here that it cannot record
+        archive.do_work()?;
+        look()
+    };
+    let time_to_ask = (timeout / 4).min(Duration::from_secs(1));
+    if let Some(progress) = look_until(timeout - time_to_ask, look)? {
+        return Ok(progress);
+    }
+    let reason = if time_until(deadline).is_zero() {
+        "there was no time to ask the Archive why".into()
+    } else {
+        why(deadline)
+    };
+    look_until(time_until(deadline), look)?
+        .ok_or_else(|| timed_out(format!("the recording did not start within {timeout:?}: {reason}")))
+}
+
+fn why_not_recording(archive: &AeronArchive, recording_id: i64, deadline: Instant) -> String {
+    match request_until(archive, deadline, || archive.get_stop_position(recording_id)) {
+        Ok(Some(position)) => format!("recording {recording_id} stopped at position {position}"),
+        Ok(None) => format!("recording {recording_id} is running, but its counter is not there yet"),
+        Err(error) if error.code == AeronArchiveErrorCode::UnknownRecording => {
+            format!("the Archive has no recording {recording_id}")
+        }
+        Err(error) => error.to_string(),
+    }
+}
+
+/// Runs one request that gives up at `deadline`, or after the message timeout if that is sooner.
+fn request_until<T>(
+    archive: &AeronArchive,
+    deadline: Instant,
+    request: impl FnOnce() -> Result<T, AeronArchiveError>,
+) -> Result<T, AeronArchiveError> {
+    // C has no other limit for one request. The connection has a context of its own, and only this
+    // thread uses it. The setter only stores the number
+    let context = archive.get_archive_context();
+    let usual = context.get_message_timeout();
+    let _ = context.set_message_timeout(usual.min(time_until(deadline)));
+    let result = request();
+    let _ = context.set_message_timeout(usual);
+    result
+}
+
+/// For tests: waits up to `wait` for [`RecordingPos::find_counter_id_by_session`] to find a counter.
+/// With an Archive connection, use [`wait_for_recording`], which also checks the stream.
 ///
 /// # Errors
 ///
@@ -590,21 +737,21 @@ pub fn find_counter_id_by_session_blocking(
     archive_id: Option<i64>,
     wait: Duration,
 ) -> Result<i32, AeronCError> {
-    let start = Instant::now();
-    loop {
-        if let Some(counter_id) = RecordingPos::find_counter_id_by_session(counters_reader, session_id, archive_id) {
-            return Ok(counter_id);
-        }
-        if start.elapsed() >= wait {
-            return Err(timed_out(format!(
-                "no recording position counter for session {session_id} within {wait:?}"
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    look_until(wait, || {
+        Ok(RecordingPos::find_counter_id_by_session(
+            counters_reader,
+            session_id,
+            archive_id,
+        ))
+    })?
+    .ok_or_else(|| {
+        timed_out(format!(
+            "no recording position counter for session {session_id} within {wait:?}"
+        ))
+    })
 }
 
-/// Waits up to `wait` for [`RecordingPos::get_recording_id`] to read the recording ID of
+/// For tests: waits up to `wait` for [`RecordingPos::get_recording_id`] to read the recording ID of
 /// `counter_id`.
 ///
 /// # Errors
@@ -616,16 +763,16 @@ pub fn get_recording_id_blocking(
     counter_id: i32,
     wait: Duration,
 ) -> Result<i64, AeronCError> {
-    let start = Instant::now();
-    loop {
-        match RecordingPos::get_recording_id(counters_reader, counter_id) {
-            Ok(recording_id) => return Ok(recording_id),
-            Err(error) if start.elapsed() >= wait => {
-                return Err(timed_out(format!("counter {counter_id} after {wait:?}: {error}")));
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
+    let mut last_error = None;
+    let found = look_until(wait, || {
+        Ok(RecordingPos::get_recording_id(counters_reader, counter_id)
+            .map_err(|error| last_error = Some(error))
+            .ok())
+    })?;
+    found.ok_or_else(|| {
+        let error = last_error.map(|error| error.to_string()).unwrap_or_default();
+        timed_out(format!("counter {counter_id} after {wait:?}: {error}"))
+    })
 }
 
 fn timed_out(message: String) -> AeronCError {
@@ -647,8 +794,11 @@ pub enum RecordingWait {
     TimedOut(i64),
 }
 
-/// Blocking waits on a recording, for tests. An application calls [`RecordingProgress::check`]
-/// from its own loop.
+/// Blocking waits on a recording, for tests. A service calls [`AeronArchive::poll_for_recording`] and
+/// then [`RecordingProgress::check`] on each pass of its loop.
+///
+/// The two `resolve` calls need no Archive connection. With one, use [`wait_for_recording`]: it checks
+/// the stream too, and says why there is no recording.
 ///
 /// Each method sleeps a millisecond between checks and runs an agent-invoker client's conductor.
 pub trait RecordingProgressExt: Sized {
@@ -706,20 +856,20 @@ impl RecordingProgressExt for RecordingProgress {
     }
 
     fn wait_until(&self, position: i64, deadline: Instant) -> Result<RecordingWait, AeronCError> {
-        loop {
+        let mut last_seen = 0;
+        let ended = look_until(time_until(deadline), || {
             drive(&self.aeron)?;
-            let seen = match self.check()? {
-                RecordingState::Recording(seen) if seen >= position => return Ok(RecordingWait::Reached(seen)),
-                RecordingState::Recording(seen) => seen,
-                RecordingState::Stopped => return Ok(RecordingWait::Stopped),
-                RecordingState::CounterReplaced => return Ok(RecordingWait::CounterReplaced),
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(RecordingWait::TimedOut(seen));
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(1)));
-        }
+            Ok(match self.check()? {
+                RecordingState::Recording(seen) if seen >= position => Some(RecordingWait::Reached(seen)),
+                RecordingState::Recording(seen) => {
+                    last_seen = seen;
+                    None
+                }
+                RecordingState::Stopped => Some(RecordingWait::Stopped),
+                RecordingState::CounterReplaced => Some(RecordingWait::CounterReplaced),
+            })
+        })?;
+        Ok(ended.unwrap_or(RecordingWait::TimedOut(last_seen)))
     }
 }
 
@@ -729,21 +879,15 @@ fn resolve_progress(
     wanted: std::fmt::Arguments,
     find: impl Fn() -> Option<i32>,
 ) -> Result<RecordingProgress, AeronCError> {
-    loop {
+    look_until(time_until(deadline), || {
         drive(aeron)?;
-        if let Some(counter_id) = find()
-            && let Ok(progress) = RecordingProgress::new(aeron, counter_id)
-        {
-            return Ok(progress);
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(timed_out(format!(
-                "no recording position counter for {wanted} before the deadline"
-            )));
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(1)));
-    }
+        Ok(find().and_then(|counter_id| RecordingProgress::new(aeron, counter_id).ok()))
+    })?
+    .ok_or_else(|| {
+        timed_out(format!(
+            "no recording position counter for {wanted} before the deadline"
+        ))
+    })
 }
 
 /// Runs an agent-invoker client's conductor, so a long wait keeps the client alive.

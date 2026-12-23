@@ -251,15 +251,27 @@ process keeps running and must create everything again.
 To reconnect:
 
 1. Drop the client and everything made from it.
-2. Create a new client. Without a running driver, this waits up to the driver timeout and returns an error.
-   Try again, but not for ever: a wrong setting fails every time.
-3. Connect to the Archive again.
-4. Create your publications and subscriptions again.
+2. Create a new client. **Without a running driver, this blocks** for the driver timeout, and then returns an error. So
+   first call `Aeron::is_driver_active(dir, Duration::from_secs(3))` on each pass, until it returns `true`. It looks once
+   and never waits. Try again, but not for ever: a wrong setting fails every time.
+3. Connect to the Archive again, with `async_connect` and `poll`.
+4. Create your publications and subscriptions again, with the `async_add_` calls and `poll`.
 
-One function can create all of it, and a loop can run it again after each error:
+**A service does this in its loop, one look on each pass, and goes on with its other work.** The [reconnect
+example](../ergo-aeron/examples/reconnect.rs) is a state machine for it. This part connects:
 
 ```rust,ignore
 {{#include ../ergo-aeron/examples/reconnect.rs:connect}}
+```
+
+Some steps still wait for an answer: `async_connect` and the `build` of a persistent subscription for the media driver,
+and each Archive request for the Archive. They come at the start of a session, before messages flow. If your other work
+cannot wait for some milliseconds, give the Archive a thread of its own.
+
+This is the loop. After an error it drops everything, pauses, and connects again:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/reconnect.rs:run}}
 ```
 
 To end the process instead, call `context.exit_on_error()?` before you create the client. On a client error it
@@ -322,29 +334,49 @@ Where you keep the copy depends on the message:
    store it. Never store the recording's own position, because the recording can be far ahead of you.
 4. Start the persistent subscription at the stored position. Do this after a restart, and also when
    `on_live_left` runs. The old subscription would continue after messages that may not be recorded.
-5. When `check` says that the recording stopped, connect to the Archive again. Then ask for its ID and look up the
-   counter again.
+5. When `check` says that the recording stopped, connect to the Archive again. Then look for the recording again with
+   `poll_for_recording_id`.
 
 The [reconnect example](../ergo-aeron/examples/reconnect.rs) kills the driver and the Archive, restarts them, and
 checks that the consumer and the recording have every message. Its publisher and consumer are threads that stay
 alive, so it keeps their state in memory. It has one recording and finds it by its stream ID. **In your program, save
-the recording ID with each position**, because two channels can use the same stream ID. This is the publisher's loop.
-`sent` counts the messages in the queue that this session has sent:
+the recording ID with each position**, because two channels can use the same stream ID.
 
-```rust,ignore
-{{#include ../ergo-aeron/examples/reconnect.rs:publish}}
-```
-
-After a restart, it continues the recording:
+On a new connection, the publisher adds a publication that continues the recording. `sent` counts the messages in the
+queue that this session has sent:
 
 ```rust,ignore
 {{#include ../ergo-aeron/examples/reconnect.rs:resume_recording}}
 ```
 
-The consumer's loop. `left_live` is set by the listener's `on_live_left`:
+Then the loop calls this on each pass:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/reconnect.rs:publish}}
+```
+
+`record` makes the one request that is left:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/reconnect.rs:record}}
+```
+
+The consumer subscribes at its stored position:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/reconnect.rs:subscribe}}
+```
+
+On each pass it reads. `left_live` is set by the listener's `on_live_left`:
 
 ```rust,ignore
 {{#include ../ergo-aeron/examples/reconnect.rs:consume}}
+```
+
+It reads how far the recording has got from shared memory, not with a request:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/reconnect.rs:look_at_the_recording}}
 ```
 
 And what it does with each message:
@@ -404,6 +436,7 @@ A clean stop loses messages as well if the publisher is still sending. Stop in t
 To look at a running driver, use [`aeron-stat`](media-driver.md#read-driver-statistics) first. To read the same
 data from your own program:
 
+- `Aeron::is_driver_active(dir, timeout)` says whether a driver runs there. It needs no client, and never waits.
 - `AeronCnc::read(dir, closure)` opens the driver's file for one look. It needs no client.
 - `AeronCnc::open(dir)?` keeps it open. Read its counters and `driver_heartbeat_ms()` as often as you like. The
   heartbeat is `None` after a clean stop of the driver.

@@ -17,6 +17,9 @@
 //!    in `Unknown(code)`. Reconnect with bounded retries. This example stops the
 //!    media driver with the archive, so it reconnects with a new client too.
 //!
+//! It goes through these one after the other, with calls that block. A service connects and
+//! reconnects inside its loop, without waiting: see the `reconnect` example.
+//!
 //! Requires `java` on PATH (an embedded Java Archive is started for you). Outside the repository,
 //! set `ERGO_AERON_ARCHIVE_JAR` to an `aeron-all` jar.
 //!
@@ -28,7 +31,6 @@ use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_por
 use ergo_aeron::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -85,9 +87,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .async_add_publication(c"aeron:ipc", 5000)?
         .poll_blocking(Duration::from_secs(5))?;
     let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
     while signals.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(10) {
-        archive.do_work()?;
-        sleep(Duration::from_millis(1));
+        idle.idle(archive.do_work()?);
     }
     assert!(signals.load(Ordering::SeqCst) >= 1, "no recording signal");
     // the recording stops with its publication; the STOP signal arrives on a later do_work

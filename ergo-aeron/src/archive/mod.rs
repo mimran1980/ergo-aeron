@@ -90,7 +90,8 @@ mod recovery_tests;
 use std::cell::Cell;
 use std::os::raw::c_int;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
 
 pub mod testing;
 
@@ -356,7 +357,7 @@ pub enum RecordingState {
 
 /// A recording's progress, read from its position counter.
 ///
-/// Look the counter up once, create this with [`Self::new`], then call [`Self::check`] to read the
+/// Get it once from [`AeronArchive::poll_for_recording`], then call [`Self::check`] to read the
 /// position. Each check also confirms that the counter still belongs to this recording. Aeron
 /// frees the counter when a recording stops and may give its id to another recording, so a plain
 /// counter read can return the old position forever, or another recording's position.
@@ -371,7 +372,8 @@ pub struct RecordingProgress {
 impl RecordingProgress {
     /// Follows the recording that owns position counter `counter_id`. Never blocks.
     ///
-    /// Look the id up with [`RecordingPos::find_counter_id_by_session`]. When publications choose
+    /// If you have an [`AeronArchive`], call [`AeronArchive::poll_for_recording`] instead. Without one,
+    /// look the id up with [`RecordingPos::find_counter_id_by_session`]. When publications choose
     /// their own session ids, two recordings can share one, so use
     /// [`RecordingPos::find_counter_id_by_recording_id`] then. The Archive creates the counter a
     /// moment after a recording starts: while the lookup returns `None`, try it again on a later
@@ -565,139 +567,112 @@ impl AeronArchive {
         Ok(conductor + self.poll_for_recording_signals()?)
     }
 
-    /// Waits until this Archive records session `session_id` on stream `stream_id`. Returns the
-    /// recording's progress, which has its ID and its position.
+    /// Looks once for this Archive's recording of session `session_id` on stream `stream_id`. Never
+    /// waits.
     ///
-    /// Call it after [`Self::start_recording`] or [`Self::extend_recording`], once the publication
-    /// exists. The Archive starts to record a moment after either call returns.
+    /// After [`Self::start_recording`] or [`Self::extend_recording`], call it on each pass of your loop
+    /// until it returns the recording's progress. The Archive starts to record a moment after either
+    /// call returns. Then stop looking, and call [`RecordingProgress::check`].
     ///
-    /// Cost: it blocks the thread, and scans every counter on the driver once a millisecond. Use it at
-    /// start-up. In a loop that must not wait, use [`RecordingPos::find_counter_id_by_stream`].
+    /// `None` means that the Archive does not record this session now: not yet, or no longer. Set a
+    /// deadline of your own. While you look, also call [`Self::do_work`] on each pass. Neither call
+    /// waits, and `do_work` tells you what went wrong:
     ///
-    /// Your client must use the Archive's own media driver, and the Archive must be 1.49 or later. The
-    /// wait calls [`Self::do_work`], so it also keeps an agent-invoker client alive.
+    /// - An Archive that accepted the request and then could not record sends an error. `do_work`
+    ///   returns it, or passes it to the error handler of the Archive context.
+    /// - A recording that started and stopped between two looks sends its start and stop signals.
+    ///   `do_work` passes them to the consumer that you set with
+    ///   [`AeronArchiveContext::set_recording_signal_consumer`].
     ///
-    /// `Ok` means that the Archive has started to record. It can still stop at once, for example when it
-    /// cannot write its file, so go on calling [`RecordingProgress::check`].
+    /// If neither says anything, the channel or the stream ID of [`Self::start_recording`] is probably
+    /// not the publication's. Only the Archive knows for sure. Asking it blocks for one round trip a
+    /// request, so do it after you have given up: [`Self::find_last_matching_recording`], then
+    /// [`Self::get_stop_position`].
+    ///
+    /// Your client must use the Archive's own media driver, and the Archive must be 1.49 or later.
+    ///
+    /// Cost: each look scans every counter on the driver twice. If other work in the loop cannot wait
+    /// for that, look once a millisecond.
     ///
     /// ```no_run
     /// # use ergo_aeron::*;
-    /// # use std::time::Duration;
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let client = Aeron::connect_default()?;
-    /// # let archive = AeronArchive::connect(&client, "aeron:ipc", "aeron:ipc", None, Duration::from_secs(5))?;
-    /// let timeout = Duration::from_secs(5);
-    /// archive.start_recording(c"aeron:ipc", 7, SourceLocation::Local, AutoStop::Enabled)?;
-    /// let publication = client.add_publication(c"aeron:ipc", 7, timeout)?;
-    /// let recording = archive.wait_for_recording(7, publication.session_id(), timeout)?;
+    /// # use std::time::{Duration, Instant};
+    /// # fn do_other_work() -> i32 { 0 }
+    /// # fn f(archive: &AeronArchive, publication: &AeronPublication) -> Result<(), Box<dyn std::error::Error>> {
+    /// let deadline = Instant::now() + Duration::from_secs(5);
+    /// let mut idle = BackoffIdleStrategy::new();
+    /// let recording = loop {
+    ///     let work = archive.do_work()?;
+    ///     if let Some(recording) = archive.poll_for_recording(7, publication.session_id())? {
+    ///         break recording;
+    ///     }
+    ///     if Instant::now() > deadline {
+    ///         return Err("the Archive does not record".into());
+    ///     }
+    ///     idle.idle(work + do_other_work());
+    /// };
     /// println!("recording {}: {:?}", recording.recording_id(), recording.check()?);
     /// # Ok(()) }
     /// ```
     ///
+    /// The [`non_blocking_recording`] example does this in a state machine, from the connection to the
+    /// Archive onwards.
+    ///
+    /// [`non_blocking_recording`]: https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/non_blocking_recording.rs
+    ///
     /// # Errors
     ///
-    /// - Time is up: [`AeronErrorType::TimedOut`]. The message says whether the Archive has no such
-    ///   recording, has one that stopped, or uses another media driver. With a timeout of a few
-    ///   milliseconds there may be no time to ask the Archive.
-    /// - The Archive refused to record when it saw the publication, for example because its disk is
-    ///   full. If the Archive context has an error handler, the handler gets this error, and the wait
-    ///   goes on until its time is up.
-    /// - The connection to the Archive is lost.
-    /// - Recordings of two channels match. Then use [`Self::wait_for_recording_id`].
-    pub fn wait_for_recording(
+    /// Looking again does not help:
+    ///
+    /// - The Archive is not on your client's media driver, or it is older than 1.49.
+    /// - The connection to the Archive has ended.
+    /// - Recordings of two channels match. Then use [`Self::poll_for_recording_id`].
+    pub fn poll_for_recording(
         &self,
         stream_id: i32,
         session_id: i32,
-        timeout: Duration,
-    ) -> Result<RecordingProgress, AeronCError> {
+    ) -> Result<Option<RecordingProgress>, AeronCError> {
         let archive_id = Some(self.get_archive_id());
-        self.wait_for_counter(
-            timeout,
-            |aeron| {
-                RecordingPos::find_counter_id_by_stream(&aeron.counters_reader(), stream_id, session_id, archive_id)
-            },
-            |deadline| {
-                let last = self.request_until(deadline, |archive| {
-                    archive.find_last_matching_recording(0, c"", stream_id, session_id)
-                });
-                match last {
-                    Ok(Some(recording_id)) => self.why_not_recording(recording_id, deadline),
-                    Ok(None) => format!("the Archive has no recording of session {session_id} on stream {stream_id}"),
-                    Err(error) => error.to_string(),
-                }
-            },
-        )
+        self.poll_for_counter(|aeron| {
+            RecordingPos::find_counter_id_by_stream(&aeron.counters_reader(), stream_id, session_id, archive_id)
+        })
     }
 
-    /// [`Self::wait_for_recording`] for a recording whose ID you know, such as one that you
-    /// continue with [`Self::extend_recording`].
+    /// [`Self::poll_for_recording`] for a recording whose ID you know, such as one that you continue
+    /// with [`Self::extend_recording`].
     ///
     /// # Errors
     ///
-    /// As for [`Self::wait_for_recording`], but an ID always matches one recording.
-    pub fn wait_for_recording_id(
-        &self,
-        recording_id: i64,
-        timeout: Duration,
-    ) -> Result<RecordingProgress, AeronCError> {
+    /// As for [`Self::poll_for_recording`], but an ID always matches one recording.
+    pub fn poll_for_recording_id(&self, recording_id: i64) -> Result<Option<RecordingProgress>, AeronCError> {
         let archive_id = Some(self.get_archive_id());
-        self.wait_for_counter(
-            timeout,
-            |aeron| {
-                Ok(RecordingPos::find_counter_id_by_recording_id(
-                    &aeron.counters_reader(),
-                    recording_id,
-                    archive_id,
-                ))
-            },
-            |deadline| self.why_not_recording(recording_id, deadline),
-        )
+        self.poll_for_counter(|aeron| {
+            Ok(RecordingPos::find_counter_id_by_recording_id(
+                &aeron.counters_reader(),
+                recording_id,
+                archive_id,
+            ))
+        })
     }
 
-    /// Repeats `find` until the counter that it finds can be read. Shortly before the time is up, it
-    /// calls `why` once to ask the Archive for the reason, and then goes on looking.
-    fn wait_for_counter(
+    fn poll_for_counter(
         &self,
-        timeout: Duration,
-        find: impl Fn(&Aeron) -> Result<Option<i32>, AeronCError>,
-        why: impl Fn(Instant) -> String,
-    ) -> Result<RecordingProgress, AeronCError> {
+        find: impl FnOnce(&Aeron) -> Result<Option<i32>, AeronCError>,
+    ) -> Result<Option<RecordingProgress>, AeronCError> {
         let aeron = self.aeron_owned().ok_or_else(|| {
             AeronCError::with_message(-1, "the archive was made from a raw pointer, without a client")
         })?;
-        let start = Instant::now();
-        let time_to_ask = (timeout / 4).min(Duration::from_secs(1));
-        let mut same_driver = false;
-        let mut reason = None;
-        loop {
-            // The Archive can accept a request and report only here that it cannot record
-            self.do_work()?;
-            same_driver = same_driver || self.is_on_the_driver_of(&aeron);
-            if same_driver
-                && let Some(counter_id) = find(&aeron)?
-                && let Ok(progress) = RecordingProgress::new(&aeron, counter_id)
-            {
-                return Ok(progress);
-            }
-            let left = timeout.saturating_sub(start.elapsed());
-            if left.is_zero() {
-                break;
-            }
-            if same_driver && reason.is_none() && left <= time_to_ask {
-                reason = Some(why(Instant::now() + left));
-            } else {
-                std::thread::sleep(left.min(Duration::from_millis(1)));
-            }
+        // The Archive makes this counter before it answers the connection, so it cannot appear later
+        if !self.is_on_the_driver_of(&aeron) {
+            return Err(AeronCError::with_message(
+                -1,
+                "the Archive is not on this client's media driver, it is older than 1.49, or the connection to it has \
+                 ended",
+            ));
         }
-        let reason = if same_driver {
-            reason.unwrap_or_else(|| "there was no time to ask the Archive why".into())
-        } else {
-            "the Archive is not on this client's media driver, or it is older than 1.49".into()
-        };
-        Err(AeronCError::with_message(
-            AeronErrorType::TimedOut.code(),
-            format!("the recording did not start within {timeout:?}: {reason}"),
-        ))
+        let counter_id = find(&aeron)?;
+        // An error here means that the driver still writes the counter, or has just freed it
+        Ok(counter_id.and_then(|counter_id| RecordingProgress::new(&aeron, counter_id).ok()))
     }
 
     /// Whether this connection's Archive uses the media driver of `aeron`, where it shows each
@@ -713,35 +688,6 @@ impl AeronArchive {
                 found |= type_id == AERON_COUNTER_ARCHIVE_CONTROL_SESSION_TYPE_ID && counter_key.starts_with(&key);
             });
         found
-    }
-
-    /// Runs one request that gives up at `deadline`, or after the message timeout if that is sooner.
-    fn request_until<T>(
-        &self,
-        deadline: Instant,
-        request: impl FnOnce(&Self) -> Result<T, AeronArchiveError>,
-    ) -> Result<T, AeronArchiveError> {
-        // C has no other limit for one request. The connection has a context of its own, and only this
-        // thread uses it. The setter only stores the number
-        let context = self.get_archive_context();
-        let usual = context.get_message_timeout();
-        let left = deadline.saturating_duration_since(Instant::now());
-        let _ = context.set_message_timeout(usual.min(left));
-        let result = request(self);
-        let _ = context.set_message_timeout(usual);
-        result
-    }
-
-    #[cold]
-    fn why_not_recording(&self, recording_id: i64, deadline: Instant) -> String {
-        match self.request_until(deadline, |archive| archive.get_stop_position(recording_id)) {
-            Ok(Some(position)) => format!("recording {recording_id} stopped at position {position}"),
-            Ok(None) => format!("recording {recording_id} is running, but its counter is not there yet"),
-            Err(error) if error.code == AeronArchiveErrorCode::UnknownRecording => {
-                format!("the Archive has no recording {recording_id}")
-            }
-            Err(error) => error.to_string(),
-        }
     }
 
     /// Find the matching recording with the highest recording id. The predicate sees the borrowed
@@ -828,7 +774,7 @@ macro_rules! impl_archive_position_methods {
             /// - Nothing records this publication now.
             /// - Another channel has a recorded publication with the same stream ID and session ID, which can
             ///   happen if you choose session IDs yourself. Then follow the recording by its ID, with
-            ///   [`AeronArchive::wait_for_recording_id`].
+            ///   [`AeronArchive::poll_for_recording_id`].
             ///
             /// Cost: every call takes a mutex, clones the client handle and scans every counter on
             /// the driver. For a UDP publication it also allocates a string. To read the position more than once, use [`RecordingProgress`]: it
@@ -946,6 +892,8 @@ impl AeronArchivePersistentSubscription {
     /// later change reaching this subscription. A context creates one subscription, so a second
     /// call with a clone of it returns an error.
     /// Set a Rust-owned client on the context or on its archive context before creating.
+    ///
+    /// It blocks as long as [`PersistentSubscriptionBuilder::build`] does.
     pub fn create(
         ctx: AeronArchivePersistentSubscriptionContext,
         listener: Option<Box<dyn PersistentSubscriptionListener>>,
@@ -1388,6 +1336,10 @@ impl PersistentSubscriptionBuilder {
 
     /// Build the persistent subscription, which keeps its Aeron client and archive context
     /// open until it closes.
+    ///
+    /// Cost: it blocks for four round trips to the media driver, some 140 ms with a default client, and at
+    /// most for the driver timeout each. Build it before your loop takes on time-critical work. A client
+    /// from [`AeronContext::with_idle_strategy`] with a shorter sleep makes it faster.
     pub fn build(mut self) -> Result<AeronArchivePersistentSubscription, AeronCError> {
         let subscription = AeronArchivePersistentSubscription::create(self.ctx, self.listener.take())?;
         if let Some(inner) = subscription.inner.as_owned() {
@@ -2609,9 +2561,9 @@ mod tests {
         for by_id in [false, true] {
             let start = Instant::now();
             let result = if by_id {
-                archive.wait_for_recording_id(0, timeout)
+                testing::wait_for_recording_id(&archive, 0, timeout)
             } else {
-                archive.wait_for_recording(1, 1, timeout)
+                testing::wait_for_recording(&archive, 1, 1, timeout)
             };
             let elapsed = start.elapsed();
             assert!(result.is_err());
@@ -2642,7 +2594,7 @@ mod tests {
             // The publication appears while the wait runs
             let publication = aeron.async_add_exclusive_publication(channel, stream_id)?;
             let timeout = Duration::from_micros(round as u64 * 200);
-            if let Err(error) = archive.wait_for_recording(stream_id, 17, timeout) {
+            if let Err(error) = testing::wait_for_recording(&archive, stream_id, 17, timeout) {
                 assert!(!error.to_string().contains("media driver"), "round {round}: {error}");
             }
             publication.poll_blocking(valgrind_timeout(30))?;
@@ -2677,12 +2629,12 @@ mod tests {
                 .add_exclusive_publication(channel, 1650, valgrind_timeout(30))
                 .unwrap()
         });
-        let recording = local.wait_for_recording(1650, 17, valgrind_timeout(30))?;
+        let recording = testing::wait_for_recording(&local, 1650, 17, valgrind_timeout(30))?;
 
         let timeout = Duration::from_millis(500);
         for result in [
-            remote.wait_for_recording(1650, 17, timeout),
-            remote.wait_for_recording_id(recording.recording_id(), timeout),
+            testing::wait_for_recording(&remote, 1650, 17, timeout),
+            testing::wait_for_recording_id(&remote, recording.recording_id(), timeout),
         ] {
             let error = result.expect_err("this is the progress of the local Archive");
             assert!(

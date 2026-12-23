@@ -53,7 +53,8 @@ This makes the flag that SIGTERM clears:
 ```
 
 Check it in your message loop and in the loop that [connects again](client-guide.md#driver-failure-and-reconnecting). If
-the driver is down, an attempt to connect can delay the stop by the driver timeout, 10 seconds by default.
+the driver is down, creating a client blocks for the driver timeout, 10 seconds by default, and delays the stop. So first
+check that `Aeron::is_driver_active` returns `true`, as that loop does.
 
 If you use only `aeron:ipc`, the sender and receiver have nothing to do. Set `AERON_THREADING_MODE=SHARED`, leave out the
 `AFFINITY` and `IDLE_STRATEGY` settings, and give the driver `cpu: "1"`.

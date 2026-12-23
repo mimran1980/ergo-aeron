@@ -88,6 +88,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+- `connect_dir`, `add_subscription` and `add_publication` block until the driver answers. Call them at start-up, before
+  your loop.
 - `offer` and `poll_fragments` never wait. Call them in a loop.
 - `idle` is an **idle strategy**: it decides how the loop waits. This one waits a little longer each time. On a dedicated
   core, use `BusySpinIdleStrategy`, which never sleeps.

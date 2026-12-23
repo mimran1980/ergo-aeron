@@ -12,7 +12,6 @@
 use ergo_aeron::testing::{EmbeddedDriver, find_unused_udp_ports};
 use ergo_aeron::*;
 use std::collections::HashSet;
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 // ANCHOR: manual_subscription
@@ -28,6 +27,7 @@ fn manual_subscription(
         builder.media(Media::Udp)?.control_mode(ControlMode::Manual)?;
         builder.build()?
     };
+    // This call and `add_destination` block until the driver answers. That is fine at start-up
     let subscription = aeron
         .async_add_subscription(&mds_channel, STREAM_ID)?
         .poll_blocking(Duration::from_secs(5))?;
@@ -71,9 +71,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .poll_blocking(Duration::from_secs(5))?;
 
     let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
     while (!publication_a.is_connected() || !publication_b.is_connected()) && start.elapsed() < Duration::from_secs(10)
     {
-        sleep(Duration::from_millis(10));
+        idle.idle(0);
     }
     assert!(
         publication_a.is_connected() && publication_b.is_connected(),
@@ -90,13 +91,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut seen: HashSet<String> = HashSet::new();
     let start = Instant::now();
     while seen.len() < 2 && start.elapsed() < Duration::from_secs(5) {
-        subscription.poll_fragments(
+        let fragments = subscription.poll_fragments(
             |buf, _hdr| {
                 seen.insert(String::from_utf8_lossy(buf).to_string());
             },
             16,
         )?;
-        sleep(Duration::from_millis(1));
+        idle.idle(fragments);
     }
     assert!(
         seen.contains("feed-A") && seen.contains("feed-B"),

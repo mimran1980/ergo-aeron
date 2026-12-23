@@ -11,6 +11,9 @@
 //! cargo run --release --features archive,media-driver --example persistent_subscription
 //! ```
 //!
+//! It connects and adds its publication with calls that block, as a program can do at start-up. The
+//! `non_blocking_recording` example does those steps in a loop too.
+//!
 //! See [persistent subscriptions](https://mimran1980.github.io/ergo-aeron/docs/archive-guide.html#persistent-subscriptions) and the upstream docs.
 //! <https://github.com/aeron-io/aeron/wiki/Persistent-Subscriptions>
 
@@ -18,7 +21,6 @@ use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_por
 use ergo_aeron::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 /// Offers `message`, trying again for up to 5 s while the publication refuses it.
@@ -56,6 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let archive_context = process.archive_context(&aeron)?;
 
+    // This call, `start_recording` and `poll_blocking` block. That is fine at start-up, before the loops
     let archive = archive_context.connect(Duration::from_secs(20))?;
     println!("connected to archive");
 
@@ -73,14 +76,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("seeded 10 historical messages");
 
-    // 2. Get the recording ID, and wait until the Archive has recorded what we published.
-    let recording = archive.wait_for_recording(stream_id, publication.session_id(), Duration::from_secs(5))?;
-    let recording_id = recording.recording_id();
+    // 2. Get the recording ID, and see the Archive record what we published. Neither call waits, so
+    //    a service can do its other work on each pass of this loop.
     let published = RecordingState::Recording(publication.position());
     let start = Instant::now();
-    while recording.check()? != published && start.elapsed() < Duration::from_secs(5) {
-        sleep(Duration::from_millis(10));
-    }
+    let mut idle = BackoffIdleStrategy::new();
+    let mut found = None;
+    let recording_id = loop {
+        let work = archive.do_work()?;
+        match &found {
+            None => found = archive.poll_for_recording(stream_id, publication.session_id())?,
+            Some(recording) if recording.check()? == published => break recording.recording_id(),
+            Some(_) => {}
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            return Err("the Archive did not record the history in time".into());
+        }
+        idle.idle(work);
+    };
 
     // 3. Listener records the replay -> live transition. State is shared via Arc so
     //    the instance handed to the builder and the one this thread reads stay in sync
@@ -152,9 +165,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             100,
         )?;
-        if work.is_idle() {
-            sleep(Duration::from_millis(1));
-        }
+        idle.idle(work.get());
     }
 
     let joined_count = joined.load(Ordering::SeqCst);

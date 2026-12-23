@@ -36,7 +36,7 @@ your code uses. Read the [migration guide](migrating_from_rusteron.md) first. It
 | `error_log_exists(&[u8]) -> bool` | safe | `error_log_exists(&[u8]) -> Result<bool, AeronCError>` | safe |  |
 | `error_log_read(&[u8], &Handler<F, P>, i64) -> usize` | safe | `error_log_read(&[u8], &Handler<F, P>, i64) -> Result<usize, AeronCError>` | safe |  |
 | `error_log_read_fn(&[u8], F, i64) -> usize` | safe | `error_log_read_fn(&[u8], F, i64) -> Result<usize, AeronCError>` | safe |  |
-| `is_driver_active(&CStr, i64, log callback) -> bool` | safe | `is_driver_active(&CStr, Duration) -> bool` | safe | Requires media-driver. Enable media-driver and pass a Duration. No client-only call or caller log function. |
+| `is_driver_active(&CStr, i64, log callback) -> bool` | safe | `is_driver_active(&CStr, Duration) -> bool` | safe | Pass a Duration. No log function. Looks once, and works where the directory is read-only. |
 | — | — | `last_error(&self) -> Option<AeronCError>` | safe |  |
 | `new_blocking(&AeronContext, Duration) -> Result<Self, AeronCError>` | safe | `new(&AeronContext) -> Result<Self, AeronCError>` | safe | Set the driver timeout on the context first. One initialisation attempt. Retry failures yourself if you need the old loop and TimedOut result. |
 | `realpath(&CStr, &mut [u8]) -> &str` | unsafe | `realpath(&CStr, &mut [u8]) -> Result<String, AeronCError>` | safe |  |
@@ -256,8 +256,8 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_drive
 | `stop_recording_subscription(&self, i64) -> Result<i32, AeronArchiveError>` | safe | `stop_recording_subscription(&self, RecordingSubscriptionId) -> Result<i32, AeronArchiveError>` | safe |  |
 | `stop_replay(&self, i64) -> Result<i32, AeronArchiveError>` | safe | `stop_replay(&self, ReplaySessionId) -> Result<i32, AeronArchiveError>` | safe |  |
 | `try_stop_recording_subscription(&self, i64) -> Result<bool, AeronArchiveError>` | safe | `try_stop_recording_subscription(&self, RecordingSubscriptionId) -> Result<bool, AeronArchiveError>` | safe |  |
-| — | — | `wait_for_recording(&self, i32, i32, Duration) -> Result<RecordingProgress, AeronCError>` | safe | Waits until the Archive records a stream ID and session ID. |
-| — | — | `wait_for_recording_id(&self, i64, Duration) -> Result<RecordingProgress, AeronCError>` | safe |  |
+| — | — | `poll_for_recording(&self, i32, i32) -> Result<Option<RecordingProgress>, AeronCError>` | safe | Looks once for the recording of a stream ID and session ID. |
+| — | — | `poll_for_recording_id(&self, i64) -> Result<Option<RecordingProgress>, AeronCError>` | safe | Looks once for a recording ID. |
 
 ## `AeronArchiveContext`
 
@@ -495,7 +495,7 @@ Unchanged, but these no longer return an error when the context is already in us
 | `find_counter_id_by_session(&AeronCountersReader, i32) -> i32` | safe | `find_counter_id_by_session(&AeronCountersReader, i32, Option<i64>) -> Option<i32>` | safe |  |
 | `find_counter_id_by_session_in_archive(&AeronCountersReader, i32, i64) -> i32` | safe | `find_counter_id_by_session(&AeronCountersReader, i32, Option<i64>) -> Option<i32>` | safe | Pass Some(archive_id). None in the result means no counter. |
 | — | — | `find_counter_id_by_stream(&AeronCountersReader, i32, i32, Option<i64>) -> Result<Option<i32>, AeronCError>` | safe | Checks the stream ID too. |
-| `get_recording_id_block(&AeronCountersReader, i32, Duration) -> Result<i64, AeronCError>` | safe | `testing::get_recording_id_blocking(&AeronCountersReader, i32, Duration) -> Result<i64, AeronCError>` | safe | In production poll RecordingPos::get_recording_id. On expiry the test helper returns TimedOut. Only the message retains the last lookup error. |
+| `get_recording_id_block(&AeronCountersReader, i32, Duration) -> Result<i64, AeronCError>` | safe | `testing::get_recording_id_blocking(&AeronCountersReader, i32, Duration) -> Result<i64, AeronCError>` | safe | In production call AeronArchive::poll_for_recording in your loop. On expiry the test helper returns TimedOut. Only the message retains the last lookup error. |
 
 ## `AeronArchiveRecordingSubscriptionDescriptor`
 
@@ -747,6 +747,8 @@ Unchanged, but these no longer return an error when the context is already in us
 | `find_counter_id_by_session_in_archive_blocking(&AeronCountersReader, i32, i64, Duration) -> Result<i32, AeronCError>` | safe | `find_counter_id_by_session_blocking(&AeronCountersReader, i32, Option<i64>, Duration) -> Result<i32, AeronCError>` | safe | Pass Some(archive_id) before the timeout. |
 | `find_unused_udp_port(u16) -> Option<u16>` | safe | `find_unused_udp_port(u16) -> Option<u16>` | safe | Available with all features. Starts at a process offset and skips reserved ports. |
 | — | — | `find_unused_udp_ports(u16) -> Option<[u16; N]>` | safe |  |
+| — | — | `wait_for_recording(&AeronArchive, i32, i32, Duration) -> Result<RecordingProgress, AeronCError>` | safe | For tests. Blocks. In production call AeronArchive::poll_for_recording in your loop. |
+| — | — | `wait_for_recording_id(&AeronArchive, i64, Duration) -> Result<RecordingProgress, AeronCError>` | safe | For tests. Blocks. In production call AeronArchive::poll_for_recording_id in your loop. |
 | `set_panic_hook()` | safe | — | — | Install your test hook with std::panic::set_hook. No bundled hook formats a backtrace for the IDE and aborts the process. |
 
 ## `testing::EmbeddedDriver`

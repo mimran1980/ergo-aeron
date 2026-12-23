@@ -5,7 +5,8 @@
 //!
 //! This example drives the async poller's [`poll()`](AeronAsyncAddPublication::poll) from a
 //! hand-written loop, interleaving other work while the publication comes up. The same shape
-//! applies to subscriptions (`async_add_subscription` + `poll()`) and to the archive client.
+//! applies to subscriptions (`async_add_subscription` + `poll()`) and to the archive client, as the
+//! `non_blocking_recording` example shows.
 //!
 //! Run it:
 //!
@@ -54,23 +55,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     println!("publishing to {} on stream id {STREAM_ID}", CHANNEL.to_str()?);
 
-    // Publication duty cycle
+    // Publication duty cycle: one message every 100 ms, with a timer and not a sleep
     let mut count: u64 = 0;
+    let mut next_message = Instant::now();
     idle.reset();
     while running.load(Ordering::SeqCst) {
-        let mut buf = MESSAGE.to_vec();
-        buf.extend_from_slice(count.to_string().as_bytes());
-        let work_count = match publication.offer(&buf) {
-            Ok(_pos) => {
-                count += 1;
-                1
+        let mut work_count = 0;
+        if Instant::now() >= next_message {
+            let mut buf = MESSAGE.to_vec();
+            buf.extend_from_slice(count.to_string().as_bytes());
+            match publication.offer(&buf) {
+                Ok(_pos) => {
+                    count += 1;
+                    next_message = Instant::now() + Duration::from_millis(100);
+                    work_count = 1;
+                }
+                Err(e) if e.is_retryable() => {}
+                Err(e) => return Err(format!("publication gone: {e}").into()),
             }
-            Err(e) if e.is_retryable() => 0,
-            Err(e) => return Err(format!("publication gone: {e}").into()),
-        };
+        }
         // Interleave the non-publication work with the publish loop.
         idle.idle(work_count + do_other_work());
-        std::thread::sleep(Duration::from_millis(100));
     }
 
     println!("published {count} messages; shutting down");

@@ -22,7 +22,6 @@ use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_por
 use ergo_aeron::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 fn poll_until_live(
@@ -31,6 +30,7 @@ fn poll_until_live(
 ) -> Result<usize, Box<dyn std::error::Error>> {
     let mut received = 0;
     let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
     while !ps.is_live() {
         if ps.has_failed() {
             return Err(format!("persistent subscription failed: {:?}", ps.get_failure_reason_owned()).into());
@@ -43,9 +43,7 @@ fn poll_until_live(
         {
             return Err(error.into());
         }
-        ps.poll_messages(|_message, _| received += 1, 100)?;
-        // This example publishes and polls on one thread, so it paces both.
-        sleep(Duration::from_millis(1));
+        idle.idle(ps.poll_messages(|_message, _| received += 1, 100)?.get());
     }
     Ok(received)
 }
@@ -63,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let aeron = Aeron::connect_dir(process.aeron_dir())?;
 
     let archive_context = process.archive_context(&aeron)?;
+    // This call, `start_recording` and `poll_blocking` block. That is fine at start-up, before the loops
     let archive = archive_context.connect(Duration::from_secs(20))?;
     println!("connected to archive");
 
@@ -76,29 +75,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         SourceLocation::Local,
         AutoStop::Enabled,
     )?;
-    let mut publication = aeron
+    let publication = aeron
         .async_add_exclusive_publication(&cformat!("{live_channel}"), stream_id)?
         .poll_blocking(Duration::from_secs(5))?;
+    let session_id = publication.session_id();
     let start = Instant::now();
-    while !publication.is_connected() && start.elapsed() < Duration::from_secs(5) {
-        sleep(Duration::from_millis(10));
-    }
-    let seed_start = Instant::now();
-    for i in 0..10 {
-        let m = format!("Seed-{i}");
-        loop {
-            match publication.offer(m.as_bytes()) {
-                Ok(_) => break,
-                Err(e) if e.is_retryable() && seed_start.elapsed() < Duration::from_secs(5) => {
-                    sleep(Duration::from_millis(1));
+    let mut idle = BackoffIdleStrategy::new();
+    // Look once a pass until the Archive records, then send
+    let mut recording = None;
+    let mut seeded = 0;
+    while seeded < 10 {
+        let mut work = archive.do_work()?;
+        if recording.is_none() {
+            recording = archive.poll_for_recording(stream_id, session_id)?;
+        } else {
+            match publication.offer(format!("Seed-{seeded}").as_bytes()) {
+                Ok(_) => {
+                    seeded += 1;
+                    work += 1;
                 }
+                Err(e) if e.is_retryable() => {}
                 Err(e) => return Err(e.into()),
             }
         }
+        if start.elapsed() > Duration::from_secs(5) {
+            return Err("the Archive did not record the history in time".into());
+        }
+        idle.idle(work);
     }
-    let session_id = publication.session_id();
-    let recording = archive.wait_for_recording(stream_id, session_id, Duration::from_secs(5))?;
-    let recording_id = recording.recording_id();
+    let recording_id = recording.ok_or("nothing is recorded")?.recording_id();
     println!("recording id {recording_id}, seeded 10 messages");
 
     struct FailoverListener {
@@ -163,8 +168,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (code, msg) = ps.get_failure_reason_owned().unwrap_or((-1, "unknown".into()));
             return Err(format!("persistent subscription failed during outage ({code}): {msg}").into());
         }
-        ps.poll_messages(|_buf, _hdr| {}, 100)?;
-        sleep(Duration::from_millis(10));
+        idle.idle(ps.poll_messages(|_buf, _hdr| {}, 100)?.get());
     }
     assert!(left.load(Ordering::SeqCst) >= 1, "never detected loss of live stream");
     println!(
@@ -179,18 +183,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let resumed = live_channel.parse::<AeronUriStringBuilder>()?;
     resumed.session_id(SessionId::Id(session_id))?;
     resumed.set_initial_position(stopped_at, initial_term_id, term_buffer_length as i32)?;
-    publication = aeron
-        .async_add_exclusive_publication(&resumed.build()?, stream_id)?
-        .poll_blocking(Duration::from_secs(5))?;
+    // Poll this too, because the loop must go on reading while the driver adds the publication
+    let adding = aeron.async_add_exclusive_publication(&resumed.build()?, stream_id)?;
+    let mut publication = None;
     let start = Instant::now();
     while joined.load(Ordering::SeqCst) < 2 && start.elapsed() < Duration::from_secs(30) {
         if ps.has_failed() {
             let (code, msg) = ps.get_failure_reason_owned().unwrap_or((-1, "unknown".into()));
             return Err(format!("persistent subscription failed on rejoin ({code}): {msg}").into());
         }
-        let _ = publication.offer(b"live-beat");
-        ps.poll_messages(|_buf, _hdr| {}, 100)?;
-        sleep(Duration::from_millis(1));
+        match &publication {
+            None => publication = adding.poll()?,
+            Some(publication) => {
+                let _ = publication.offer(b"live-beat");
+            }
+        }
+        idle.idle(ps.poll_messages(|_buf, _hdr| {}, 100)?.get());
     }
 
     let joined_count = joined.load(Ordering::SeqCst);

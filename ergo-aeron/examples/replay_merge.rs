@@ -17,7 +17,6 @@
 
 use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports};
 use ergo_aeron::*;
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const STREAM_ID: i32 = 1042;
@@ -60,6 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     archive_context.set_recording_signal_consumer(Some(|signal: &AeronArchiveRecordingSignalRef| {
         println!("recording {}: {:?}", signal.recording_id(), signal.signal());
     }))?;
+    // `connect` blocks. That is fine at start-up, before your loop.
     // Starts the recording and receives its signals
     let archive = archive_context.connect(Duration::from_secs(20))?;
     // Only for the merge, which drops the signals that arrive on its connection
@@ -81,8 +81,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         AutoStop::Enabled,
     )?;
 
-    // The Archive joins over the network. What you send before that is not recorded
-    let recording = archive.wait_for_recording(STREAM_ID, session_id, Duration::from_secs(10))?;
+    // The Archive joins over the network. What you send before that is not recorded, so look for the
+    // recording on each pass of the loop until it is there
+    let start = Instant::now();
+    let mut idle = BackoffIdleStrategy::new();
+    let recording = loop {
+        let work = archive.do_work()?;
+        if let Some(recording) = archive.poll_for_recording(STREAM_ID, session_id)? {
+            break recording;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err("the Archive does not record the stream".into());
+        }
+        idle.idle(work);
+    };
 
     // Publish the history on this thread as fast as flow control allows.
     let mut published = 0u64;
@@ -130,9 +142,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // recording signals arrive on the other connection
         archive.do_work()?;
         // A failed merge and Archive errors arrive as Err here
-        if replay_merge.poll_fragments(|_buf, _hdr| received += 1, 256)? == 0 {
-            sleep(Duration::from_millis(1));
-        }
+        let work = replay_merge.poll_fragments(|_buf, _hdr| received += 1, 256)?;
+        idle.idle(work);
     }
     // ANCHOR_END: merge_loop
     assert!(replay_merge.is_live_added());
@@ -142,7 +153,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(replay_merge);
     let mut live_received = 0u64;
     let start = Instant::now();
-    let mut idle = BackoffIdleStrategy::new();
     while live_received < 1_000 && start.elapsed() < Duration::from_secs(10) {
         let published_before = published;
         publish_live(&publication, &recording, &mut published)?;

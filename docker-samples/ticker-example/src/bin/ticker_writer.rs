@@ -15,16 +15,27 @@ async fn main() -> Result<()> {
     let mut pending = String::new();
     let mut sent = 0;
 
-    while let Some((archive, client)) = archive_connect(&stop)? {
+    let mut connecting = Connecting::default();
+    while !stop.load(Ordering::Relaxed) {
+        let Some((archive, client)) = connecting.poll()? else {
+            sleep(Duration::from_millis(1)).await;
+            continue;
+        };
         let first = sent;
         let result = async {
             // Exclusive: a writer restarted within 10 seconds still gets its own session to record.
-            let publication = client.add_exclusive_publication(AERON_IPC_STREAM, STREAM, TIMEOUT)?;
+            let adding = client.async_add_exclusive_publication(AERON_IPC_STREAM, STREAM)?;
+            let publication = until("no publication", || Ok(adding.poll()?)).await?;
             let session = publication.session_id();
             let channel = cformat!("aeron:ipc?session-id={session}");
+            // Blocks the thread for one round trip to the Archive, and at most for TIMEOUT. No prices
+            // flow yet. If other tasks cannot wait for that, make the request on a thread of its own.
             let recording = archive.start_recording(&channel, STREAM, SourceLocation::Local, AutoStop::Enabled)?;
-            // Blocks, as the requests above do. Nothing else runs yet.
-            let progress = archive.wait_for_recording(STREAM, session, TIMEOUT)?;
+            let progress = until("the Archive does not record", || {
+                archive.do_work()?;
+                Ok(archive.poll_for_recording(STREAM, session)?)
+            })
+            .await?;
             println!("recording stream {STREAM} as id={}", progress.recording_id());
 
             // Cancel even an idle WebSocket read or a stalled handshake.
@@ -38,14 +49,11 @@ async fn main() -> Result<()> {
             }
 
             let position = publication.position();
-            let start = Instant::now();
-            loop {
-                match progress.check()? {
-                    RecordingState::Recording(recorded) if recorded >= position => break,
-                    RecordingState::Recording(_) if start.elapsed() < TIMEOUT => sleep(Duration::from_millis(1)).await,
-                    state => return Err(format!("recording did not reach {position}: {state:?}").into()),
-                }
-            }
+            until("the recording did not get every price", || match progress.check()? {
+                RecordingState::Recording(recorded) => Ok((recorded >= position).then_some(())),
+                state => Err(format!("recording did not reach {position}: {state:?}").into()),
+            })
+            .await?;
             archive.stop_recording_subscription(recording)?;
             let count = sent - first;
             if check && count != BATCH {
@@ -62,8 +70,24 @@ async fn main() -> Result<()> {
             return result;
         }
         eprintln!("driver closed after {sent} offers, reconnecting");
+        connecting = Connecting::default();
     }
     Ok(())
+}
+
+/// Calls `look` every millisecond until it finds something, for at most TIMEOUT. Other tasks run
+/// between two looks.
+async fn until<T>(otherwise: &str, mut look: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+    let start = Instant::now();
+    loop {
+        if let Some(found) = look()? {
+            return Ok(found);
+        }
+        if start.elapsed() > TIMEOUT {
+            return Err(otherwise.into());
+        }
+        sleep(Duration::from_millis(1)).await;
+    }
 }
 
 async fn publish(

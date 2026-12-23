@@ -74,6 +74,7 @@ check-scripts:
   python3 -I scripts/check-rules.py guards
   python3 -I scripts/check-rules.py names
   python3 -I scripts/check-rules.py ci
+  python3 -I scripts/check-rules.py blocking
   python3 -I scripts/test-ci.py
   bash scripts/test-valgrind-run.sh
   bash scripts/test-release-scripts.sh

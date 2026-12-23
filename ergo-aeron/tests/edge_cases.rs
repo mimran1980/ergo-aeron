@@ -416,8 +416,41 @@ fn resources_report_closed_once_the_driver_is_lost() -> Result<(), AeronCError> 
     Ok(())
 }
 
-/// A monitoring sidecar mounts the driver's directory read-only. `AeronCnc` works there. A client
-/// does not, and neither does `Aeron::is_driver_active`, which calls a live driver dead
+/// A driver that was killed leaves its files, with the time of its last heartbeat. A copy of a running
+/// driver's file is the same
+#[test]
+fn is_driver_active_tells_a_running_driver_from_a_killed_one() {
+    let driver = EmbeddedDriver::launch().unwrap();
+    let running = driver.dir().into_c_string();
+    let directory = std::env::temp_dir().join(format!("ergo-aeron-killed-{}", Aeron::nano_clock()));
+    let killed = directory.to_string_lossy().into_c_string();
+    let long = Duration::from_secs(60);
+    assert!(!Aeron::is_driver_active(&killed, long), "there is no directory");
+    std::fs::create_dir(&directory).unwrap();
+    assert!(!Aeron::is_driver_active(&killed, long), "there is no file");
+
+    assert!(Aeron::is_driver_active(&running, long));
+    let file = directory.join("cnc.dat");
+    std::fs::copy(std::path::Path::new(driver.dir()).join("cnc.dat"), &file).unwrap();
+    assert!(Aeron::is_driver_active(&killed, long), "its heartbeat is recent");
+    // The heartbeat comes about once a second, so 3 s without one mean that the driver is gone
+    let short = Duration::from_secs(3);
+    eventually(|| (!Aeron::is_driver_active(&killed, short)).then_some(()));
+    assert!(Aeron::is_driver_active(&running, short));
+
+    // A driver that is starting has made the file, and not filled it in. This must not wait for it
+    std::fs::write(&file, [0; 4096]).unwrap();
+    let started = Instant::now();
+    assert!(!Aeron::is_driver_active(&killed, long));
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    drop(driver);
+    assert!(!Aeron::is_driver_active(&running, long), "it has stopped");
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A monitoring sidecar mounts the driver's directory read-only. `AeronCnc` and
+/// `Aeron::is_driver_active` work there. A client does not
 #[test]
 #[cfg(unix)]
 fn a_read_only_sidecar_sees_a_live_driver() {
@@ -442,6 +475,7 @@ fn a_read_only_sidecar_sees_a_live_driver() {
     for file in [&cnc_file, &cnc_file.with_file_name("loss-report.dat")] {
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o444)).unwrap();
     }
+    assert!(is_active());
 
     let sidecar = AeronCnc::open(&driver.dir().into_c_string()).unwrap();
     let counters = sidecar.counters_reader();
@@ -482,8 +516,6 @@ fn a_read_only_sidecar_sees_a_live_driver() {
     assert_eq!(refused.kind(), AeronErrorType::ClientErrorDriverTimeout);
     let expected = format!("CnC file not created: {}", cnc_file.display());
     assert!(refused.message().unwrap().contains(&expected), "{refused:?}");
-    // Aeron maps the file for writing here. `true` would mean that Aeron has fixed it
-    assert!(!is_active());
 }
 
 /// An invoker client whose thread runs its conductor too late closes itself. Its driver is fine, so

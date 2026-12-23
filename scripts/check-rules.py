@@ -4,6 +4,7 @@
 Usage: check-rules.py guards            no new state that catches a caller's misuse
        check-rules.py names             the generator treats no C function or type by name, outside c_facts.rs
        check-rules.py ci                CI and the Docker images fetch only what is pinned
+       check-rules.py blocking          no example or page shows a service how to block its loop
        check-rules.py docs [BASE]       a change drops no fact from the docs (default BASE: origin/main)
 Every command takes --root DIR to check another checkout.
 """
@@ -41,6 +42,24 @@ CI_RULES = [
 ]
 CI_FILES = (".github/workflows/*.yml", "scripts/*.sh", "docker-samples/**/Dockerfile", "docker-samples/**/*.sh",
             "scripts/*.Dockerfile")
+
+# People copy examples and pages into services, whose loops must never wait. For each rule: what to look for, what to
+# do instead, and the files that may do it, with the reason.
+BLOCKING_RULES = [
+    (re.compile(r"\b(wait_for_recording(_id)?|find_counter_id_by_session_blocking|get_recording_id_blocking"
+                r"|RecordingProgressExt|RecordingWait)\b"),
+     "this waits for a recording, for tests only: call poll_for_recording on each pass of the loop, as the "
+     "non_blocking_recording example does",
+     {"docs/rusteron-api-changes.md": "lists every call, also those for tests",
+      "ergo-aeron/examples/recording_replication.rs": "prepares the source recording, before what it shows",
+      "ergo-aeron/examples/recording_throughput.rs": "a measurement: it waits before the clock starts"}),
+    (re.compile(r"\bsleep\((?!.*\.await)"),
+     "a loop waits with an idle strategy, and paces itself with a timer",
+     {"ergo-aeron/examples/embedded_ping_pong.rs": "a measurement: it lets the driver settle before the clock starts",
+      "ergo-aeron/examples/reconnect.rs": "only the thread that plays systemd: it starts and kills the server"}),
+]
+BLOCKING_FILES = ("README.md", "docs/*.md", "docker-samples/**/*.md", "docker-samples/**/*.rs", "ergo-aeron/examples/**/*.md",
+                  "ergo-aeron/examples/**/*.rs", "ergo-aeron/tests/book_snippets.rs")
 
 ALLOWED_DROPS = "scripts/docs-dropped.txt"
 SETTING = re.compile(r"\b(?:AERON|ERGO)_[A-Z0-9_]{3,}\b"          # environment variables
@@ -102,6 +121,16 @@ def ci(root):
     return problems
 
 
+def blocking(root):
+    problems = []
+    for path in sorted(path for pattern in BLOCKING_FILES for path in root.glob(pattern)):
+        name = path.relative_to(root).as_posix()
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            problems += [f"{name}:{number}: {advice}\n    {line.strip()}"
+                         for rule, advice, allowed in BLOCKING_RULES if name not in allowed and rule.search(line)]
+    return problems
+
+
 def facts(pages):
     """The README's sections, and the settings and links that any page names."""
     found = set()
@@ -134,11 +163,11 @@ def docs(root, base):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("rule", choices=["guards", "names", "ci", "docs"])
+    parser.add_argument("rule", choices=["guards", "names", "ci", "blocking", "docs"])
     parser.add_argument("base", nargs="?", default="origin/main")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = parser.parse_args()
-    rules = {"guards": guards, "names": names, "ci": ci}
+    rules = {"guards": guards, "names": names, "ci": ci, "blocking": blocking}
     problems = docs(args.root, args.base) if args.rule == "docs" else rules[args.rule](args.root)
     for problem in problems:
         print(problem, file=sys.stderr)

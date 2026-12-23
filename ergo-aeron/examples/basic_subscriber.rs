@@ -38,6 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("<< unavailable image");
     });
 
+    // Blocks until the driver answers. That is fine at start-up, before the loop
     let subscription = aeron.add_subscription_with_handlers(
         CHANNEL,
         STREAM_ID,

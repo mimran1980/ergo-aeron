@@ -195,18 +195,6 @@ impl Drop for EmbeddedMediaDriver {
 }
 
 impl Aeron {
-    /// Whether a media driver runs in `aeron_dir`: it wrote its heartbeat at most `timeout` ago.
-    ///
-    /// Returns `false` for a live driver when this process cannot write to `cnc.dat`, as in a
-    /// sidecar with a read-only mount. There, open [`AeronCnc`] and check that
-    /// [`AeronCnc::driver_heartbeat_ms`] is recent. The driver updates it about once a second.
-    pub fn is_driver_active(aeron_dir: &CStr, timeout: Duration) -> bool {
-        // C calls the log function without a check for null
-        unsafe extern "C" fn ignore(_: *const std::os::raw::c_char) {}
-        // SAFETY: C reads the directory name and calls the function only during this call.
-        unsafe { aeron_is_driver_active(aeron_dir.as_ptr(), duration_to_millis(timeout) as i64, Some(ignore)) }
-    }
-
     #[doc(alias = "aeron_bind")]
     #[inline]
     pub fn socket_bind(fd: aeron_socket_t, address: &Sockaddr) -> Result<i32, AeronCError> {
@@ -647,16 +635,6 @@ mod tests {
         assert_eq!(context.get_name_resolver_init_args_owned(), "second");
         context.with_name_resolver_init_args(|text| assert_eq!(text, "second"));
         Ok(())
-    }
-
-    /// `aeron_is_driver_active` is declared by the client's header but defined by the driver, so
-    /// its wrapper comes with `media-driver` and links.
-    #[test]
-    fn is_driver_active_links_and_finds_no_driver_in_a_missing_dir() {
-        assert!(!Aeron::is_driver_active(
-            c"/nonexistent/ergo-aeron-test",
-            Duration::ZERO
-        ));
     }
 
     /// `wait` leaves the driver running, and another thread can end it
