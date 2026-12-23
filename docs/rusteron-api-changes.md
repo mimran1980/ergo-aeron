@@ -647,7 +647,7 @@ Unchanged, but these no longer return an error when the context is already in us
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
 | `get_last_err_message(&self) -> &str` | unsafe | `get_last_err_message_owned(&self) -> String` | safe | Copies the message. Use with_last_err_message for a closure. |
-| `kind(&self) -> AeronErrorType` | safe | `kind(&self) -> AeronErrorType` | safe | Match the native cause, a client error or Validation on failed calls. |
+| `kind(&self) -> AeronErrorType` | safe | `kind(&self) -> AeronErrorType` | safe | No longer `const`. Match the native cause, a client error or Validation on failed calls. |
 | — | — | `native_code(&self) -> Option<i32>` | safe |  |
 | `message(&self) -> Option<&str>` | safe | `message(&self) -> Option<&str>` | safe | Same declaration. Failed calls capture their message before another error can overwrite it. |
 

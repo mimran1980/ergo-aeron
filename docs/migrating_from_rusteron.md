@@ -68,6 +68,7 @@ has the complete list, with what is safe and what is `unsafe`.
 | `publication.offer_with_reserved_value(buffer, supplier)` | `offer_with_supplier(buffer, closure)`, or `offer_reserved(buffer, value)` for one value |
 | `offer_raw(buffer, None)`, `offerv(iov, count, None)` | `offer_raw(buffer)`, `offerv(iov, count)`. `offerv`, `offerv_fn` and `append_padding` return `Result<i64, AeronOfferError>` |
 | `AeronOfferError::Error(error)`, `map_err(AeronOfferError::Error)?` | `AeronOfferError::from(error)`, or `?` alone in a function that returns `AeronOfferError`. `Error` holds a `Box<AeronCError>` |
+| `error.kind()` in a `const` or a `const fn` | `kind()` is no longer `const`. Call it when the program runs |
 | `offer_raw(buffer) == AERON_PUBLICATION_BACK_PRESSURED as i64`, and casts of Aeron's other constants | Drop the cast. A constant has the type of the values that you compare it with |
 | `try_claim_owned(length)?`, then `claim.commit()?` or `claim.abort()?` | `try_claim(length)?`, then `claim.commit()`, which returns the position, or `claim.abort()` |
 | The frame header of a claim, to set the frame's flags | `offer_with_supplier(message, closure)`. The closure gets the whole frame |
