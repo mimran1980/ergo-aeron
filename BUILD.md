@@ -234,6 +234,10 @@ needs Java 17 or later and libclang, plus clang on Linux. `just regen-linux` nee
 the update needs both. Then put the name and SHA-256 of the new `aeron-all` jar from Maven Central in
 `docker-samples/aeron-media-driver/aeron-all.sha256`. The Docker examples and CI stop until you do.
 
+After the update, run `just check-upstream-faults`. It runs the ignored tests in
+`ergo-aeron/tests/upstream_faults.rs`, one for each known fault in Aeron. For each test that passes,
+remove its `#[ignore]` and do what its `TODO` says.
+
 Two functions work around faults in Aeron 1.54.4. When an Aeron release has the fix, remove `init_client`
 ([aeron#2304](https://github.com/real-logic/aeron/pull/2304)), and only the `aeron_image_release` call in
 `close_replay_merge` ([aeron#2314](https://github.com/real-logic/aeron/pull/2314)).

@@ -15,6 +15,7 @@ The package on crates.io has these tests too. In the unpacked crate, run `cargo 
 | Value APIs and ownership of callbacks | `client_value_apis`, `media_driver_value_apis`, `callback_ownership` |
 | Thread-safety checks, also run under ThreadSanitizer by `just test-tsan` | `client_thread_safety`, `archive_thread_safety`, `media_driver_thread_safety`, `tsan_detection` (deliberate races, ignored in normal runs; `scripts/test-tsan.sh` requires TSan to report them) |
 | Raw bindings | `sys_bindings` |
+| Known faults in Aeron (ignored; `just check-upstream-faults` runs them) | `upstream_faults` |
 | Book code | `book_snippets` holds the fragments the book includes |
 
 CI runs these files in the Test, AddressSanitizer, ThreadSanitizer and Valgrind jobs ([`.github/workflows`](../../.github/workflows/README.md)).

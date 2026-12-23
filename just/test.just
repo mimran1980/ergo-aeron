@@ -91,6 +91,47 @@ test-asan:
 test-tsan:
   bash scripts/test-tsan.sh
 
+# Each test runs on its own, so that a crash in one does not hide the others, and for 5 minutes at most.
+# Needs Java. Each log is in target/upstream-faults/.
+
+# Run the ignored tests of known Aeron faults and list those that now pass
+[group('test')]
+check-upstream-faults:
+  #!/usr/bin/env python3
+  import os, pathlib, re, signal, subprocess, sys
+  out = pathlib.Path("target/upstream-faults")
+  out.mkdir(parents=True, exist_ok=True)
+  cargo = ["cargo", "test", "-q", "-p", "ergo-aeron", "--test", "upstream_faults"]
+  subprocess.run([*cargo, "--no-run"], check=True)
+  listing = subprocess.run([*cargo, "--", "--ignored", "--list"], check=True, capture_output=True, text=True).stdout
+  names = re.findall(r"^(.+): test$", listing, re.M)
+  if not names:
+      sys.exit("upstream_faults has no ignored tests")
+  failing, passing = [], []
+  for name in names:
+      print("running", name, flush=True)
+      log = out / f"{name}.log"
+      with log.open("w") as file:
+          # A group of its own, to end the Java and the driver that a crashed test leaves behind
+          test = subprocess.Popen([*cargo, "--", "--ignored", "--exact", name],
+                                  stdout=file, stderr=subprocess.STDOUT, start_new_session=True)
+          try:
+              test.wait(300)
+          except subprocess.TimeoutExpired:
+              file.write("\nstopped after 300 s\n")
+          finally:
+              try:
+                  os.killpg(test.pid, signal.SIGKILL)
+              except ProcessLookupError:
+                  pass
+              test.wait()
+      passed = test.returncode == 0 and re.search(r"^test result: ok\. 1 passed", log.read_text(), re.M)
+      (passing if passed else failing).append(name)
+  print(f"\nStill failing (read each log in {out}: it must fail for the reason its test gives):")
+  print("\n".join(f"  {name}" for name in failing) or "  none")
+  print("Now passing (remove the #[ignore] and follow the TODO):")
+  print("\n".join(f"  {name}" for name in passing) or "  none")
+
 # Examples: `just mdc-loss-run 120 10 0.10`, `just mdc-loss-run 120 10 1.0 127.0.0.1`,
 # `just mdc-loss-run 120 10 0.10 '' 0` (no loopback PF workaround).
 
