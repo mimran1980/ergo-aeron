@@ -11,8 +11,11 @@
 
 Pushes and pull requests run on Linux. A manual dispatch also runs the Apple and Windows builds. Release requires every job in the latest dispatched run on the same commit to pass.
 
+A push or pull request to `main` that only edits existing documentation runs `lint`, `inputs`, `docs` and `test`, whose doctests compile the code in the pages. `scripts/docs-only.py` decides, in the `changes` job. A push is compared with the newest commit of `main` that passed a push or manual run, not with the commit before the push, whose run may have been cancelled.
+
 | Job | Pull requests and pushes | Extra checks on dispatch |
 | --- | --- | --- |
+| `changes` | Say whether only documentation changed. | |
 | `inputs` | Supply a fresh Cargo lockfile and Aeron's published `aeron-all` jar, checked against its SHA-256. | |
 | `lint` | Run `just check-scripts` including the offline lab tests, `just check-docs-kept` against `main`, `just check` including the Docker samples, cargo-deny and cargo-audit. | |
 | `features` | Check the minimum Rust version, then run `just check-features` and `just check-minimal-versions`. | |

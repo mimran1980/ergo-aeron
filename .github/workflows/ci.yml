@@ -20,6 +20,30 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    name: Find what changed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      docs_only: ${{ steps.changes.outputs.docs_only }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A change that only edits documentation skips the jobs that do not read it
+      - id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 -I scripts/docs-only.py >> "$GITHUB_OUTPUT"
+
   lint:
     needs: inputs
     name: Lint
@@ -112,7 +136,8 @@ jobs:
           overwrite: true
 
   features:
-    needs: inputs
+    needs: [changes, inputs]
+    if: needs.changes.outputs.docs_only != 'true'
     # Each feature alone, then the lowest version each direct dependency's requirement allows
     name: MSRV, features and minimum dependencies
     runs-on: ubuntu-24.04
@@ -292,6 +317,8 @@ jobs:
         run: just check-docs-rs
 
   prebuilt:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     name: Prebuilt (${{ matrix.target }})
     runs-on: ${{ matrix.runner || (contains(matrix.target, 'windows') && 'windows-2022') || 'macos-26' }}
     timeout-minutes: 60
@@ -390,6 +417,8 @@ jobs:
     uses: ./.github/workflows/windows.yml
 
   docker-examples:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     # The release builds these before it publishes anything, so CI builds them on every push too
     name: Docker examples
     runs-on: ubuntu-24.04
@@ -414,6 +443,8 @@ jobs:
       - run: just check-generated x86_64-unknown-linux-gnu
 
   musl:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     name: Docker compatibility
     runs-on: ubuntu-24.04
     timeout-minutes: 75
@@ -450,6 +481,8 @@ jobs:
       - run: just check-generated x86_64-unknown-linux-musl
 
   memory-check:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     name: Memory Check (Valgrind)
     runs-on: ubuntu-22.04
     timeout-minutes: 75
@@ -498,7 +531,8 @@ jobs:
           if [[ -n $file ]]; then echo "::error::Root owns $file"; exit 1; fi
 
   extension-thread-sanitizer:
-    needs: inputs
+    needs: [changes, inputs]
+    if: needs.changes.outputs.docs_only != 'true'
     name: ThreadSanitizer (${{ matrix.os }})
     # Instrumented builds use compiler atomics. Aeron's normal x86 assembly
     # and ARM volatile/fence operations cannot establish TSan synchronization.
@@ -547,7 +581,8 @@ jobs:
         run: just test-tsan
 
   sanitize:
-    needs: inputs
+    needs: [changes, inputs]
+    if: needs.changes.outputs.docs_only != 'true'
     name: Sanitizers (AddressSanitizer, UBSan)
     # Clang 18 on Ubuntu 24.04 reports a misaligned store in Aeron's client conductor.
     runs-on: ubuntu-22.04
@@ -733,7 +768,8 @@ jobs:
           retention-days: 7
 
   release-build:
-    needs: inputs
+    needs: [changes, inputs]
+    if: needs.changes.outputs.docs_only != 'true'
     # The optimised build (fat LTO, one codegen unit) shares no artifacts with the tests, so it runs beside them
     name: Release build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -793,7 +829,8 @@ jobs:
           fi
 
   strict-lifecycle:
-    needs: inputs
+    needs: [changes, inputs]
+    if: needs.changes.outputs.docs_only != 'true'
     # Re-runs the client lib tests with the strict-lifecycle feature on, so any owned resource
     # dropped without an explicit close PANICS (the manual_close_required Drop gate). Catches
     # the Box::leak-class bug at test time. Linux only: the panic path is platform-independent.
@@ -870,7 +907,8 @@ jobs:
           retention-days: 7
 
   cross-language-lto:
-    needs: inputs
+    needs: [changes, inputs]
+    if: needs.changes.outputs.docs_only != 'true'
     # Aeron C compiled to bitcode by a clang matching rustc's LLVM and inlined into Rust at link time
     name: Cross-language LTO (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -945,7 +983,8 @@ jobs:
           retention-days: 7
 
   debug-c:
-    needs: inputs
+    needs: [changes, inputs]
+    if: needs.changes.outputs.docs_only != 'true'
     # Aeron's C code as a CMake Debug build: its assert()s and bounds checks run, which every other
     # job's Release build compiles out (ERGO_AERON_SYS_C_DEBUG). x86-64 only: the checks are not per-CPU.
     name: Aeron C Debug build
