@@ -279,7 +279,7 @@ mod tests {
     /// Test that a persistent subscription can recover from connection failures
     #[test]
     #[serial]
-    fn test_persistent_connection_recovery() -> Result<(), Box<dyn Error>> {
+    fn test_a_new_archive_connection_lists_the_earlier_recording() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
 

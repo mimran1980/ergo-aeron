@@ -12,7 +12,7 @@
 //! cargo test --package ergo-aeron --lib -- persistent_subscription_integration -- --nocapture
 //!
 //! # Run a specific test
-//! cargo test --package ergo-aeron --lib test_end_to_end_persistent_subscription -- --nocapture
+//! cargo test --package ergo-aeron --lib test_recorded_messages_replay_then_live_ones_arrive -- --nocapture
 //! ```
 
 #[cfg(test)]
@@ -46,7 +46,7 @@ mod tests {
     /// 6. Verifying message integrity
     #[test]
     #[serial]
-    fn test_end_to_end_persistent_subscription() -> Result<(), Box<dyn Error>> {
+    fn test_recorded_messages_replay_then_live_ones_arrive() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
 
@@ -192,7 +192,7 @@ mod tests {
     /// This test verifies the system can handle high-throughput scenarios
     #[test]
     #[serial]
-    fn test_persistent_subscription_high_throughput() -> Result<(), Box<dyn Error>> {
+    fn test_replay_delivers_a_burst_of_messages() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
 
@@ -309,7 +309,7 @@ mod tests {
     /// between them, replay from one recording byte for byte.
     #[test]
     #[serial]
-    fn test_persistent_subscription_variable_message_sizes() -> Result<(), Box<dyn Error>> {
+    fn test_replay_keeps_messages_of_many_sizes_byte_for_byte() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         let (aeron, archive_context, _driver, _errors) = start_aeron_archive_with_config("variable_size_test", 9300)?;
         let archive = archive_context.connect(valgrind_timeout(60))?;
@@ -357,7 +357,7 @@ mod tests {
     /// This test verifies correct handling of recording start/stop/restart
     #[test]
     #[serial]
-    fn test_persistent_subscription_recording_lifecycle() -> Result<(), Box<dyn Error>> {
+    fn test_a_restarted_recording_begins_where_the_first_stopped() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         let (aeron, archive_context, _driver, _errors) = start_aeron_archive_with_config("lifecycle_test", 9400)?;
         let archive = archive_context.connect(valgrind_timeout(60))?;
@@ -427,7 +427,7 @@ mod tests {
     /// This test verifies handling multiple persistent subscriptions on different streams
     #[test]
     #[serial]
-    fn test_persistent_subscription_multiple_streams() -> Result<(), Box<dyn Error>> {
+    fn test_each_stream_gets_its_own_recording() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
 
@@ -500,7 +500,7 @@ mod tests {
     /// This test verifies the system can recover from various error conditions
     #[test]
     #[serial]
-    fn test_persistent_subscription_error_recovery() -> Result<(), Box<dyn Error>> {
+    fn test_the_archive_records_after_refused_requests() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
 
