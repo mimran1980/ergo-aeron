@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.2+aeron.1.54.4 - 2026-12-25
+
 ### Added
 
 - **The guide [Send SBE messages][send_sbe]** writes a message straight into Aeron's log.
