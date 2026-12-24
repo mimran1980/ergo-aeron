@@ -9,7 +9,8 @@ ergo-aeron sends messages between threads, programs and hosts, through shared me
 the C code of [Aeron](https://github.com/real-logic/aeron): its client, its Archive client and its media driver.
 This release contains Aeron 1.54.4.
 
-- **Easy to install:** you need only Rust. No CMake, Java, C compiler or libclang.
+- **Easy to install:** you need only Rust. No CMake, C compiler or libclang.
+- **No Java to install or build,** not even from source. You need it only to run Aeron's Archive, which is a Java program.
 - **One crate:** Cargo features add the Archive client and the media driver.
 - **Builds offline:** Aeron comes compiled, in ordinary crates. No build script downloads anything.
 - **Nothing extra to ship:** Aeron's C code is linked into your program.
@@ -20,10 +21,10 @@ This release contains Aeron 1.54.4.
 For production:
 
 - **[Build Aeron from source](https://mimran1980.github.io/ergo-aeron/BUILD.html#building-from-source)** for the CPU you
-  deploy on. You need CMake and a C and C++ compiler.
+  deploy on. You need CMake and a C and C++ compiler, but no Java.
 - **[Turn on cross-language LTO](https://mimran1980.github.io/ergo-aeron/docs/cross-language-lto.html)** on Linux. It puts
   Aeron's C functions inside your Rust code, so each message costs fewer instructions. You need Clang and lld.
-- **Install Java 17 or later if you use the Archive**, because Aeron's Archive is a Java program.
+- **Install Java 17 or later only where you run the Archive.** Programs that connect to it need no Java.
 
 **[Read the book](https://mimran1980.github.io/ergo-aeron/)** for guides, examples and tuning · [API reference](https://docs.rs/ergo-aeron/) · [Examples](https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/README.md)
 
