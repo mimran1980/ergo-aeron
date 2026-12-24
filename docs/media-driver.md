@@ -35,8 +35,8 @@ compile for another host, name
 its CPU, such as `x86-64-v3`.
 
 - `-Dname=value` sets a property, such as `-Daeron.dir=/dev/shm/orders`. Each property also has an environment
-  variable, here
-  `AERON_DIR`. A property wins over the variable. Aeron's wiki [lists the
+  variable, here `AERON_DIR`. Give it [a directory that holds nothing else](#the-driver-directory). A property wins
+  over the variable. Aeron's wiki [lists the
   properties](https://github.com/aeron-io/aeron/wiki/Configuration-Options) and what each one does. Do not end the
   value with a backslash, as in `-Daeron.dir=C:\aeron\`: Aeron then ignores the option.
 - `aeronmd aeron.properties` reads properties from a file. The file wins over `-D`. Aeron ignores a file that does not
@@ -69,7 +69,11 @@ is shared memory. It is `aeron-<user name>` in `$TMPDIR` on macOS and in `%TEMP%
 - **Both sides must use the same directory.** If the client runs as another user or in another container, set
   `AERON_DIR` for both. A client that looks in the wrong place fails after 10 seconds with `CnC file not created:
   <directory>/cnc.dat`.
-- **Give each driver a directory of its own**, and always the same one. A restarted driver replaces its old files.
+- **Run both as the same user**, in containers with the same user ID. A client must be able to write to the driver's
+  files, and by default only the driver's own user can. Any other user gets the same `CnC file not created`. If you need
+  two users, start the driver with `umask 002` and add the client's user to the driver's group.
+- **Give each driver a directory of its own**, and always the same one. Keep nothing else in it. **Each start of the
+  driver deletes the directory with everything in it**, unless another driver is running there.
 - A driver leaves its files behind when it stops, about 47 MB with default settings. With a new name for each run,
   every run leaves 47 MB.
 - After a crash, `aeronmd` refuses the directory for about 10 seconds, by default, with `Active media driver
@@ -82,7 +86,7 @@ is shared memory. It is `aeron-<user name>` in `$TMPDIR` on macOS and in `%TEMP%
 - If the old driver logged errors, the new one saves them beside the directory, as `<directory>-<time>-error.log`.
   Nothing deletes these files.
 
-Two settings delete the directory. Use them only if no other driver can use it:
+Two settings delete the directory in more cases. Use them only if no other driver can use it:
 
 - `aeron.dir.delete.on.start` does not check for a running driver.
 - `aeron.dir.delete.on.shutdown` deletes it after a clean stop. `aeronmd` and `AeronDriver::new` also do it when the
@@ -144,7 +148,9 @@ On Linux, set the threading mode and the CPUs, then call `set_thread_affinity_on
 
 - **A driver with a CPU that it may not use does not start.** `set_thread_affinity_on_start` returns the error, and
   `media_driver` exits. `aeronmd` only logs it and runs the thread unpinned.
-- In a pod, call `set_thread_affinity_use_cpuset_offsets(true)`. 0 is then the first CPU that the container has.
+- In a pod, call `set_thread_affinity_use_cpuset_offsets(true)`, or set `AERON_THREAD_AFFINITY_USE_CPUSET_OFFSETS=true`
+  for `aeronmd`. 0 is then the first CPU that the container has. With this setting `aeronmd` does not start either if a
+  number is too high for the container.
 - Aeron can pin to CPUs 0 to 255. `set_thread_affinity_on_start` returns an error for a higher one. The environment
   variables turn a higher number into 255. For a cpuset with higher CPUs, see [Kubernetes](kubernetes.md#how-many-cpus).
 

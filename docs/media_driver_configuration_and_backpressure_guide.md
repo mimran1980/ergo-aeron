@@ -59,4 +59,6 @@ less if you set a smaller window.
 [`aeron-stat`](media-driver.md#read-driver-statistics): compare the publisher's position with each subscriber's. A
 longer term helps with short pauses, not with a reader that is always slower.
 
-To let Aeron drop a slow subscriber instead, add `tether=false` to that subscriber's channel. It then loses messages.
+To let Aeron drop a slow subscriber instead, add `tether=false` to that subscriber's channel. It then loses messages. The
+driver drops it only after 10 to 12 seconds, and the back pressure stays until then. You can [shorten that time, and keep
+the subscriber out](failure-recovery.md#a-subscriber-that-never-reads-again).

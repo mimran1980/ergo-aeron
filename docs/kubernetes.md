@@ -90,7 +90,8 @@ Without that option you can get both halves of one core, and then your two threa
 With whole cores, the first half of the container's CPUs are usually on different cores, for example 1, 2, 3 and then
 9, 10, 11. The affinities 0, 1 and 2 are then right, and so are the first two CPUs in your program. If `lscpu -e` on
 the node shows neighbours on one core, use 0, 2 and 4. `AERON_THREAD_AFFINITY_USE_CPUSET_OFFSETS` needs cgroup v2.
-Without it, the driver does not start with this setting.
+Without it, the driver does not start with this setting. It also does not start if an affinity is too high for the
+container: with `cpu: "2"`, use only 0 and 1.
 
 **On a node with more than 256 CPUs, use `media_driver` instead of `aeronmd`.** Copy it into the image too, and start it
 in the pod. Aeron can pin a thread only to CPUs 0 to 255, and your container can get a higher one:

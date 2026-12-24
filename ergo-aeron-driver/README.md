@@ -10,6 +10,8 @@ export AERON_DIR="$PWD/target/aeron"
 aeronmd -Daeron.threading.mode=SHARED
 ```
 
+Keep nothing else in `AERON_DIR`. Each start of the driver deletes that directory with everything in it.
+
 In a second terminal in the same directory, point the client at the same files.
 
 ```sh

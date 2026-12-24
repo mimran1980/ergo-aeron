@@ -87,7 +87,7 @@ only where Aeron noticed the problem. Most errors come from the setup:
 
 | You see | Cause |
 | --- | --- |
-| `ClientErrorDriverTimeout` when you connect | No driver runs in that directory. Compare it with the driver's `AERON_DIR` |
+| `ClientErrorDriverTimeout` when you connect | No driver runs in that directory, or your user may not write to its files. Compare it with the driver's `AERON_DIR`, and [run both as the same user](media-driver.md#the-driver-directory) |
 | `Active media driver detected` | A driver runs in that directory, or one died there less than 10 seconds ago |
 | `insufficient usable storage`, `No space left on device`, exit by SIGBUS | The driver's shared memory is full. See [the driver directory](media-driver.md#the-driver-directory) |
 | `NotConnected` that does not end | No subscriber has the same channel and stream ID, or a firewall drops the packets |

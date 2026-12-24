@@ -141,8 +141,13 @@ Every subscriber on your host can hold an IPC publication, also one that somebod
 - **The outbox has a limit.** Then `push` returns `OutboxFull`. Keep the message and try later, or refuse it to whoever
   sent it to you.
 - **The service gives up** when no message was recorded for `give_up_after`.
-- **To keep one reader from holding the others,** add `tether=false` to that reader's channel. The driver drops it when it
-  falls behind, so it loses messages.
+- **To limit how long one reader can hold the others,** add `tether=false|rejoin=false` to that reader's channel. The
+  driver drops a reader that stays far behind, so it loses messages.
+  - This takes 10 to 12 seconds, and until then `offer` can still return `BackPressured`. To shorten it to about 5, set
+    `untethered-window-limit-timeout=2s` on the **publication's** channel, or
+    `AERON_UNTETHERED_WINDOW_LIMIT_TIMEOUT=2s` on the driver. The driver does not start if the variable is `1s` or less.
+  - Without `rejoin=false`, the driver lets the reader back in 10 seconds later. If it still does not read, it holds the
+    others again. With it, the reader needs a new subscription to come back.
 
 ## The example
 

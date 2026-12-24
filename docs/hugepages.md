@@ -56,7 +56,9 @@ export AERON_IPC_TERM_BUFFER_LENGTH=16777216 AERON_TERM_BUFFER_LENGTH=16777216
 export AERON_TERM_BUFFER_SPARSE_FILE=false
 ```
 
-On each client, set the same `AERON_DIR` and `AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY=true`.
+Keep nothing else in `/mnt/huge/aeron`, because [each start of the driver deletes what is
+there](media-driver.md#the-driver-directory). On each client, set the same `AERON_DIR` and
+`AERON_CLIENT_PRE_TOUCH_MAPPED_MEMORY=true`.
 
 ## Compare both page sizes
 

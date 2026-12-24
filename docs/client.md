@@ -38,7 +38,8 @@ The two functions that it calls are below.
 
 - The driver and its clients meet in a directory: `/dev/shm/aeron-<user name>` on Linux, unless you set `AERON_DIR`
   for both. If they use different ones, connecting fails after 10 seconds with `CnC file not created:
-  <directory>/cnc.dat`. `Aeron::connect_dir(dir)` takes the directory in code.
+  <directory>/cnc.dat`. `Aeron::connect_dir(dir)` takes the directory in code. Keep nothing else in it, because [each
+  start of the driver deletes what is there](media-driver.md#the-driver-directory).
 - `add_subscription` and `add_publication` wait until the driver has answered, at most for the timeout.
   In a loop that may not wait, call `async_add_publication` and then `poll()` on what it returns, as the
   [non-blocking publisher](../ergo-aeron/examples/non_blocking_publisher.rs) does.
@@ -134,8 +135,9 @@ time with `header.reserved_value()`.
 
 - A claim is one fragment, at most `max_payload_length()` bytes. Use `offer` for longer messages.
 - Dropping a claim without `commit()` cancels it, and no subscriber sees it.
-- Subscribers get nothing after your claim until you finish it. If you hold it for 15 seconds, the driver
-  can take the space back.
+- Subscribers get nothing after your claim until you finish it. On an `AeronPublication`, the driver can take the
+  space back after 15 seconds. On an `AeronExclusivePublication` it never does, so the stream stands still until you
+  finish the claim or the publication closes.
 
 ## Receive
 

@@ -33,11 +33,12 @@ java --add-opens java.base/jdk.internal.misc=ALL-UNNAMED -cp aeron-all-1.54.4.ja
 ```
 
 - `aeron.dir` is the driver's directory. Java does not read `AERON_DIR`, so this line passes it on. On macOS, set
-  `AERON_DIR` first.
+  `AERON_DIR` first, to a directory that holds nothing else.
 - The **control channel** is where the Archive listens for requests. The **replication channel** receives recordings
   from another Archive. The server needs both, even if you never copy one.
 - It saves recordings in `aeron-archive` under the current directory. `-Daeron.archive.dir` changes that. Keep
-  recordings out of the driver directory, because a driver can delete that when it restarts.
+  recordings out of the driver directory, because [each start of the driver deletes what is
+  there](media-driver.md#the-driver-directory).
 - **Do not publish on stream 10 of `aeron:ipc` beside an Archive.** The Archive reads its own commands there, and
   each of your messages gives it an error. Its other default streams are 20 and 30.
 

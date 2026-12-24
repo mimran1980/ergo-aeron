@@ -28,7 +28,8 @@ export AERON_SENDER_CPU_AFFINITY=4 AERON_RECEIVER_CPU_AFFINITY=6
   cost](media_driver_configuration_and_backpressure_guide.md#touch-the-memory-before-you-need-it).
 - For an embedded driver, [pin the threads in Rust](media-driver.md#pin-the-drivers-threads).
 - `media_driver` does not start if a thread may not run on its CPU. `aeronmd` starts, logs the error and runs that thread
-  unpinned. Check with `taskset -pc "$tid"` for each thread ID.
+  unpinned. With `AERON_THREAD_AFFINITY_USE_CPUSET_OFFSETS=true` it does not start either if a number is too high for the
+  container. Check with `taskset -pc "$tid"` for each thread ID.
 - Use CPUs 0 to 255. Aeron reads a higher number in these variables as 255.
 
 ### Pin your own threads

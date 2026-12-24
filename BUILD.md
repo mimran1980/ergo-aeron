@@ -50,7 +50,9 @@ On Windows:
   [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
 - Letters such as `é` work in a path if the code page of the computer has them. Any other path is refused with an error,
   and so is every path that is not ASCII with a Japanese, Chinese or Korean code page. Use an ASCII path then. If the
-  default directory is refused, because it holds your user name, set `AERON_DIR` to an ASCII path.
+  default directory is refused, because it holds your user name, set `AERON_DIR` to an ASCII path. Name a
+  directory that holds nothing else, because [each start of the driver deletes what is
+  there](docs/media-driver.md#the-driver-directory).
 - Aeron cannot pin threads to CPUs there. Run the servers of a low-latency system on Linux.
 
 ## Local development
