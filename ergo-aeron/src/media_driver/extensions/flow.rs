@@ -1,8 +1,8 @@
 use super::*;
 
 /// The type ID of the counter that a [`FlowControl`] with a `COUNTER_LABEL` allocates, so that a
-/// monitor can find it. Aeron keeps IDs below 1000 for itself, so do not give your own counters
-/// this one.
+/// monitor can find it. Aeron keeps IDs below 1000 for itself. ergo-aeron picked this one from
+/// the rest, and the number has no other meaning, so do not give your own counters this one.
 pub const STRATEGY_COUNTER_TYPE_ID: i32 = 20001;
 
 /// A nonnegative sender limit. Construction saturates negative values to zero.
