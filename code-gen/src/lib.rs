@@ -45,10 +45,6 @@ impl<T: NativeResource> ManagedCResource<T> {
 use c_facts::{TypeFact, family};
 use proc_macro2::TokenStream;
 use std::collections::BTreeSet;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::Path;
-use std::process::{Command, Stdio};
 
 pub const CUSTOM_AERON_CODE: &str = include_str!("./aeron_custom.rs");
 pub const CUSTOM_ARCHIVE_CODE: &str = include_str!("./aeron_custom_archive.rs");
@@ -243,23 +239,11 @@ const TRYBUILD_ARCHIVE_ERROR_STUB: &str = r#"
     }
 "#;
 
-pub fn append_to_file(file_path: &str, code: &str) -> std::io::Result<()> {
-    let path = Path::new(file_path);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
+#[cfg(test)]
+fn format_with_rustfmt(code: &str) -> Result<String, std::io::Error> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
 
-    let mut file = OpenOptions::new().create(true).write(true).append(true).open(path)?;
-
-    writeln!(file, "\n{}", code)?;
-
-    Ok(())
-}
-
-#[allow(dead_code)]
-pub fn format_with_rustfmt(code: &str) -> Result<String, std::io::Error> {
     // Published crates have no workspace rustfmt.toml, and rustfmt on stdin defaults to edition 2015
     let mut rustfmt = Command::new("rustfmt")
         .args(["--edition", "2024"])
@@ -291,16 +275,6 @@ pub fn format_with_rustfmt(code: &str) -> Result<String, std::io::Error> {
         ))
     } else {
         Ok(formatted_code)
-    }
-}
-
-#[allow(dead_code)]
-pub fn format_token_stream(tokens: TokenStream) -> String {
-    let code = tokens.to_string();
-
-    match format_with_rustfmt(&code) {
-        Ok(formatted_code) if !formatted_code.trim().is_empty() => formatted_code,
-        _ => code.replace("{", "{\n"), // Fallback to unformatted code in case of error
     }
 }
 
