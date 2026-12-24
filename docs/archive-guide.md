@@ -120,8 +120,8 @@ one. That recording has stopped, so its position never moves, and `get_stop_posi
   were. Do not call the Archive inside the closure. Keep a copy with `descriptor.to_owned()`.
 - `find_recording_for_stream(stream_id)?` returns the newest recording of a stream. It reads the whole list, so save the
   recording ID instead of asking on every start.
-- The Archive refuses a listing while an earlier one, such as one that timed out, still runs. The error then has the
-  wrong `code`. Match on its message.
+- The Archive refuses a listing while an earlier one, such as one that timed out, still runs. The error's `code` is
+  then `AeronArchiveErrorCode::ActiveListing`.
 - `get_recording_position(id)?` is `Some` only while the recording runs, and `get_stop_position(id)?` only after it
   has stopped. `get_max_recorded_position(id)?` works in both cases. All three block. To follow a recording from a loop,
   use [`RecordingProgress::check`](#waiting-for-a-recording).

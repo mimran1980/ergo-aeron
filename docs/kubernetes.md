@@ -10,7 +10,7 @@ One image can hold both programs:
 
 ```dockerfile
 FROM rust:1-trixie AS build
-RUN cargo install --locked --version 0.1.1 ergo-aeron-driver
+RUN cargo install --locked --version 0.1.2 ergo-aeron-driver
 COPY . /src
 RUN cargo install --path /src
 

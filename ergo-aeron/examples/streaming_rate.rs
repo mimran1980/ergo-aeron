@@ -109,12 +109,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut sent = 0u64;
     let mut idle = BusySpinIdleStrategy::new();
-    'publish: while sent < MESSAGES && running.load(Ordering::Acquire) {
+    while sent < MESSAGES && running.load(Ordering::Acquire) {
         match publication.offer(&message) {
             Ok(_) => sent += 1,
             Err(e) if e.is_retryable() => {
                 if subscriber.is_finished() {
-                    break 'publish;
+                    break;
                 }
                 // back-pressure/admin-action/not-connected: idle and retry
                 match e {
@@ -126,7 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(e) => {
                 eprintln!("fatal offer error after {sent} messages: {e}");
-                break 'publish;
+                break;
             }
         }
     }
@@ -143,8 +143,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if received != sent {
         return Err(format!("sent {sent} but received {received}").into());
     }
-
-    drop(publication);
-    drop(aeron);
     Ok(())
 }

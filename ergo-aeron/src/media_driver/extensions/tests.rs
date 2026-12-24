@@ -103,6 +103,28 @@ fn args<'a>(channel: &'a aeron_udp_channel_t, context: &AeronDriverContext) -> F
         term_length: 65536,
     }
 }
+/// Calls the context's unicast supplier as the driver does for a new publication, with the values
+/// that [`args`] has
+///
+/// # Safety
+/// The caller frees the strategy in `out` through its own table if the result is 0.
+unsafe fn supply_flow_control(
+    context: &AeronDriverContext,
+    channel: &aeron_udp_channel_t,
+    out: &mut *mut aeron_flow_control_strategy_t,
+) -> i32 {
+    aeron_driver_context_get_unicast_flowcontrol_supplier(context.get_inner()).unwrap()(
+        out,
+        context.get_inner(),
+        std::ptr::null_mut(),
+        channel,
+        7,
+        8,
+        9,
+        10,
+        65536,
+    )
+}
 fn status(receiver: i64, tag: i64, offset: i32) -> [u8; 44] {
     let mut bytes = [0; 44];
     bytes[..4].copy_from_slice(&44i32.to_le_bytes());
@@ -239,20 +261,7 @@ fn flow_table_calls_every_slot_and_frees_the_box_once() {
     let mut raw = std::ptr::null_mut();
     let before = DROPS.load(Ordering::Relaxed);
     unsafe {
-        assert_eq!(
-            aeron_driver_context_get_unicast_flowcontrol_supplier(context.get_inner()).unwrap()(
-                &mut raw,
-                context.get_inner(),
-                std::ptr::null_mut(),
-                &channel,
-                7,
-                8,
-                9,
-                10,
-                65536
-            ),
-            0
-        );
+        assert_eq!(supply_flow_control(&context, &channel, &mut raw), 0);
         let table = *raw;
         let mut addr = sockaddr_storage::default();
         let sm = status(1, 555, 0);
@@ -313,20 +322,7 @@ fn supplier_failure_leaves_no_pointer_and_drops_partial_state() {
     let channel = aeron_udp_channel_t::default();
     let mut raw = std::ptr::dangling_mut();
     unsafe {
-        assert_eq!(
-            aeron_driver_context_get_unicast_flowcontrol_supplier(context.get_inner()).unwrap()(
-                &mut raw,
-                context.get_inner(),
-                std::ptr::null_mut(),
-                &channel,
-                7,
-                8,
-                9,
-                10,
-                65536
-            ),
-            -1
-        );
+        assert_eq!(supply_flow_control(&context, &channel, &mut raw), -1);
         assert!(
             CStr::from_ptr(aeron_errmsg())
                 .to_string_lossy()
@@ -711,17 +707,7 @@ fn panicking_extension_aborts() {
         let channel = aeron_udp_channel_t::default();
         let mut strategy = std::ptr::null_mut();
         unsafe {
-            aeron_driver_context_get_unicast_flowcontrol_supplier(context.get_inner()).unwrap()(
-                &mut strategy,
-                context.get_inner(),
-                std::ptr::null_mut(),
-                &channel,
-                7,
-                8,
-                9,
-                10,
-                65536,
-            );
+            supply_flow_control(&context, &channel, &mut strategy);
             ((*strategy).on_idle.unwrap())((*strategy).state, 0, 0, 0, false);
         }
         unreachable!();
@@ -1176,20 +1162,7 @@ fn default_retransmission_uses_the_configured_unicast_or_mdc_multiple() {
         channel.control_mode = mode;
         let mut raw = std::ptr::null_mut();
         unsafe {
-            assert_eq!(
-                aeron_driver_context_get_unicast_flowcontrol_supplier(context.get_inner()).unwrap()(
-                    &mut raw,
-                    context.get_inner(),
-                    std::ptr::null_mut(),
-                    &channel,
-                    7,
-                    8,
-                    9,
-                    10,
-                    65536
-                ),
-                0
-            );
+            assert_eq!(supply_flow_control(&context, &channel, &mut raw), 0);
             let expected = aeron_flow_control_calculate_retransmission_length(65536, 65536, 0, multiple);
             assert_eq!(
                 ((*raw).max_retransmission_length.unwrap())((*raw).state, 0, 65536, 65536, 1408),

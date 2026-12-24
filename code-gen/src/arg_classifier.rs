@@ -19,7 +19,7 @@ use syn::{Type, parse_str};
 /// Each argument is classified once: is it `&self`? A `&OtherWrapper` param? A
 /// callback that must be retained? etc. The classification drives all emission
 /// (signature, FFI call, handler registration, and the `_fn` variant).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ArgRole {
     /// `*mut <own type>`. Becomes `&self` / `self.get_inner()`.
     SelfPointer,
@@ -34,13 +34,14 @@ pub enum ArgRole {
     /// a prelude, registered, and returned to the caller.
     HandlerRetainedOwned,
     /// clientd / length / merged arguments that emit nothing of their own.
+    #[default]
     Absorbed,
     /// Everything else, handled by the existing `ReturnType` conversions.
     Plain,
 }
 
 /// One argument, classified once, with every emission fragment precomputed.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ClassifiedArg {
     pub kind: ArgRole,
     /// `name: Type` in the generated signature (None: not part of the signature).
@@ -51,11 +52,8 @@ pub struct ClassifiedArg {
     pub generic: Option<TokenStream>,
     /// Post-call dependency registration for retained handlers.
     pub registration: Option<TokenStream>,
-    /// Statement(s) emitted before the FFI call (e.g. the `IntoCStr` shadow for
-    /// C-string args so the `Cow` outlives the call).
+    /// Statement(s) emitted before the FFI call, such as an argument check.
     pub prelude: Option<TokenStream>,
-    /// Storage borrowed for the complete synchronous call, excluding `_fn` calls.
-    pub handler_prelude: Option<TokenStream>,
     /// `_fn` variant fragments (sync handlers swap Handler for a stack closure).
     pub once_signature: Option<TokenStream>,
     pub once_call: Option<TokenStream>,
@@ -105,7 +103,6 @@ impl ClassifiedMethodArgs {
             arg.signature = Some(quote! { #name: &mut #ty });
             arg.generic = Some(quote! { #ty: #callback_trait });
             arg.prelude = None;
-            arg.handler_prelude = None;
             arg.call = Some(quote! { Some(#shim::<#ty>), #name as *mut #ty as *mut std::os::raw::c_void });
             arg.resume = Some(if unwinds {
                 quote! { if #ty::RESUMES_CAUGHT_PANIC { resume_caught_panic(); } }
@@ -117,7 +114,7 @@ impl ClassifiedMethodArgs {
                 let callback = format_ident!("{}_callback", original.name);
                 let clientd = format_ident!("{}_clientd", original.name);
                 let native_type = handler.as_type();
-                arg.handler_prelude = Some(quote! {
+                arg.prelude = Some(quote! {
                     let (#callback, #clientd): (#native_type, *mut std::os::raw::c_void) =
                         if let Some(native) = #name.native_poll_callback() {
                             (native.callback, native.clientd)
@@ -155,13 +152,9 @@ impl ClassifiedMethodArgs {
         self.args.iter().filter_map(|a| a.once_resume.clone()).collect()
     }
 
-    /// Statements emitted before the FFI call (e.g. `IntoCStr` shadows).
+    /// Statements emitted before the FFI call.
     pub fn preludes(&self) -> Vec<TokenStream> {
-        self.args
-            .iter()
-            .flat_map(|a| [a.prelude.clone(), a.handler_prelude.clone()])
-            .flatten()
-            .collect()
+        self.args.iter().filter_map(|a| a.prelude.clone()).collect()
     }
 
     /// Statements that the closure variant needs too: those of its plain arguments
@@ -373,7 +366,6 @@ fn optional_pair(arguments: &[Arg]) -> Option<(&Arg, &Arg)> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn classify_arg(
     arg: &Arg,
     own_type_name: &str,
@@ -384,28 +376,12 @@ fn classify_arg(
     uses_self: &mut bool,
 ) -> ClassifiedArg {
     let fn_name = method.fn_name.as_str();
-    let none = ClassifiedArg {
-        kind: ArgRole::Absorbed,
-        signature: None,
-        call: None,
-        generic: None,
-        registration: None,
-        prelude: None,
-        handler_prelude: None,
-        once_signature: None,
-        once_call: None,
-        once_generic: None,
-        resume: None,
-        once_resume: None,
-    };
+    let none = ClassifiedArg::default();
 
     // wrapper pointers (incl. self)
-    let pointee = if arg.is_single_mut_pointer() {
-        arg.c_type.split(' ').last().unwrap_or("notfound")
-    } else {
-        "notfound"
-    };
-    if let Some(matching_wrapper) = wrappers.get(pointee) {
+    if arg.is_single_mut_pointer()
+        && let Some(matching_wrapper) = wrappers.get(arg.base_type())
+    {
         let name = arg.as_ident();
         if !*uses_self && arg.c_type.ends_with(own_type_name) && matching_wrapper.type_name == own_type_name {
             *uses_self = true;
@@ -435,11 +411,7 @@ fn classify_arg(
         };
         return ClassifiedArg {
             kind: ArgRole::WrapperPointer,
-            signature: if arg_type.is_empty() {
-                None
-            } else {
-                Some(quote! { #name: #arg_type })
-            },
+            signature: (!arg_type.is_empty()).then(|| quote! { #name: #arg_type }),
             call: Some(quote! { #name.get_inner() }),
             ..none
         };
@@ -518,20 +490,15 @@ fn classify_arg(
         };
     }
 
-    // plain arguments (strings, byte arrays, primitives, out-params) use the existing
-    // ReturnType conversions already concentrate this knowledge
+    // plain arguments: strings, byte arrays, primitives and out-params
     let rt = ReturnType::new(arg, wrappers);
     let arg_type = rt.get_new_return_type(true);
     let call = rt.handle_rs_to_c_return(quote! { #name }, false);
     let prefix_limit = prefix_limit(fn_name, &arg.name);
     ClassifiedArg {
         kind: ArgRole::Plain,
-        signature: if arg_type.is_empty() {
-            None
-        } else {
-            Some(quote! { #name: #arg_type })
-        },
-        call: if call.is_empty() { None } else { Some(quote! { #call }) },
+        signature: (!arg_type.is_empty()).then(|| quote! { #name: #arg_type }),
+        call: (!call.is_empty()).then_some(call),
         generic: rt.method_generics_for_where(false, false),
         prelude: prefix_limit.map(|limit| {
             quote! {
@@ -554,7 +521,6 @@ pub(crate) fn prefix_limit(fn_name: &str, arg_name: &str) -> Option<usize> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn classify_handler_arg(
     arg: &Arg,
     handler_client: &[Arg],
@@ -606,7 +572,7 @@ fn classify_handler_arg(
         once_resume,
         ..none
     };
-    let is_owned = owned_retained.as_ref().map(|o| o.name == arg.name).unwrap_or(false);
+    let is_owned = owned_retained.as_ref().is_some_and(|o| o.name == arg.name);
     let local_callbacks = !is_owned && (sync || !shared_owner);
     let rt = ReturnType::new(arg, wrappers).with_local_callbacks(local_callbacks);
     let policy = if local_callbacks {
@@ -666,41 +632,6 @@ fn classify_handler_arg(
         #name.map(|m| m.as_raw()).unwrap_or_else(|| std::ptr::null_mut())
     };
     if sync {
-        // Poll callbacks finish before C returns. Hold one checked mutable borrow
-        // for the whole poll instead of checking it again for every fragment.
-        let state = format_ident!("{}_state", arg.name);
-        let direct_shim = format_ident!("{}_callback_for_borrowed_handler{}", handler.c_type, suffix);
-        let (call, handler_prelude) = if unwinds && family::is_fragment_handler(&handler.c_type) {
-            let callback = format_ident!("{}_callback", arg.name);
-            let clientd = format_ident!("{}_clientd", arg.name);
-            (
-                quote! { #callback, #clientd },
-                Some(quote! {
-                    let mut #state = #name.map(Handler::lock);
-                    let (#callback, #clientd): (#handler_type, *mut std::os::raw::c_void) =
-                        if let Some(state) = #state.as_mut() {
-                            if let Some(native) = state.native_poll_callback() {
-                                (native.callback, native.clientd)
-                            } else {
-                                (Some(#direct_shim::<#new_type>), &mut **state as *mut #new_type as *mut _)
-                            }
-                        } else { (None, std::ptr::null_mut()) };
-                }),
-            )
-        } else if unwinds {
-            (
-                quote! {
-                    { let callback: #handler_type = if #state.is_some() {
-                        Some(#direct_shim::<#new_type>)
-                    } else { None }; callback },
-                    #state.as_mut().map(|state| &mut **state as *mut #new_type as *mut std::os::raw::c_void)
-                        .unwrap_or(std::ptr::null_mut())
-                },
-                Some(quote! { let mut #state = #name.map(Handler::lock); }),
-            )
-        } else {
-            (borrow_call, None)
-        };
         // the `_fn` variant swaps the Handler for a stack closure with the matching
         // FnMut signature (from the handler's CHandler definition)
         let callback = closure_handlers.iter().find(|c| c.type_name == handler.c_type);
@@ -740,9 +671,8 @@ fn classify_handler_arg(
         ClassifiedArg {
             kind: ArgRole::HandlerSync,
             signature: Some(signature),
-            call: Some(call),
+            call: Some(borrow_call),
             prelude,
-            handler_prelude,
             generic: rt.method_generics_for_where(false, shared_owner),
             once_signature,
             once_call,

@@ -265,29 +265,35 @@ fn a_replay_merge_reports_the_archive_error_code() {
     assert!(matches!(code, AeronArchiveErrorCode::UnknownRecording), "{code:?}");
 }
 
-// TODO: the same for a listing that the Archive refuses while it works on another: it reads as
-// `Unknown(1)`. When this passes, remove the ignore and any doc note on that code.
+// TODO: the same for a listing that the Archive refuses while it works on another: C gives the system
+// error 1. When this passes, remove the ignore, and `SetsAnswerNumber` on the listings and
+// `from_answer_number` in code-gen.
 #[test]
 #[serial]
 #[ignore = "Aeron does not map the Archive's error number here"]
 fn a_refused_listing_reports_the_archive_error_code() {
+    unsafe extern "C" fn ignore_descriptor(_: *mut aeron_archive_recording_descriptor_t, _: *mut c_void) {}
     let running = Running::start();
     let archive = &running.archive;
-    let mut refusal = None;
     wait_for("the refusal", || {
         // A listing whose reply nobody waits for, so the next one can reach the Archive during it
         let id = archive.next_correlation_id();
         assert!(archive.proxy().list_recordings(id, 0, i32::MAX));
-        refusal = archive.list_recordings_fn(0, i32::MAX, |_| {}).err();
-        refusal.is_some()
+        let mut count = 0;
+        // SAFETY: the Archive is open, and C calls the consumer only inside this call.
+        unsafe {
+            aeron_archive_list_recordings(
+                &mut count,
+                archive.get_inner(),
+                0,
+                i32::MAX,
+                Some(ignore_descriptor),
+                null_mut(),
+            ) < 0
+        }
     });
-    let error = refusal.unwrap();
-    assert!(
-        matches!(error.code, AeronArchiveErrorCode::ActiveListing),
-        "{:?}: {}",
-        error.code,
-        error.message
-    );
+    let code = AeronArchiveErrorCode::from_native_code(Aeron::errcode());
+    assert!(matches!(code, AeronArchiveErrorCode::ActiveListing), "{code:?}");
 }
 
 // TODO: aeron#2314, a closed replay merge keeps its image. Then remove the ignore, and the

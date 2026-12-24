@@ -1,22 +1,12 @@
 //! The URI builder's settings with fixed values, as a real driver understands them.
+mod common;
+
+use common::{TIMEOUT, eventually};
 use ergo_aeron::bindings::{AERON_SPY_PREFIX, aeron_flow_control_tagged_options_t};
 use ergo_aeron::testing::{EmbeddedDriver, find_unused_udp_port};
 use ergo_aeron::*;
 use std::ffi::{c_char, c_int};
-use std::time::{Duration, Instant};
-
-const TIMEOUT: Duration = Duration::from_secs(10);
-
-fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        if let Some(value) = attempt() {
-            return value;
-        }
-        assert!(Instant::now() < deadline, "no result after {TIMEOUT:?}");
-        std::thread::yield_now();
-    }
-}
+use std::time::Duration;
 
 /// A new port each time, because the driver closes a dropped publication's socket a moment later.
 fn endpoint() -> String {
@@ -129,7 +119,9 @@ fn the_driver_accepts_each_flow_and_congestion_control() -> Result<(), Box<dyn s
         let subscription = client.add_subscription(&builder.cc(cc)?.build()?, 2, TIMEOUT)?;
         builder.remove(c"cc")?;
         let publication = client.add_publication(&builder.build()?, 2, TIMEOUT)?;
-        eventually(|| (publication.is_connected() && subscription.is_connected()).then_some(()));
+        eventually("the pair to connect", || {
+            (publication.is_connected() && subscription.is_connected()).then_some(())
+        });
         Ok(())
     };
     image(ChannelCongestionControl::Static)?;
@@ -149,8 +141,8 @@ fn timestamp_offsets_put_the_time_where_they_say() -> Result<(), Box<dyn std::er
     send.channel_snd_timestamp_offset(TimestampOffset::Reserved)?;
     let publication = client.add_publication(&send.build()?, 3, TIMEOUT)?;
 
-    eventually(|| publication.offer(&[0; 16]).ok());
-    let (first, second, reserved) = eventually(|| {
+    eventually("the offer", || publication.offer(&[0; 16]).ok());
+    let (first, second, reserved) = eventually("the message", || {
         let mut found = None;
         subscription
             .poll_fragments(
@@ -195,7 +187,9 @@ fn a_spy_reads_a_publication_without_the_network() -> Result<(), Box<dyn std::er
     let prefix = std::ffi::CStr::from_bytes_until_nul(AERON_SPY_PREFIX)?;
     assert!(spy.to_bytes().starts_with(prefix.to_bytes()), "{spy:?}");
     let subscription = client.add_subscription(&spy, 5, TIMEOUT)?;
-    eventually(|| (subscription.image_count() == Ok(1)).then_some(()));
+    eventually("the spy's image", || {
+        (subscription.image_count() == Ok(1)).then_some(())
+    });
     assert_eq!(
         subscription.image_at_index(0).unwrap().session_id()?,
         publication.session_id()

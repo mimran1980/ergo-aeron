@@ -56,7 +56,8 @@ less if you set a smaller window.
   The default window is small for a busy stream, so [raise it](tuning_x86_64_linux.md#udp).
 
 [Retry until your deadline](client.md#send). If back pressure stays, find the slow reader with
-[`aeron-stat`](media-driver.md#read-driver-statistics): compare the publisher's position with each subscriber's. A
+[`aeron-stat`](media-driver.md#read-driver-statistics): compare the publisher's position with each subscriber's.
+[`ergo-aeron-tools streams`](debug-and-monitor.md#find-the-reader-that-holds-a-publisher-back) names it for you. A
 longer term helps with short pauses, not with a reader that is always slower.
 
 To let Aeron drop a slow subscriber instead, add `tether=false` to that subscriber's channel. It then loses messages. The

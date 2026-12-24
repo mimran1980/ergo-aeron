@@ -1,16 +1,10 @@
-use ergo_aeron::testing::{RecordingProgressExt, RecordingWait};
+use ergo_aeron::testing::{EmbeddedDriver, RecordingProgressExt, RecordingWait};
 use ergo_aeron::*;
 use std::time::{Duration, Instant};
 
 #[test]
 fn recording_id_lookup_validates_the_counter_and_reads_its_key() {
-    let directory = std::env::temp_dir().join(format!("ergo-aeron-recording-id-{}", Aeron::nano_clock()));
-    let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|context| {
-        context
-            .set_dir(&directory.to_string_lossy().into_c_string())
-            .map(|_| ())
-    })
-    .unwrap();
+    let driver = EmbeddedDriver::launch().unwrap();
     let client = Aeron::connect_dir(driver.dir()).unwrap();
     let reader = client.counters_reader();
     let timeout = Duration::from_secs(5);
@@ -29,11 +23,7 @@ fn recording_id_lookup_validates_the_counter_and_reads_its_key() {
         assert_eq!(RecordingPos::get_recording_id(&reader, id).unwrap(), recording_id);
         // A freed counter must no longer identify a recording.
         counter.close().unwrap();
-        let deadline = Instant::now() + timeout;
-        while reader.counter_record_state(id).unwrap() == AeronCounterState::Allocated {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        wait_until_freed(&reader, id);
         assert_eq!(RecordingPos::get_recording_id(&reader, id).unwrap_err().code, -1);
     }
     for id in [-1, i32::MAX] {
@@ -43,13 +33,7 @@ fn recording_id_lookup_validates_the_counter_and_reads_its_key() {
 
 #[test]
 fn source_identity_is_bounded_by_the_caller_buffer() {
-    let directory = std::env::temp_dir().join(format!("ergo-aeron-source-identity-{}", Aeron::nano_clock()));
-    let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|context| {
-        context
-            .set_dir(&directory.to_string_lossy().into_c_string())
-            .map(|_| ())
-    })
-    .unwrap();
+    let driver = EmbeddedDriver::launch().unwrap();
     let client = Aeron::connect_dir(driver.dir()).unwrap();
     let reader = client.counters_reader();
     let timeout = Duration::from_secs(5);
@@ -156,7 +140,7 @@ fn set_position(counter: &AeronCounter, position: i64) {
 /// Programs that choose their session IDs can use one ID on several streams
 #[test]
 fn a_publication_reads_the_position_of_its_own_stream() {
-    let driver = ergo_aeron::testing::EmbeddedDriver::launch().unwrap();
+    let driver = EmbeddedDriver::launch().unwrap();
     let client = Aeron::connect_dir(driver.dir()).unwrap();
     let publication = client
         .add_exclusive_publication(c"aeron:ipc?session-id=17|term-length=64k", 6, Duration::from_secs(5))
@@ -180,6 +164,7 @@ fn a_publication_reads_the_position_of_its_own_stream() {
     assert!(error.to_string().contains("recordings 2 and 3"), "{error}");
 }
 
+#[track_caller]
 fn wait_until_freed(reader: &AeronCountersReader<impl ResourceStorage<bindings::aeron_counters_reader_t>>, id: i32) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while reader.counter_record_state(id).unwrap() == AeronCounterState::Allocated {
@@ -190,13 +175,7 @@ fn wait_until_freed(reader: &AeronCountersReader<impl ResourceStorage<bindings::
 
 #[test]
 fn recording_progress_reports_the_position_and_stops_with_the_recording() {
-    let directory = std::env::temp_dir().join(format!("ergo-aeron-progress-{}", Aeron::nano_clock()));
-    let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|context| {
-        context
-            .set_dir(&directory.to_string_lossy().into_c_string())
-            .map(|_| ())
-    })
-    .unwrap();
+    let driver = EmbeddedDriver::launch().unwrap();
     let client = Aeron::connect_dir(driver.dir()).unwrap();
     let soon = || Instant::now() + Duration::from_millis(100);
 
@@ -210,7 +189,7 @@ fn recording_progress_reports_the_position_and_stops_with_the_recording() {
     assert_eq!(progress.recording_id(), 7);
     assert_eq!(progress.check().unwrap(), RecordingState::Recording(0));
 
-    counter.addr_atomic().store(100, std::sync::atomic::Ordering::Release);
+    set_position(&counter, 100);
     assert_eq!(progress.check().unwrap(), RecordingState::Recording(100));
     assert_eq!(progress.wait_until(100, soon()).unwrap(), RecordingWait::Reached(100));
     assert_eq!(progress.wait_until(101, soon()).unwrap(), RecordingWait::TimedOut(100));
@@ -223,14 +202,8 @@ fn recording_progress_reports_the_position_and_stops_with_the_recording() {
 
 #[test]
 fn recording_progress_notices_a_counter_reused_by_another_recording() {
-    let directory = std::env::temp_dir().join(format!("ergo-aeron-progress-reuse-{}", Aeron::nano_clock()));
-    let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|context| {
-        context
-            .set_dir(&directory.to_string_lossy().into_c_string())
-            .and_then(|_| context.set_counters_free_to_reuse_timeout_ns(0))
-            .map(|_| ())
-    })
-    .unwrap();
+    let driver =
+        EmbeddedDriver::launch_with(|context| context.set_counters_free_to_reuse_timeout_ns(0).map(|_| ())).unwrap();
     let client = Aeron::connect_dir(driver.dir()).unwrap();
     let soon = || Instant::now() + Duration::from_millis(100);
 
@@ -250,18 +223,12 @@ fn recording_progress_notices_a_counter_reused_by_another_recording() {
 /// This test clears the key as the driver does, so that every run takes that path.
 #[test]
 fn recording_progress_does_not_take_a_cleared_key_for_a_reused_counter() {
-    let directory = std::env::temp_dir().join(format!("ergo-aeron-progress-key-{}", Aeron::nano_clock()));
-    let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|context| {
-        context
-            .set_dir(&directory.to_string_lossy().into_c_string())
-            .map(|_| ())
-    })
-    .unwrap();
+    let driver = EmbeddedDriver::launch().unwrap();
     let client = Aeron::connect_dir(driver.dir()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
 
     let counter = recording_counter(&client, 7, 17);
-    counter.addr_atomic().store(100, std::sync::atomic::Ordering::Release);
+    set_position(&counter, 100);
     let progress = RecordingProgress::resolve(&client, None, 17, deadline).unwrap();
     let id = counter.get_constants().unwrap().counter_id();
     let reader = client.counters_reader();
@@ -286,11 +253,9 @@ fn recording_progress_does_not_take_a_cleared_key_for_a_reused_counter() {
 /// must not take the stop for a reuse, as `free_to_reuse_timeout` keeps the counter unused here.
 #[test]
 fn recording_progress_never_reports_a_plain_stop_as_a_reused_counter() {
-    let directory = std::env::temp_dir().join(format!("ergo-aeron-progress-stop-{}", Aeron::nano_clock()));
-    let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|context| {
+    let driver = EmbeddedDriver::launch_with(|context| {
         context
-            .set_dir(&directory.to_string_lossy().into_c_string())
-            .and_then(|_| context.set_counters_free_to_reuse_timeout_ns(3_600_000_000_000))
+            .set_counters_free_to_reuse_timeout_ns(3_600_000_000_000)
             .map(|_| ())
     })
     .unwrap();
@@ -314,13 +279,7 @@ fn recording_progress_never_reports_a_plain_stop_as_a_reused_counter() {
 
 #[test]
 fn recording_progress_gives_up_when_no_recording_counter_appears() {
-    let directory = std::env::temp_dir().join(format!("ergo-aeron-progress-none-{}", Aeron::nano_clock()));
-    let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|context| {
-        context
-            .set_dir(&directory.to_string_lossy().into_c_string())
-            .map(|_| ())
-    })
-    .unwrap();
+    let driver = EmbeddedDriver::launch().unwrap();
     let client = Aeron::connect_dir(driver.dir()).unwrap();
     let deadline = Instant::now() + Duration::from_millis(50);
     let error = RecordingProgress::resolve(&client, None, 99, deadline).unwrap_err();
@@ -333,14 +292,8 @@ fn recording_progress_gives_up_when_no_recording_counter_appears() {
 
 #[test]
 fn recording_progress_notices_a_counter_reused_by_the_same_recording_id() {
-    let directory = std::env::temp_dir().join(format!("ergo-aeron-progress-same-id-{}", Aeron::nano_clock()));
-    let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|context| {
-        context
-            .set_dir(&directory.to_string_lossy().into_c_string())
-            .and_then(|_| context.set_counters_free_to_reuse_timeout_ns(0))
-            .map(|_| ())
-    })
-    .unwrap();
+    let driver =
+        EmbeddedDriver::launch_with(|context| context.set_counters_free_to_reuse_timeout_ns(0).map(|_| ())).unwrap();
     let client = Aeron::connect_dir(driver.dir()).unwrap();
     let soon = || Instant::now() + Duration::from_millis(100);
 
@@ -359,20 +312,14 @@ fn recording_progress_notices_a_counter_reused_by_the_same_recording_id() {
 
 #[test]
 fn recording_progress_resolves_one_of_two_recordings_with_the_same_session_id() {
-    let directory = std::env::temp_dir().join(format!("ergo-aeron-progress-by-recording-{}", Aeron::nano_clock()));
-    let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|context| {
-        context
-            .set_dir(&directory.to_string_lossy().into_c_string())
-            .map(|_| ())
-    })
-    .unwrap();
+    let driver = EmbeddedDriver::launch().unwrap();
     let client = Aeron::connect_dir(driver.dir()).unwrap();
     let any_archive = None;
     let soon = || Instant::now() + Duration::from_millis(100);
 
     let first = recording_counter(&client, 7, 17);
     let second = recording_counter(&client, 8, 17);
-    second.addr_atomic().store(50, std::sync::atomic::Ordering::Release);
+    set_position(&second, 50);
 
     let by_session = RecordingProgress::resolve(&client, any_archive, 17, soon()).unwrap();
     assert_eq!(by_session.recording_id(), 7);
@@ -385,9 +332,7 @@ fn recording_progress_resolves_one_of_two_recordings_with_the_same_session_id() 
 
 #[test]
 fn recording_progress_waits_keep_an_agent_invoker_client_alive() {
-    let directory = std::env::temp_dir().join(format!("ergo-aeron-progress-invoker-{}", Aeron::nano_clock()));
-    let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|context| {
-        context.set_dir(&directory.to_string_lossy().into_c_string())?;
+    let driver = EmbeddedDriver::launch_with(|context| {
         context.set_timer_interval_ns(50_000_000)?;
         // A busy host can pause a client's conductor for some 100 ms, and must not end it here
         context.set_client_liveness_timeout_ns(1_000_000_000)?;

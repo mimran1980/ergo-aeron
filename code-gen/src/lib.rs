@@ -1,10 +1,4 @@
-#![allow(improper_ctypes_definitions)]
-#![allow(non_upper_case_globals)]
-#![allow(non_camel_case_types)]
-#![allow(non_snake_case)]
 #![allow(clippy::all)]
-#![allow(unused_unsafe)]
-#![allow(unused_variables)]
 #![doc = include_str!("../README.md")]
 
 mod arg_classifier;
@@ -39,7 +33,6 @@ impl AeronCError {
 }
 
 /// Stands in for a client in resource tests: whether it has closed.
-#[allow(dead_code)]
 struct TestClient(bool);
 
 impl<T: NativeResource> ManagedCResource<T> {
@@ -52,10 +45,6 @@ impl<T: NativeResource> ManagedCResource<T> {
 use c_facts::{TypeFact, family};
 use proc_macro2::TokenStream;
 use std::collections::BTreeSet;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::Path;
-use std::process::{Command, Stdio};
 
 pub const CUSTOM_AERON_CODE: &str = include_str!("./aeron_custom.rs");
 pub const CUSTOM_ARCHIVE_CODE: &str = include_str!("./aeron_custom_archive.rs");
@@ -227,11 +216,13 @@ const TRYBUILD_ARCHIVE_ERROR_STUB: &str = r#"
     #[derive(Debug, Clone)]
     pub struct AeronArchiveError { pub code: i32, pub message: std::borrow::Cow<'static, str> }
     impl AeronArchiveError { pub fn from_code(code: i32) -> Self { Self { code, message: "".into() } }
+        pub fn from_answer_number() -> Self { Self::from_code(-1) }
         pub fn with_message(code: i32, message: &'static str) -> Self { Self { code, message: message.into() } } }
     impl std::fmt::Display for AeronArchiveError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "archive error {}", self.code) }
     }
     impl std::error::Error for AeronArchiveError {}
+    impl From<AeronArchiveError> for AeronCError { fn from(error: AeronArchiveError) -> Self { Self::from_code(error.code) } }
     macro_rules! typed { ($($name:ident($raw:ty)),+) => { $(
         #[derive(Debug, Clone, Copy)]
         pub struct $name($raw);
@@ -248,23 +239,11 @@ const TRYBUILD_ARCHIVE_ERROR_STUB: &str = r#"
     }
 "#;
 
-pub fn append_to_file(file_path: &str, code: &str) -> std::io::Result<()> {
-    let path = Path::new(file_path);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
+#[cfg(test)]
+fn format_with_rustfmt(code: &str) -> Result<String, std::io::Error> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
 
-    let mut file = OpenOptions::new().create(true).write(true).append(true).open(path)?;
-
-    writeln!(file, "\n{}", code)?;
-
-    Ok(())
-}
-
-#[allow(dead_code)]
-pub fn format_with_rustfmt(code: &str) -> Result<String, std::io::Error> {
     // Published crates have no workspace rustfmt.toml, and rustfmt on stdin defaults to edition 2015
     let mut rustfmt = Command::new("rustfmt")
         .args(["--edition", "2024"])
@@ -296,16 +275,6 @@ pub fn format_with_rustfmt(code: &str) -> Result<String, std::io::Error> {
         ))
     } else {
         Ok(formatted_code)
-    }
-}
-
-#[allow(dead_code)]
-pub fn format_token_stream(tokens: TokenStream) -> String {
-    let code = tokens.to_string();
-
-    match format_with_rustfmt(&code) {
-        Ok(formatted_code) if !formatted_code.trim().is_empty() => formatted_code,
-        _ => code.replace("{", "{\n"), // Fallback to unformatted code in case of error
     }
 }
 
@@ -666,14 +635,10 @@ mod tests {
 
 #[cfg(test)]
 mod test {
-    use crate::common::ResourceStorageExt;
+    use crate::common::{ResourceRef, ResourceStorageExt};
     use crate::{Borrowed, CResource, CleanupBox, Inline, ManagedCResource, ResourceStorage};
-
-    use crate::common::ResourceRef;
-    #[allow(unused_imports)]
-    use ResourceRef as Rc;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
     fn make_resource(val: i32) -> *mut i32 {
         Box::into_raw(Box::new(val))
@@ -685,19 +650,35 @@ mod test {
         }
     }
 
-    fn callback_owner() -> ManagedCResource<i32> {
+    /// Frees the value and clears the pointer, as a C close that succeeds
+    fn close(res: *mut *mut i32) -> i32 {
+        unsafe {
+            reclaim_resource(*res);
+            *res = std::ptr::null_mut();
+        }
+        0
+    }
+
+    /// A resource that owns `value` and closes with `cleanup`
+    fn resource(value: i32, cleanup: impl FnMut(*mut *mut i32) -> i32 + 'static) -> ManagedCResource<i32> {
         ManagedCResource::<i32>::new(
-            |ptr: *mut *mut i32| {
-                unsafe { *ptr = make_resource(1) };
+            |res: *mut *mut i32| {
+                unsafe { *res = make_resource(value) };
                 0
             },
-            Some(Box::new(|ptr: *mut *mut i32| {
-                unsafe { reclaim_resource(*ptr) };
-                0
-            })),
+            Some(Box::new(cleanup)),
             false,
         )
-        .unwrap_or_else(|err| panic!("callback owner init failed: {}", err.code))
+        .unwrap_or_else(|err| panic!("resource init failed: {}", err.code))
+    }
+
+    /// A shared handle to a [`resource`]
+    fn shared(value: i32, cleanup: impl FnMut(*mut *mut i32) -> i32 + 'static) -> CResource<i32> {
+        CResource::new(ResourceRef::new(resource(value, cleanup)))
+    }
+
+    fn callback_owner() -> ManagedCResource<i32> {
+        resource(1, close)
     }
 
     #[test]
@@ -723,18 +704,10 @@ mod test {
     #[test]
     fn a_failed_close_keeps_the_dependencies_unless_the_client_is_closed() {
         for (client, kept) in [(None, true), (Some(false), true), (Some(true), false)] {
-            let child = ManagedCResource::<i32>::new(
-                |ptr: *mut *mut i32| {
-                    unsafe { *ptr = make_resource(1) };
-                    0
-                },
-                Some(Box::new(|ptr: *mut *mut i32| {
-                    unsafe { reclaim_resource(*ptr) };
-                    -1
-                })),
-                false,
-            )
-            .unwrap_or_else(|err| panic!("child init failed: {}", err.code));
+            let child = resource(1, |res| {
+                unsafe { reclaim_resource(*res) };
+                -1
+            });
             if let Some(closed) = client {
                 child.add_dependency(crate::TestClient(closed));
             }
@@ -798,31 +771,10 @@ mod test {
     fn test_drop_calls_cleanup_non_borrowed_no_cleanup_struct() {
         let flag = Arc::new(AtomicBool::new(false));
         let flag_clone = flag.clone();
-        let resource_ptr = make_resource(10);
-
-        let cleanup = Some(Box::new(move |res: *mut *mut i32| -> i32 {
+        drop(resource(10, move |res| {
             flag_clone.store(true, Ordering::SeqCst);
-            // Set the resource to null to simulate cleanup.
-            unsafe {
-                reclaim_resource(*res);
-                *res = std::ptr::null_mut();
-            }
-            0
-        }) as CleanupBox<i32>);
-
-        {
-            let _resource = ManagedCResource::<i32>::new(
-                |res: *mut *mut i32| {
-                    unsafe {
-                        *res = resource_ptr;
-                    }
-                    0
-                },
-                cleanup,
-                false,
-            );
-            assert!(_resource.is_ok())
-        }
+            close(res)
+        }));
         assert!(flag.load(Ordering::SeqCst));
     }
 
@@ -860,32 +812,11 @@ mod test {
     fn test_drop_does_not_call_cleanup_if_already_closed() {
         let flag = Arc::new(AtomicBool::new(false));
         let flag_clone = flag.clone();
-        let resource_ptr = make_resource(30);
-
-        let cleanup = Some(Box::new(move |res: *mut *mut i32| -> i32 {
+        let resource = resource(30, move |res| {
             flag_clone.store(true, Ordering::SeqCst);
-            unsafe {
-                reclaim_resource(*res);
-                *res = std::ptr::null_mut();
-            }
-            0
-        }) as CleanupBox<i32>);
-
-        let resource = ManagedCResource::<i32>::new(
-            |res: *mut *mut i32| {
-                unsafe {
-                    *res = resource_ptr;
-                }
-                0
-            },
-            cleanup,
-            false,
-        );
-        assert!(resource.is_ok());
-
-        if let Ok(ref resource) = resource {
-            assert!(resource.close_shared().is_ok());
-        }
+            close(res)
+        });
+        assert!(resource.close_shared().is_ok());
 
         // Reset the flag to ensure drop does not call cleanup a second time.
         flag.store(false, Ordering::SeqCst);
@@ -895,34 +826,13 @@ mod test {
 
     #[test]
     fn close_resource_closes_shared_resource_once_across_clones() {
-        let close_count = ResourceRef::new(std::sync::atomic::AtomicI32::new(0));
+        let close_count = ResourceRef::new(AtomicI32::new(0));
         let close_count_for_cleanup = close_count.clone();
-        let resource_ptr = make_resource(40);
-
-        let cleanup = Some(Box::new(move |res: *mut *mut i32| -> i32 {
+        let handle_one = shared(40, move |res| {
             close_count_for_cleanup.fetch_add(1, Ordering::SeqCst);
-            unsafe {
-                reclaim_resource(*res);
-                *res = std::ptr::null_mut();
-            }
-            0
-        }) as CleanupBox<i32>);
-
-        let resource = ManagedCResource::<i32>::new(
-            |res: *mut *mut i32| {
-                unsafe {
-                    *res = resource_ptr;
-                }
-                0
-            },
-            cleanup,
-            false,
-        );
-        assert!(resource.is_ok());
-        let resource = resource.ok().unwrap();
-        let inner = Rc::new(resource);
-        let handle_one = CResource::new(inner.clone());
-        let handle_two = CResource::new(inner);
+            close(res)
+        });
+        let handle_two = handle_one.clone();
 
         assert!(!handle_one.get().is_null());
         assert!(!handle_two.get().is_null());
@@ -938,51 +848,13 @@ mod test {
 
     #[test]
     fn close_resource_defers_owner_close_while_dependent_is_alive() {
-        let close_count = ResourceRef::new(std::sync::atomic::AtomicI32::new(0));
+        let close_count = ResourceRef::new(AtomicI32::new(0));
         let close_count_for_cleanup = close_count.clone();
-        let owner_ptr = make_resource(60);
-        let child_ptr = make_resource(61);
-
-        let owner_cleanup = Some(Box::new(move |res: *mut *mut i32| -> i32 {
+        let owner = shared(60, move |res| {
             close_count_for_cleanup.fetch_add(1, Ordering::SeqCst);
-            unsafe {
-                reclaim_resource(*res);
-                *res = std::ptr::null_mut();
-            }
-            0
-        }) as CleanupBox<i32>);
-
-        let owner = ManagedCResource::<i32>::new(
-            |res: *mut *mut i32| {
-                unsafe {
-                    *res = owner_ptr;
-                }
-                0
-            },
-            owner_cleanup,
-            false,
-        );
-        assert!(owner.is_ok());
-        let owner = CResource::new(Rc::new(owner.ok().unwrap()));
-
-        let child = ManagedCResource::<i32>::new(
-            |res: *mut *mut i32| {
-                unsafe {
-                    *res = child_ptr;
-                }
-                0
-            },
-            Some(Box::new(move |res| {
-                unsafe {
-                    reclaim_resource(*res);
-                    *res = std::ptr::null_mut();
-                }
-                0
-            })),
-            false,
-        );
-        assert!(child.is_ok());
-        let child = CResource::new(Rc::new(child.ok().unwrap()));
+            close(res)
+        });
+        let child = shared(61, close);
         child.add_dependency(owner.clone());
 
         assert!(owner.close_resource_deferred_if_shared().is_ok());
@@ -994,57 +866,21 @@ mod test {
         assert_eq!(1, close_count.load(Ordering::SeqCst));
     }
 
+    /// A close that fails the first time, and counts its calls in `count`
+    fn fails_once(count: &ResourceRef<AtomicI32>) -> impl FnMut(*mut *mut i32) -> i32 + 'static {
+        let count = count.clone();
+        move |res| match count.fetch_add(1, Ordering::SeqCst) {
+            0 => -1,
+            _ => close(res),
+        }
+    }
+
     #[test]
     fn close_resource_deferral_is_retryable_if_owner_close_fails_after_dependent_drops() {
-        let close_count = ResourceRef::new(std::sync::atomic::AtomicI32::new(0));
-        let close_count_for_cleanup = close_count.clone();
-        let owner_ptr = make_resource(70);
-        let child_ptr = make_resource(71);
-
-        let owner_cleanup = Some(Box::new(move |res: *mut *mut i32| -> i32 {
-            let count = close_count_for_cleanup.fetch_add(1, Ordering::SeqCst) + 1;
-            if count == 1 {
-                return -1;
-            }
-            unsafe {
-                reclaim_resource(*res);
-                *res = std::ptr::null_mut();
-            }
-            0
-        }) as CleanupBox<i32>);
-
-        let owner = ManagedCResource::<i32>::new(
-            |res: *mut *mut i32| {
-                unsafe {
-                    *res = owner_ptr;
-                }
-                0
-            },
-            owner_cleanup,
-            false,
-        );
-        assert!(owner.is_ok());
-        let owner = CResource::new(Rc::new(owner.ok().unwrap()));
+        let close_count = ResourceRef::new(AtomicI32::new(0));
+        let owner = shared(70, fails_once(&close_count));
         let owner_retry_handle = owner.clone();
-
-        let child = ManagedCResource::<i32>::new(
-            |res: *mut *mut i32| {
-                unsafe {
-                    *res = child_ptr;
-                }
-                0
-            },
-            Some(Box::new(move |res| {
-                unsafe {
-                    reclaim_resource(*res);
-                    *res = std::ptr::null_mut();
-                }
-                0
-            })),
-            false,
-        );
-        assert!(child.is_ok());
-        let child = CResource::new(Rc::new(child.ok().unwrap()));
+        let child = shared(71, close);
         child.add_dependency(owner.clone());
 
         assert!(owner.close_resource_deferred_if_shared().is_ok());
@@ -1069,28 +905,16 @@ mod test {
         if std::env::var_os("ERGO_AERON_VALGRIND").is_some() {
             return;
         }
-        let dependency = Rc::new(());
-        let capture = Rc::new(());
-        let dependency_weak = Rc::downgrade(&dependency);
-        let capture_weak = Rc::downgrade(&capture);
-        let pointer = make_resource(51);
-        let capture_for_cleanup = capture.clone();
-        let resource = ManagedCResource::<i32>::new(
-            |output| {
-                unsafe { *output = pointer };
-                0
-            },
-            Some(Box::new(move |_| {
-                std::hint::black_box(&capture_for_cleanup);
-                -1
-            })),
-            false,
-        )
-        .ok()
-        .unwrap();
-        resource.add_dependency(dependency.clone());
-        drop(dependency);
-        drop(capture);
+        let dependency = ResourceRef::new(());
+        let capture = ResourceRef::new(());
+        let dependency_weak = ResourceRef::downgrade(&dependency);
+        let capture_weak = ResourceRef::downgrade(&capture);
+        let resource = resource(51, move |_| {
+            std::hint::black_box(&capture);
+            -1
+        });
+        let pointer = resource.get();
+        resource.add_dependency(dependency);
         drop(resource);
         assert!(dependency_weak.upgrade().is_some());
         assert!(capture_weak.upgrade().is_some());
@@ -1103,35 +927,8 @@ mod test {
 
     #[test]
     fn close_resource_propagates_failure_and_allows_retry() {
-        let close_count = ResourceRef::new(std::sync::atomic::AtomicI32::new(0));
-        let close_count_for_cleanup = close_count.clone();
-        let resource_ptr = make_resource(50);
-
-        let cleanup = Some(Box::new(move |res: *mut *mut i32| -> i32 {
-            let count = close_count_for_cleanup.fetch_add(1, Ordering::SeqCst) + 1;
-            if count == 1 {
-                return -1;
-            }
-            unsafe {
-                reclaim_resource(*res);
-                *res = std::ptr::null_mut();
-            }
-            0
-        }) as CleanupBox<i32>);
-
-        let resource = ManagedCResource::<i32>::new(
-            |res: *mut *mut i32| {
-                unsafe {
-                    *res = resource_ptr;
-                }
-                0
-            },
-            cleanup,
-            false,
-        );
-        assert!(resource.is_ok());
-        let resource = resource.ok().unwrap();
-        let handle = CResource::new(Rc::new(resource));
+        let close_count = ResourceRef::new(AtomicI32::new(0));
+        let handle = shared(50, fails_once(&close_count));
 
         assert!(handle.close_resource().is_err());
         assert_eq!(1, close_count.load(Ordering::SeqCst));
@@ -1144,45 +941,21 @@ mod test {
 
     #[test]
     fn close_resource_with_uses_custom_cleanup_once_across_clones() {
-        let default_close_count = ResourceRef::new(std::sync::atomic::AtomicI32::new(0));
-        let custom_close_count = ResourceRef::new(std::sync::atomic::AtomicI32::new(0));
+        let default_close_count = ResourceRef::new(AtomicI32::new(0));
+        let custom_close_count = ResourceRef::new(AtomicI32::new(0));
         let default_close_count_for_cleanup = default_close_count.clone();
-        let resource_ptr = make_resource(80);
-
-        let cleanup = Some(Box::new(move |res: *mut *mut i32| -> i32 {
+        let handle_one = shared(80, move |res| {
             default_close_count_for_cleanup.fetch_add(1, Ordering::SeqCst);
-            unsafe {
-                reclaim_resource(*res);
-                *res = std::ptr::null_mut();
-            }
-            0
-        }) as CleanupBox<i32>);
-
-        let resource = ManagedCResource::<i32>::new(
-            |res: *mut *mut i32| {
-                unsafe {
-                    *res = resource_ptr;
-                }
-                0
-            },
-            cleanup,
-            false,
-        );
-        assert!(resource.is_ok());
-        let inner = Rc::new(resource.ok().unwrap());
-        let handle_one = CResource::new(inner.clone());
-        let handle_two = CResource::new(inner);
+            close(res)
+        });
+        let handle_two = handle_one.clone();
 
         let custom_close_count_for_cleanup = custom_close_count.clone();
         assert!(
             handle_one
                 .close_resource_with(move |res| {
                     custom_close_count_for_cleanup.fetch_add(1, Ordering::SeqCst);
-                    unsafe {
-                        reclaim_resource(*res);
-                        *res = std::ptr::null_mut();
-                    }
-                    0
+                    close(res)
                 })
                 .is_ok()
         );
@@ -1199,32 +972,13 @@ mod test {
 
     #[test]
     fn close_resource_with_failure_restores_default_cleanup_for_retry() {
-        let default_close_count = ResourceRef::new(std::sync::atomic::AtomicI32::new(0));
-        let custom_close_count = ResourceRef::new(std::sync::atomic::AtomicI32::new(0));
+        let default_close_count = ResourceRef::new(AtomicI32::new(0));
+        let custom_close_count = ResourceRef::new(AtomicI32::new(0));
         let default_close_count_for_cleanup = default_close_count.clone();
-        let resource_ptr = make_resource(90);
-
-        let cleanup = Some(Box::new(move |res: *mut *mut i32| -> i32 {
+        let handle = shared(90, move |res| {
             default_close_count_for_cleanup.fetch_add(1, Ordering::SeqCst);
-            unsafe {
-                reclaim_resource(*res);
-                *res = std::ptr::null_mut();
-            }
-            0
-        }) as CleanupBox<i32>);
-
-        let resource = ManagedCResource::<i32>::new(
-            |res: *mut *mut i32| {
-                unsafe {
-                    *res = resource_ptr;
-                }
-                0
-            },
-            cleanup,
-            false,
-        );
-        assert!(resource.is_ok());
-        let handle = CResource::new(Rc::new(resource.ok().unwrap()));
+            close(res)
+        });
 
         let custom_close_count_for_cleanup = custom_close_count.clone();
         assert!(

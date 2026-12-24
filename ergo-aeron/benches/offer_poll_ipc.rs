@@ -9,8 +9,8 @@ use ergo_aeron::bindings::{
     aeron_exclusive_publication_offer, aeron_exclusive_publication_t, aeron_header_t, aeron_image_poll,
     aeron_subscription_poll,
 };
+use ergo_aeron::testing::EmbeddedDriver;
 use ergo_aeron::*;
-use ergo_aeron::{AeronDriver, AeronDriverContext};
 use std::ffi::c_void;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -64,20 +64,8 @@ unsafe extern "C-unwind" fn count_bytes(
 }
 
 fn offer_poll(c: &mut Criterion) {
-    let driver = AeronDriverContext::new().unwrap();
-    driver.set_dir_delete_on_start(true).unwrap();
-    driver.set_dir_delete_on_shutdown(true).unwrap();
-    // SAFETY: `format!` copies the old directory before `set_dir` replaces it
-    driver
-        .set_dir(&format!("{}bench-offer-poll", driver.get_dir_owned()).into_c_string())
-        .unwrap();
-    let running = AeronDriver::launch_embedded(driver.clone()).unwrap();
-
-    let ctx = AeronContext::new().unwrap();
-    // SAFETY: `into_c_string` copies the directory straight away
-    ctx.set_dir(&driver.get_dir_owned().into_c_string()).unwrap();
-    let aeron = Aeron::new(&ctx).unwrap();
-    aeron.start().unwrap();
+    let driver = EmbeddedDriver::launch().unwrap();
+    let aeron = Aeron::connect_dir(driver.dir()).unwrap();
     let timeout = Duration::from_secs(5);
     let publication = aeron
         .add_exclusive_publication(AERON_IPC_STREAM, STREAM_ID, timeout)
@@ -159,8 +147,8 @@ fn offer_poll(c: &mut Criterion) {
     g.finish();
     black_box(received);
 
-    drop((image, subscription, publication, aeron, ctx));
-    running.stop_and_join().unwrap();
+    drop((image, subscription, publication, aeron));
+    driver.stop().unwrap();
 }
 
 criterion_group!(benches, offer_poll);

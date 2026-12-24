@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+## 0.1.2+aeron.1.54.4 - 2026-12-25
+
+### Added
+
+- **The guide [Send SBE messages][send_sbe]** writes a message straight into Aeron's log.
+  - It uses `try_claim` with codecs from ergo-sbe, and decodes in the poll handler.
+  - Its code is a test in `samples/sbe`. ergo-aeron itself still needs only Rust 1.95.
+- **The guide [Debug and monitor][debug_and_monitor]** finds what goes wrong on a running system.
+  - It goes from the question, such as who holds a publisher back, to the command.
+  - `just monitor` opens the terminal view of `ergo-aeron-tools` in a checkout.
+
+### Fixed
+
+- **A listing that the Archive refuses gives the Archive's error code,** such as `ActiveListing`.
+  - It was `Unknown`, and only the message said what had happened.
+  - This also holds for the `poll` of a descriptor poller.
+- **The docs left out what these do.**
+  - Each start of a media driver deletes its whole directory: keep nothing else in `AERON_DIR`.
+  - `Aeron::main_idle_strategy` sleeps for 16 ms by default: do not call it in a trading loop.
+  - `tether=false` drops a slow reader only after 10 to 12 seconds by default.
+    By default it comes back 10 seconds later, unless you add `rejoin=false`.
+  - The driver never takes back a claim on an `AeronExclusivePublication`.
+  - By default a client that runs as another user than its driver fails with
+    `CnC file not created`.
+
+[send_sbe]: https://mimran1980.github.io/ergo-aeron/docs/sbe.html
+[debug_and_monitor]: https://mimran1980.github.io/ergo-aeron/docs/debug-and-monitor.html
+
 ## 0.1.1+aeron.1.54.4 - 2026-12-24
 
 ### Added

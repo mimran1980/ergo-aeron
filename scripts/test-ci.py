@@ -192,11 +192,108 @@ pub fn wait_for_recording(archive: &AeronArchive) {}
         self.rules("blocking", {example: "", page: "```rust\nloop {\n    adding.poll_blocking(T)?;\n}\n```\n"}, "docs/new.md:3")
         self.rules("blocking", {page: "Call `wait_for_recording`.\n"}, "docs/new.md:1")
 
-    def test_docs_rule(self):
-        def git(*args):
-            subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@localhost", *args], check=True,
-                           capture_output=True)
+    def test_changelog_rule(self):
+        for text, bad in [("- One\n  - Two\n    goes on\n\n[a]: https://" + "x" * 100, None), ("- " + "x" * 100, "over 100"),
+                          ("- One\n  goes on\n  and on", "three lines")]:
+            self.rules("changelog", {"CHANGELOG.md": text}, bad)
 
+    def test_blocking_rule_knows_the_conductors_idle_strategy(self):
+        # The rule reads the real docs of the method, which the generator writes
+        library = "ergo-aeron/src/generated/aeron.rs"
+        loop = "fn main() {\n    loop {\n        client.main_idle_strategy(client.main_do_work()?);\n    }\n}\n"
+        self.rules("blocking", {library: (SCRIPTS.parent / library).read_text(), "ergo-aeron/examples/new.rs": loop},
+                   "ergo-aeron/examples/new.rs:3")
+
+    def git(self, *args):
+        cmd = ["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@localhost", *args]
+        return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
+
+    def test_docs_only(self):
+        git = self.git
+        gh = self.root / "gh"
+
+        def write(*names):
+            """Appends, so that each call is a change."""
+            for name in names:
+                (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+                with (self.root / name).open("a") as file:
+                    file.write("line\n")
+
+        def commit(*names):
+            write(*names)
+            git("add", *names)
+            git("commit", "-q", "-m", "x")
+            return git("rev-parse", "HEAD")
+
+        def answer(event="pull_request", base="", green=(), ref="refs/heads/main", target="main", ran="push"):
+            runs = json.dumps({"workflow_runs": [{"head_sha": sha, "event": ran} for sha in green or []]})
+            gh.write_text(f"#!/bin/sh\necho '{runs}'\n" if green is not None else "#!/bin/sh\nexit 1\n")
+            gh.chmod(0o755)
+            env = {**os.environ, "PATH": f"{self.root}:{os.environ['PATH']}", "GITHUB_EVENT_NAME": event,
+                   "GITHUB_REF": ref, "GITHUB_BASE_REF": target, "GITHUB_REPOSITORY": "a/b", "PR_BASE": base}
+            out = subprocess.run([sys.executable, "-I", SCRIPTS / "docs-only.py"], cwd=self.root, env=env,
+                                 check=True, capture_output=True, text=True).stdout
+            self.assertIn(out, ("docs_only=true\n", "docs_only=false\n"))
+            return out == "docs_only=true\n"
+
+        git("init", "-q")
+        pages = ["README.md", "docs/a.md", "book/src/b/c.md", "ergo-aeron-sys/README-targets.md"]
+        (self.root / "link.md").symlink_to("README.md")
+        base = commit(*pages, "src/a.rs", "ergo-aeron/notes.md", "link.md")
+        self.assertFalse(answer(base=base), "nothing changed")
+
+        def relink():
+            (self.root / "link.md").unlink()
+            (self.root / "link.md").symlink_to("docs/a.md")
+
+        for case, change, docs_only in [
+            ("edited pages", lambda: write(*pages), True),
+            ("code", lambda: write("src/a.rs"), False),
+            ("a page and code", lambda: write("README.md", "src/a.rs"), False),
+            ("a page that is not on the list", lambda: write("ergo-aeron/notes.md"), False),
+            ("a new page", lambda: write("docs/new.md"), False),
+            ("a removed page", lambda: (self.root / "docs/a.md").unlink(), False),
+            ("a renamed page", lambda: (self.root / "docs/a.md").rename(self.root / "docs/z.md"), False),
+            ("an executable page", lambda: (self.root / "docs/a.md").chmod(0o755), False),
+            ("a symlink", relink, False),
+        ]:
+            git("reset", "-q", "--hard", base)
+            change()
+            git("add", "-A", "--", ".", ":!gh")
+            git("commit", "-q", "-m", case)
+            self.assertEqual(answer(base=base), docs_only, case)
+
+        git("reset", "-q", "--hard", base)
+        code = commit("src/a.rs")
+        commit("README.md")
+        for expected, case in [
+            (True, {"base": code}),
+            (False, {"base": "0" * 40}),
+            (False, {"base": code, "target": "release_1"}),
+            (False, {"base": code, "event": "workflow_dispatch"}),
+            (True, {"event": "push", "green": [code, base]}),
+            (True, {"event": "push", "green": [base, code], "ran": "workflow_dispatch"}),
+            # The run of the code push was cancelled, so the code is still untested
+            (False, {"event": "push", "green": [base]}),
+            (False, {"event": "push", "green": [code], "ran": "pull_request"}),
+            (False, {"event": "push", "green": ["0" * 40]}),
+            (False, {"event": "push", "green": None}),
+            (False, {"event": "push", "green": [code], "ref": "refs/heads/release_1"}),
+        ]:
+            self.assertEqual(answer(**case), expected, case)
+
+    def test_ci_jobs_decide_about_docs_only(self):
+        """A new job goes into `always`, or gets the condition that skips it when only docs change."""
+        workflow = (SCRIPTS.parent / ".github/workflows/ci.yml").read_text().partition("\njobs:\n")[2]
+        parts = re.split(r"^  ([\w-]+):\n", workflow, flags=re.M)
+        jobs = dict(zip(parts[1::2], parts[2::2]))
+        always = {"changes", "lint", "inputs", "docs", "test", "docs-rs", "windows"}
+        skipped = {name for name, job in jobs.items() if "\n    if: needs.changes.outputs.docs_only != 'true'\n" in "\n" + job}
+        self.assertFalse(always & skipped)
+        self.assertEqual(set(jobs), always | skipped | {"package"})  # package needs prebuilt, so is skipped with it
+
+    def test_docs_rule(self):
+        git = self.git
         page = "Set `isolcpus=2-5` and AERON_DIR, see https://aeron.io/docs/.\n"
         (self.root / "docs").mkdir()
         (self.root / "docs/tuning.md").write_text(page)

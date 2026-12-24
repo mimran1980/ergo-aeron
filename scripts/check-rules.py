@@ -6,6 +6,7 @@ Usage: check-rules.py guards            no new state that catches a caller's mis
        check-rules.py ci                CI and the Docker images fetch only what is pinned
        check-rules.py blocking          no example or page shows a service how to block its loop
        check-rules.py docs [BASE]       a change drops no fact from the docs (default BASE: origin/main)
+       check-rules.py changelog         the changelog stays easy to read: short lines, short nested bullets
 Every command takes --root DIR to check another checkout.
 """
 import argparse
@@ -59,7 +60,7 @@ CI_FILES = (".github/workflows/*.yml", "scripts/*.sh", "docker-samples/**/Docker
 # People copy examples and pages into services, whose loops must never wait. A call that waits is fine at start-up. In a
 # loop, or in a function that a loop calls, it is not. The library's docs say which calls wait: "Blocks the thread".
 BLOCKING_FILES = ("README.md", "docs/*.md", "docker-samples/**/*.md", "docker-samples/**/*.rs", "ergo-aeron/examples/**/*.md",
-                  "ergo-aeron/examples/**/*.rs", "ergo-aeron/tests/book_snippets.rs")
+                  "ergo-aeron/examples/**/*.rs", "ergo-aeron/tests/book_snippets.rs", "samples/**/*.rs")
 WAITS_IN_LOOP = ("this waits in a loop: use the call that its docs name, and look once on each pass. If it cannot wait here, "
                  "say why at the end of the line, after `// blocks:`")
 WAITS_FOR_TESTS = "this waits, for tests only: call poll_for_recording on each pass of the loop"
@@ -276,13 +277,27 @@ def docs(root, base):
             for fact in sorted(before - now - agreed)]
 
 
+def changelog(root):
+    problems, bullet = [], 0
+    for number, line in enumerate((root / "CHANGELOG.md").read_text().splitlines(), 1):
+        if re.match(r"\[[^\]]+\]: ", line):  # the address of a link
+            continue
+        if len(line) > 100:
+            problems.append(f"CHANGELOG.md:{number}: over 100 characters. Say it shorter")
+        # A bullet starts with "-". Its other lines are indented
+        bullet = 1 if re.match(r"\s*- ", line) else bullet + 1 if bullet and line.startswith(" ") else 0
+        if bullet == 3:
+            problems.append(f"CHANGELOG.md:{number}: a bullet of three lines. Split it into nested bullets")
+    return problems
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("rule", choices=["guards", "names", "ci", "blocking", "docs"])
+    parser.add_argument("rule", choices=["guards", "names", "ci", "blocking", "docs", "changelog"])
     parser.add_argument("base", nargs="?", default="origin/main")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = parser.parse_args()
-    rules = {"guards": guards, "names": names, "ci": ci, "blocking": blocking}
+    rules = {"guards": guards, "names": names, "ci": ci, "blocking": blocking, "changelog": changelog}
     problems = docs(args.root, args.base) if args.rule == "docs" else rules[args.rule](args.root)
     for problem in problems:
         print(problem, file=sys.stderr)

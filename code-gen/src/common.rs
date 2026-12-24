@@ -5,17 +5,11 @@
 // The generator has no native library. Its lib.rs supplies the status conversion
 // for resource tests. Wrapper code for every component belongs in `aeron_custom.rs`,
 // archive-only code in `aeron_custom_archive.rs`.
-//
 
 use crate::AeronErrorType::Unknown;
 #[cfg(feature = "backtrace")]
 use std::backtrace::Backtrace;
 use std::fmt::Formatter;
-// unused here, but the generated code that includes this file uses it
-#[allow(unused_imports)]
-use std::mem::MaybeUninit;
-#[allow(unused_imports)]
-use std::ops::DerefMut;
 use std::time::Duration;
 
 /// Shared ownership of a native resource. Cloning a handle never copies the C object.
@@ -663,7 +657,6 @@ impl<Owner: Clone, T> Clone for OwnedWithReference<Owner, T> {
 // `CResource` handles, such as contexts, pay one Acquire load per `get()`, a
 // plain load on x86-64 and `ldapur` on aarch64
 // The mutexes and flags only run on client creation, close and dependency changes
-#[allow(dead_code)]
 #[doc(hidden)]
 pub struct ManagedCResource<T: NativeResource> {
     resource: std::sync::atomic::AtomicPtr<T>,
@@ -748,20 +741,9 @@ impl<T: NativeResource> ManagedCResource<T> {
     }
 
     #[inline(always)]
-    fn set_close_already_called(&self, value: bool) {
+    fn set_close_already_called(&self) {
         self.close_already_called
-            .store(value, std::sync::atomic::Ordering::Release);
-    }
-
-    #[inline(always)]
-    fn get_resource_released(&self) -> bool {
-        self.resource_released.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    #[inline(always)]
-    fn set_resource_released(&self, value: bool) {
-        self.resource_released
-            .store(value, std::sync::atomic::Ordering::Release);
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// # Safety
@@ -888,11 +870,11 @@ impl<T: NativeResource> ManagedCResource<T> {
     }
 
     pub fn is_resource_released(&self) -> bool {
-        self.get_resource_released()
+        self.resource_released.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn mark_resource_released(&self) {
-        self.set_resource_released(true);
+        self.resource_released.store(true, std::sync::atomic::Ordering::Release);
         self.set_resource(std::ptr::null_mut());
     }
 
@@ -930,7 +912,7 @@ impl<T: NativeResource> ManagedCResource<T> {
                 self.set_resource(std::ptr::null_mut());
             }
         }
-        self.set_close_already_called(true);
+        self.set_close_already_called();
         Ok(())
     }
 
@@ -947,7 +929,7 @@ impl<T: NativeResource> ManagedCResource<T> {
             }
         }
         stored.take();
-        self.set_close_already_called(true);
+        self.set_close_already_called();
         if !self.cleanup_struct {
             self.set_resource(std::ptr::null_mut());
         }
@@ -956,7 +938,6 @@ impl<T: NativeResource> ManagedCResource<T> {
 }
 
 /// Lets another client use the context if native initialization fails.
-#[allow(dead_code)]
 pub(crate) struct ContextReservation<'a, T: NativeResource> {
     owner: &'a ManagedCResource<T>,
     committed: bool,
@@ -1001,7 +982,11 @@ impl<T: NativeResource> Drop for ManagedCResource<T> {
         }
         if self.manual_close_required
             && !close_ran_before_drop
-            && self.dependency_len_for_drop() == 0
+            && self
+                .dependencies
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
             && !self.get().is_null()
         {
             #[cfg(feature = "strict-lifecycle")]
@@ -1022,12 +1007,6 @@ impl<T: NativeResource> Drop for ManagedCResource<T> {
             }
             self.set_resource(std::ptr::null_mut());
         }
-    }
-}
-
-impl<T: NativeResource> ManagedCResource<T> {
-    fn dependency_len_for_drop(&mut self) -> usize {
-        self.dependencies.get_mut().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -1811,7 +1790,8 @@ fn report_panic(callback: &str, payload: &(dyn std::any::Any + Send)) {
     );
 }
 
-/// Represents the Aeron URI parser and handler.
+/// Helpers that change the parameters of a channel URI held as text. Build a new URI with
+/// `AeronUriStringBuilder`.
 pub struct ChannelUri {}
 
 impl ChannelUri {
@@ -1842,10 +1822,7 @@ impl ChannelUri {
     /// Return `channel` with URI param `key=value` set, replacing an existing `key`
     /// param if present. Other params keep their relative order; `key` goes last.
     pub fn set_param(channel: &str, key: &str, value: &str) -> String {
-        let (base, params) = match channel.split_once('?') {
-            None => (channel, ""),
-            Some((base, params)) => (base, params),
-        };
+        let (base, params) = channel.split_once('?').unwrap_or((channel, ""));
         let mut out = String::with_capacity(channel.len() + key.len() + value.len() + 2);
         out.push_str(base);
         out.push('?');
@@ -1870,7 +1847,7 @@ pub const AERON_UDP_MEDIA: &str = "aeron:udp";
 pub const SPY_PREFIX: &str = "aeron-spy:";
 pub const TAG_PREFIX: &str = "tag:";
 
-/// Enum for media types.
+/// How a channel carries its messages: shared memory on one host, or UDP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Media {
@@ -1894,7 +1871,7 @@ impl Media {
     }
 }
 
-/// Enum for control modes.
+/// How a UDP channel with a control address gets its destinations, the `control-mode` parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ControlMode {

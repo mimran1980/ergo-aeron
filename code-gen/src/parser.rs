@@ -12,13 +12,12 @@ use syn::{Attribute, Item, ItemForeignMod, ItemStruct, ItemType, Lit, Meta, Meta
 /// `__va_list_tag` on Linux, `VaListTag` on some platforms).  These never
 /// need a real Rust repr, so replace every occurrence with `*mut c_char`
 /// so the generated handler wrappers compile everywhere.
-fn normalise_va_list(c_type: &str) -> String {
-    for needle in &["va_list", "__va_list_tag", "VaListTag", "__builtin_va_list"] {
-        if c_type.contains(needle) {
-            return "*mut ::std::os::raw::c_char".to_string();
-        }
+fn normalise_va_list(c_type: String) -> String {
+    if c_type.contains("va_list") || c_type.contains("VaListTag") {
+        "*mut ::std::os::raw::c_char".to_string()
+    } else {
+        c_type
     }
-    c_type.to_string()
 }
 
 pub fn parse_bindings(out: &PathBuf) -> CBinding {
@@ -116,12 +115,10 @@ fn add_custom_code(wrappers: &mut BTreeMap<String, CWrapper>, code: &str) {
 
 /// The types and functions that this text, as bindgen writes it, declares
 pub(crate) fn bindings_in(text: &str) -> CBinding {
-    let syntax_tree = syn::parse_file(text).expect("Unable to parse file");
+    let items = syn::parse_file(text).expect("Unable to parse file").items;
     let mut wrappers = BTreeMap::new();
     let mut methods = Vec::new();
     let mut handlers = Vec::new();
-
-    let items = syntax_tree.items;
 
     for item in &items {
         if let Item::Type(ty) = item {
@@ -197,30 +194,10 @@ pub(crate) fn bindings_in(text: &str) -> CBinding {
     loop {
         let count = callback_aliases.len();
         for item in &items {
-            if let Item::Type(alias) = item {
-                fn is_callback(ty: &syn::Type, aliases: &BTreeSet<String>) -> bool {
-                    match ty {
-                        syn::Type::FnPtr(callback) => {
-                            callback.unsafety.is_some()
-                                && callback
-                                    .abi
-                                    .as_ref()
-                                    .and_then(|abi| abi.name.as_ref())
-                                    .is_some_and(|name| name.value().starts_with('C'))
-                        }
-                        syn::Type::Path(path) => path.path.segments.last().is_some_and(|segment| {
-                            aliases.contains(&segment.ident.to_string())
-                                || (segment.ident == "Option"
-                                    && matches!(&segment.arguments, syn::PathArguments::AngleBracketed(args)
-                                    if args.args.iter().any(|arg| matches!(arg,
-                                        syn::GenericArgument::Type(ty) if is_callback(ty, aliases)))))
-                        }),
-                        _ => false,
-                    }
-                }
-                if is_callback(&alias.ty, &callback_aliases) {
-                    callback_aliases.insert(alias.ident.to_string());
-                }
+            if let Item::Type(alias) = item
+                && is_callback(&alias.ty, &callback_aliases)
+            {
+                callback_aliases.insert(alias.ident.to_string());
             }
         }
         if count == callback_aliases.len() {
@@ -238,75 +215,97 @@ pub(crate) fn bindings_in(text: &str) -> CBinding {
     bindings
 }
 
+/// Whether the type is an unsafe C function pointer, by itself, in an `Option` or through an alias
+fn is_callback(ty: &syn::Type, aliases: &BTreeSet<String>) -> bool {
+    match ty {
+        syn::Type::FnPtr(callback) => {
+            callback.unsafety.is_some()
+                && callback
+                    .abi
+                    .as_ref()
+                    .and_then(|abi| abi.name.as_ref())
+                    .is_some_and(|name| name.value().starts_with('C'))
+        }
+        syn::Type::Path(path) => path.path.segments.last().is_some_and(|segment| {
+            aliases.contains(&segment.ident.to_string())
+                || (segment.ident == "Option"
+                    && matches!(&segment.arguments, syn::PathArguments::AngleBracketed(args)
+                    if args.args.iter().any(|arg| matches!(arg,
+                        syn::GenericArgument::Type(ty) if is_callback(ty, aliases)))))
+        }),
+        _ => false,
+    }
+}
+
 fn process_c_method(
     wrappers: &mut BTreeMap<String, CWrapper>,
     methods: &mut Vec<Method>,
     fm: &ItemForeignMod,
     handler_names: &BTreeSet<String>,
 ) {
-    // Extract functions inside extern "C" and extern "C-unwind" blocks
-    if fm
+    if !fm
         .abi
         .name
         .as_ref()
         .is_some_and(|abi| matches!(abi.value().as_str(), "C" | "C-unwind"))
     {
-        for foreign_item in &fm.items {
-            if let syn::ForeignItem::Fn(f) = foreign_item {
-                let fn_name = f.sig.ident.to_string();
-                let docs = match crate::c_facts::docs(&fn_name) {
-                    Some(docs) => BTreeSet::from([docs.to_owned()]),
-                    None => get_doc_comments(&f.attrs),
-                };
+        return;
+    }
+    for foreign_item in &fm.items {
+        let syn::ForeignItem::Fn(f) = foreign_item else {
+            continue;
+        };
+        let fn_name = f.sig.ident.to_string();
+        let docs = match crate::c_facts::docs(&fn_name) {
+            Some(docs) => BTreeSet::from([docs.to_owned()]),
+            None => get_doc_comments(&f.attrs),
+        };
 
-                let args = extract_function_arguments(&f.sig.inputs);
-                let receiver = args
-                    .iter()
-                    .find(|a| !(a.is_mut_pointer() && a.is_primitive()))
-                    .map(Arg::base_type)
-                    .filter(|ty| wrappers.contains_key(*ty))
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        get_possible_wrappers(&fn_name)
-                            .into_iter()
-                            .find(|ty| wrappers.contains_key(ty))
-                    });
-                let (destination, struct_method_name) = match receiver.and_then(|ty| wrappers.get_mut(&ty)) {
-                    Some(wrapper) => {
-                        let mut name = crate::c_facts::rust_name(&fn_name).map_or_else(
-                            || fn_name.replace(&wrapper.type_name[..wrapper.type_name.len() - 1], ""),
-                            str::to_owned,
-                        );
-                        // A time in an integer has its unit in the name
-                        if let Some(output) = args.last().filter(|arg| arg.is_mut_pointer())
-                            && let Some(unit) = ["_ns", "_ms"].iter().find(|unit| output.name.ends_with(**unit))
-                            && !name.ends_with(unit)
-                        {
-                            name.push_str(unit);
-                        }
-                        (&mut wrapper.methods, name)
-                    }
-                    None => (&mut *methods, String::new()),
-                };
-                destination.push(Method {
-                    fn_name,
-                    struct_method_name,
-                    return_type: Arg {
-                        name: String::new(),
-                        c_type: extract_return_type(&f.sig.output),
-                        processing: ArgProcessing::Default,
-                    },
-                    arguments: process_types(args, Some(handler_names)),
-                    docs,
-                    variadic: f.sig.variadic.is_some(),
-                });
+        let args = extract_function_arguments(&f.sig.inputs);
+        let receiver = args
+            .iter()
+            .find(|a| !(a.is_mut_pointer() && a.is_primitive()))
+            .map(Arg::base_type)
+            .filter(|ty| wrappers.contains_key(*ty))
+            .map(str::to_owned)
+            .or_else(|| {
+                get_possible_wrappers(&fn_name)
+                    .into_iter()
+                    .find(|ty| wrappers.contains_key(ty))
+            });
+        let (destination, struct_method_name) = match receiver.and_then(|ty| wrappers.get_mut(&ty)) {
+            Some(wrapper) => {
+                let mut name = crate::c_facts::rust_name(&fn_name).map_or_else(
+                    || fn_name.replace(&wrapper.type_name[..wrapper.type_name.len() - 1], ""),
+                    str::to_owned,
+                );
+                // A time in an integer has its unit in the name
+                if let Some(output) = args.last().filter(|arg| arg.is_mut_pointer())
+                    && let Some(unit) = ["_ns", "_ms"].iter().find(|unit| output.name.ends_with(**unit))
+                    && !name.ends_with(unit)
+                {
+                    name.push_str(unit);
+                }
+                (&mut wrapper.methods, name)
             }
-        }
+            None => (&mut *methods, String::new()),
+        };
+        destination.push(Method {
+            fn_name,
+            struct_method_name,
+            return_type: Arg {
+                name: String::new(),
+                c_type: extract_return_type(&f.sig.output),
+                processing: ArgProcessing::Default,
+            },
+            arguments: process_types(args, Some(handler_names)),
+            docs,
+            variadic: f.sig.variadic.is_some(),
+        });
     }
 }
 
 pub fn get_possible_wrappers(fn_name: &str) -> Vec<String> {
-    // Try all possible wrapper names by splitting at underscores
     fn_name
         .char_indices()
         .filter(|(_, c)| *c == '_')
@@ -316,7 +315,6 @@ pub fn get_possible_wrappers(fn_name: &str) -> Vec<String> {
 }
 
 fn process_type(wrappers: &mut BTreeMap<String, CWrapper>, handlers: &mut Vec<CHandler>, ty: &ItemType) {
-    // Handle type definitions and get docs
     let docs = get_doc_comments(&ty.attrs);
 
     let type_name = ty.ident.to_string();
@@ -334,48 +332,37 @@ fn process_type(wrappers: &mut BTreeMap<String, CWrapper>, handlers: &mut Vec<CH
             })
             .docs
             .extend(docs);
-    } else {
-        // Parse the function pointer type -> it is typically used for handlers/callbacks
-        if let syn::Type::Path(type_path) = &*ty.ty {
-            if let Some(segment) = type_path.path.segments.last() {
-                if segment.ident.to_string() == "Option" {
-                    if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
-                        if let Some(syn::GenericArgument::Type(syn::Type::FnPtr(bare_fn))) = args.args.first() {
-                            let args: Vec<Arg> = bare_fn
-                                .inputs
-                                .iter()
-                                .map(|arg| {
-                                    let arg_name = match &arg.name {
-                                        Some((ident, _)) => ident.to_string(),
-                                        None => "".to_string(),
-                                    };
-                                    let arg_type = arg.ty.to_token_stream().to_string();
-                                    (arg_name, arg_type)
-                                })
-                                .map(|(field_name, field_type)| Arg {
-                                    name: field_name,
-                                    c_type: normalise_va_list(&field_type),
-                                    processing: ArgProcessing::Default,
-                                })
-                                .collect();
-                            if is_handler_typedef(&args) {
-                                let value = CHandler {
-                                    type_name: ty.ident.to_string(),
-                                    args: process_types(args, None),
-                                    return_type: Arg {
-                                        name: "".to_string(),
-                                        c_type: extract_return_type(&bare_fn.output),
-                                        processing: ArgProcessing::Default,
-                                    },
-                                    docs: docs.clone(),
-                                    fn_mut_signature: Default::default(),
-                                };
-                                handlers.push(value);
-                            }
-                        }
-                    }
-                }
-            }
+    } else if let syn::Type::Path(type_path) = &*ty.ty
+        && let Some(segment) = type_path.path.segments.last()
+        && segment.ident == "Option"
+        && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+        && let Some(syn::GenericArgument::Type(syn::Type::FnPtr(bare_fn))) = args.args.first()
+    {
+        let args: Vec<Arg> = bare_fn
+            .inputs
+            .iter()
+            .map(|arg| Arg {
+                name: arg
+                    .name
+                    .as_ref()
+                    .map(|(ident, _)| ident.to_string())
+                    .unwrap_or_default(),
+                c_type: normalise_va_list(arg.ty.to_token_stream().to_string()),
+                processing: ArgProcessing::Default,
+            })
+            .collect();
+        if is_handler_typedef(&args) {
+            handlers.push(CHandler {
+                type_name,
+                args: process_types(args, None),
+                return_type: Arg {
+                    name: String::new(),
+                    c_type: extract_return_type(&bare_fn.output),
+                    processing: ArgProcessing::Default,
+                },
+                docs,
+                fn_mut_signature: Default::default(),
+            });
         }
     }
 }
@@ -384,8 +371,7 @@ fn is_handler_typedef(args: &[Arg]) -> bool {
     args.iter().filter(|arg| arg.is_c_void()).count() == 1
         || args
             .first()
-            .map(|arg| arg.is_c_void() && is_client_data_arg(&arg.name))
-            .unwrap_or(false)
+            .is_some_and(|arg| arg.is_c_void() && is_client_data_arg(&arg.name))
 }
 
 fn is_client_data_arg(name: &str) -> bool {
@@ -417,26 +403,20 @@ fn process_struct(wrappers: &mut BTreeMap<String, CWrapper>, s: &ItemStruct, han
         return;
     }
 
-    // Print the struct name and its doc comments
     let docs = get_doc_comments(&s.attrs);
     let class_name = snake_to_pascal_case(&type_name);
 
     let fields: Vec<Arg> = s
         .fields
         .iter()
-        .map(|f| {
-            let field_name = f.ident.as_ref().unwrap().to_string();
-            let field_type = f.ty.to_token_stream().to_string();
-            (field_name, field_type)
-        })
-        .map(|(field_name, field_type)| Arg {
-            name: field_name,
-            c_type: field_type,
+        .map(|f| Arg {
+            name: f.ident.as_ref().unwrap().to_string(),
+            c_type: f.ty.to_token_stream().to_string(),
             processing: ArgProcessing::Default,
         })
         .collect();
 
-    let w = wrappers.entry(type_name.to_string()).or_insert(CWrapper {
+    let w = wrappers.entry(type_name.clone()).or_insert(CWrapper {
         native_type: s.ident.to_string(),
         class_name,
         without_name: type_name[..type_name.len() - 2].to_string(),
@@ -450,7 +430,6 @@ fn process_struct(wrappers: &mut BTreeMap<String, CWrapper>, s: &ItemStruct, han
 }
 
 fn process_types(mut name_and_type: Vec<Arg>, handler_names: Option<&BTreeSet<String>>) -> Vec<Arg> {
-    // now mark arguments which can be reduced
     for i in 1..name_and_type.len() {
         let param1 = &name_and_type[i - 1];
         let param2 = &name_and_type[i];
@@ -472,36 +451,31 @@ fn process_types(mut name_and_type: Vec<Arg>, handler_names: Option<&BTreeSet<St
                     || param1.name.starts_with(stem)
                     || stem.starts_with(param1.name.as_str())
             });
-        if param2.is_c_void()
+        let pair = || vec![param1.clone(), param2.clone()];
+        let processing = if param2.is_c_void()
             && !param1.is_mut_pointer()
             && param1.c_type.ends_with("_t")
-            && handler_names
-                .map(|handler_names| handler_names.contains(&param1.c_type))
-                .unwrap_or(false)
+            && handler_names.is_some_and(|handler_names| handler_names.contains(&param1.c_type))
         {
             // closures
             //         handler: aeron_on_available_counter_t,
             //         clientd: *mut ::std::os::raw::c_void,
-            let processing = ArgProcessing::Handler(vec![param1.clone(), param2.clone()]);
-            name_and_type[i - 1].processing = processing.clone();
-            name_and_type[i].processing = processing.clone();
+            ArgProcessing::Handler(pair())
         } else if param1.is_c_string_any() && is_int && length_field {
             //     pub stripped_channel: *mut ::std::os::raw::c_char,
             //     pub stripped_channel_length: usize,
             // `*const` pairs become `&str` arguments; `*mut` pairs are C fill-buffers
             // (snprintf-style) and become `&mut [u8]` arguments / `&str` field reads.
-            let processing = ArgProcessing::StringWithLength(vec![param1.clone(), param2.clone()]);
-            name_and_type[i - 1].processing = processing.clone();
-            name_and_type[i].processing = processing.clone();
+            ArgProcessing::StringWithLength(pair())
         } else if param1.is_byte_array() && is_int && length_field {
             //         key_buffer: *const u8,
             //         key_buffer_length: usize,
-            let processing = ArgProcessing::ByteArrayWithLength(vec![param1.clone(), param2.clone()]);
-            name_and_type[i - 1].processing = processing.clone();
-            name_and_type[i].processing = processing.clone();
-        }
-
-        //
+            ArgProcessing::ByteArrayWithLength(pair())
+        } else {
+            continue;
+        };
+        name_and_type[i - 1].processing = processing.clone();
+        name_and_type[i].processing = processing;
     }
 
     name_and_type
@@ -530,46 +504,35 @@ const CORRECTED_DOCS: &[(&str, &str)] = &[
     ("@return 1 for ACTIVE, -1 for ERRORED", "@return the status"),
 ];
 
-// Helper function to extract doc comments
 fn get_doc_comments(attrs: &[Attribute]) -> BTreeSet<String> {
     attrs
         .iter()
-        .filter_map(|attr| {
-            // Parse the attribute meta to check if it is a `Meta::NameValue`
-            if let Meta::NameValue(MetaNameValue {
+        .filter_map(|attr| match &attr.meta {
+            Meta::NameValue(MetaNameValue {
                 path,
-                value: syn::Expr::Lit(expr_lit),
+                value: syn::Expr::Lit(syn::ExprLit {
+                    lit: Lit::Str(text), ..
+                }),
                 ..
-            }) = &attr.meta
-            {
-                // Check if the path is "doc"
-                if path.is_ident("doc") {
-                    // Check if the literal is a string and return its value
-                    if let Lit::Str(lit_str) = &expr_lit.lit {
-                        let text = lit_str.value().trim().to_string();
-                        return Some(
-                            CORRECTED_DOCS
-                                .iter()
-                                .fold(text, |text, (c, rust)| text.replace(c, rust)),
-                        );
-                    }
-                }
-            }
-            None
+            }) if path.is_ident("doc") => Some(text.value().trim().to_string()),
+            _ => None,
+        })
+        .map(|text| {
+            CORRECTED_DOCS
+                .iter()
+                .fold(text, |text, (c, rust)| text.replace(c, rust))
         })
         .collect()
 }
 
-pub fn snake_to_pascal_case(mut snake: &str) -> String {
-    if snake.ends_with("_t") {
-        snake = &snake[..snake.len() - 2];
-    }
+pub fn snake_to_pascal_case(snake: &str) -> String {
     snake
+        .strip_suffix("_t")
+        .unwrap_or(snake)
         .split('_')
-        .filter(|x| *x != "on") // Split the string by underscores
+        .filter(|word| *word != "on")
         .map(|word| {
             let mut chars = word.chars();
-            // Capitalize the first letter and collect the rest of the letters
             match chars.next() {
                 Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
                 None => String::new(),
@@ -578,7 +541,6 @@ pub fn snake_to_pascal_case(mut snake: &str) -> String {
         .collect()
 }
 
-// Helper function to extract function arguments as Rust code
 fn extract_function_arguments(inputs: &syn::punctuated::Punctuated<syn::FnArg, syn::token::Comma>) -> Vec<Arg> {
     inputs
         .iter()
@@ -594,11 +556,10 @@ fn extract_function_arguments(inputs: &syn::punctuated::Punctuated<syn::FnArg, s
         .collect_vec()
 }
 
-// Helper function to extract return type as Rust code
 fn extract_return_type(output: &syn::ReturnType) -> String {
     match output {
-        syn::ReturnType::Default => "()".to_string(), // No return type, equivalent to ()
-        syn::ReturnType::Type(_, ty) => ty.to_token_stream().to_string(), // Convert the type to Rust code
+        syn::ReturnType::Default => "()".to_string(),
+        syn::ReturnType::Type(_, ty) => ty.to_token_stream().to_string(),
     }
 }
 

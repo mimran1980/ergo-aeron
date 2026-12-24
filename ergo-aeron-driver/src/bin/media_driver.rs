@@ -48,12 +48,11 @@ fn main() -> ExitCode {
 
 /// Applies `-v` and `-Dname=value` in order, as `getopt(argc, argv, "D:v")` does in aeronmd.c,
 /// and returns the properties files and URLs. `Err` is the status to exit with.
-fn apply_command_line(program: &OsString, args: impl Iterator<Item = OsString>) -> Result<Vec<OsString>, ExitCode> {
+fn apply_command_line(program: &OsString, mut args: impl Iterator<Item = OsString>) -> Result<Vec<OsString>, ExitCode> {
     let usage = || {
         eprintln!("Usage: {} [-v][-Dname=value]", program.to_string_lossy());
         ExitCode::FAILURE
     };
-    let mut args = args;
     let mut files = Vec::new();
     let mut options_ended = false;
     while let Some(arg) = args.next() {
@@ -81,13 +80,10 @@ fn apply_command_line(program: &OsString, args: impl Iterator<Item = OsString>) 
                 );
                 return Err(ExitCode::SUCCESS);
             }
-            b'D' => {
-                let value = match &bytes[2..] {
-                    [] => args.next().ok_or_else(usage)?.into_encoded_bytes(),
-                    rest => rest.to_vec(),
-                };
-                define_property(value)?;
-            }
+            b'D' => match &bytes[2..] {
+                [] => define_property(args.next().ok_or_else(usage)?.as_encoded_bytes())?,
+                rest => define_property(rest)?,
+            },
             _ => return Err(usage()),
         }
     }
@@ -95,15 +91,13 @@ fn apply_command_line(program: &OsString, args: impl Iterator<Item = OsString>) 
 }
 
 /// `-Dname=value` goes through Aeron's own properties parser, so it reads exactly as in aeronmd.
-fn define_property(mut definition: Vec<u8>) -> Result<(), ExitCode> {
+fn define_property(definition: &[u8]) -> Result<(), ExitCode> {
     // The buffer loader reads whole lines.
-    definition.push(b'\n');
-    let loaded = CString::new(definition.clone())
+    let loaded = CString::new([definition, b"\n"].concat())
         .ok()
         .and_then(|line| Aeron::properties_buffer_load(&line).ok());
     if loaded.is_none() {
-        definition.pop();
-        eprintln!("malformed define: {}", String::from_utf8_lossy(&definition));
+        eprintln!("malformed define: {}", String::from_utf8_lossy(definition));
         if cfg!(windows) {
             // Says so when the text does not fit in the computer's code page
             eprintln!("{}", Aeron::errmsg_owned());
@@ -139,9 +133,8 @@ fn run_driver() -> i32 {
         return 1;
     }
 
-    let context = match AeronDriverContext::with_idle_strategies(idle_strategies()) {
-        Ok(context) => context,
-        Err(_) => return report("context init"),
+    let Ok(context) = AeronDriverContext::with_idle_strategies(idle_strategies()) else {
+        return report("context init");
     };
     // The driver is dropped (closed) inside `run_with_context`, then the context here.
     run_with_context(&context, &exit_status)

@@ -65,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // driver each time it connects to the Archive
     archive_context.set_control_request_channel(c"aeron:ipc")?;
     archive_context.set_control_response_channel(c"aeron:ipc?control-mode=response")?;
-    // This call,`start_recording` and `poll_blocking` block. That is fine at start-up, before the loops
+    // This call, `start_recording` and `poll_blocking` block. That is fine at start-up, before the loops
     let archive = archive_context.connect(Duration::from_secs(20))?;
     println!("connected to archive");
 
@@ -117,11 +117,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     impl PersistentSubscriptionListener for FailoverListener {
         fn on_live_joined(&self) {
-            self.joined.fetch_add(1, Ordering::SeqCst);
-            println!(
-                "[listener] on_live_joined (total {})",
-                self.joined.load(Ordering::SeqCst)
-            );
+            let total = self.joined.fetch_add(1, Ordering::SeqCst) + 1;
+            println!("[listener] on_live_joined (total {total})");
         }
         fn on_live_left(&self) {
             self.left.fetch_add(1, Ordering::SeqCst);
@@ -210,7 +207,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(
         joined_count >= 2,
         "did not rejoin live (joined {joined_count}); errors: {:?}",
-        errors.lock().unwrap().clone()
+        errors.lock().unwrap()
     );
     println!(
         "failover complete: joined live {joined_count} time(s), lost it {} time(s)",

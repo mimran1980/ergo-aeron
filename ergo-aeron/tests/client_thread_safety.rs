@@ -1,6 +1,6 @@
 //! Compile-time trait checks and concurrent use of the native client.
+use ergo_aeron::testing::EmbeddedDriver;
 use ergo_aeron::*;
-use ergo_aeron::{AeronDriver, AeronDriverContext, testing::EmbeddedDriver};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
@@ -84,34 +84,27 @@ fn concurrent_handles_and_shared_callbacks_have_the_required_traits() {
 }
 
 fn driver() -> EmbeddedDriver {
-    // Tests run in parallel, so a clock reading alone can repeat and two drivers would share a directory
-    static NEXT_DRIVER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let directory = std::env::temp_dir().join(format!(
-        "ergo-aeron-threads-{}-{}-{}",
-        std::process::id(),
-        NEXT_DRIVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        Aeron::nano_clock()
-    ));
-    EmbeddedDriver::launch_with(|context| {
-        context
-            .set_dir(&directory.to_string_lossy().into_c_string())
-            .map(|_| ())
-    })
-    .unwrap()
+    EmbeddedDriver::launch().unwrap()
 }
 
 fn connect(driver: &EmbeddedDriver) -> Aeron {
     Aeron::connect_dir(driver.dir()).unwrap()
 }
 
+/// Waits until `ready`, and fails the test with `problem` after [`WAIT`]
+#[track_caller]
+fn wait_for(problem: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !ready() {
+        assert!(Instant::now() < deadline, "{problem}");
+        std::thread::yield_now();
+    }
+}
+
 fn pair(client: &Aeron, stream: i32) -> (AeronPublication, AeronSubscription) {
     let publication = client.add_publication(AERON_IPC_STREAM, stream, WAIT).unwrap();
     let subscription = client.add_subscription(AERON_IPC_STREAM, stream, WAIT).unwrap();
-    let deadline = Instant::now() + WAIT;
-    while !publication.is_connected() {
-        assert!(Instant::now() < deadline, "publication did not connect");
-        std::thread::yield_now();
-    }
+    wait_for("publication did not connect", || publication.is_connected());
     (publication, subscription)
 }
 
@@ -155,11 +148,7 @@ fn an_unavailable_image_callback_reads_the_consumed_position() {
         assert_eq!(received, sent);
 
         publication.close().unwrap();
-        let deadline = Instant::now() + WAIT;
-        while saved.lock().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "the image stayed available");
-            std::thread::yield_now();
-        }
+        wait_for("the image stayed available", || saved.lock().unwrap().is_some());
         assert_eq!(*saved.lock().unwrap(), Some(end));
     }
 }
@@ -366,10 +355,7 @@ fn native_assembler_delivers_fragmented_messages_after_a_delegate_panic() {
     .unwrap();
     let deadline = Instant::now() + WAIT;
     for message in 1..=2 {
-        while publication.offer(&payload).is_err() {
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        wait_for("publisher stalled", || publication.offer(&payload).is_ok());
         while calls.get() < message {
             let result = catch_unwind(AssertUnwindSafe(|| assembler.poll(&subscription, 64).unwrap()));
             assert_eq!(result.is_err(), message == 1 && calls.get() == 1);
@@ -460,15 +446,10 @@ fn typed_counter_reader_methods_match_the_raw_ones() {
     // The client's conductor thread appends its name and version to the heartbeat label on its
     // own schedule. Wait for that, or it can land between the two scans below.
     let heartbeat = heartbeat.unwrap();
-    let deadline = Instant::now() + WAIT;
-    while !reader
-        .get_counter_label_owned(heartbeat, 256)
-        .unwrap()
-        .contains(" version=")
-    {
-        assert!(Instant::now() < deadline, "the heartbeat label was never extended");
-        std::thread::yield_now();
-    }
+    wait_for("the heartbeat label was never extended", || {
+        let label = reader.get_counter_label_owned(heartbeat, 256).unwrap();
+        label.contains(" version=")
+    });
 
     // Values are live (the driver keeps updating its cycle-time counters), so compare the rest
     let mut raw = Vec::new();
@@ -545,14 +526,9 @@ fn a_client_keeps_the_error_handler_it_was_created_with() {
     // AddressSanitizer does not see a Rust callback that reads freed memory, so check the owner
     assert_eq!(Arc::strong_count(&first), 2, "the client still calls the first handler");
     driver.stop().unwrap();
-    let deadline = Instant::now() + WAIT;
-    while first.load(Ordering::Relaxed) == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "the client did not report the stopped driver"
-        );
-        std::thread::yield_now();
-    }
+    wait_for("the client did not report the stopped driver", || {
+        first.load(Ordering::Relaxed) > 0
+    });
     assert_eq!(second.load(Ordering::Relaxed), 0);
 }
 
@@ -571,10 +547,10 @@ fn borrowed_driver_context_cannot_retain_native_pointers() {
     let context = AeronDriverContext::new().unwrap();
     let context = context.as_ref();
     // SAFETY: the borrowed setter rejects this empty value before passing it to C.
-    let tracker = unsafe { ergo_aeron::AeronDutyCycleTracker::new_zeroed_on_heap() };
+    let tracker = unsafe { AeronDutyCycleTracker::new_zeroed_on_heap() };
     assert!(context.set_sender_duty_cycle_tracker(&tracker).is_err());
     // SAFETY: the borrowed setter rejects this empty value before passing it to C.
-    let manager = unsafe { ergo_aeron::AeronPortManager::new_zeroed_on_heap() };
+    let manager = unsafe { AeronPortManager::new_zeroed_on_heap() };
     assert!(context.set_sender_port_manager(&manager).is_err());
 }
 
@@ -597,14 +573,9 @@ fn a_shared_callback_can_be_called_by_several_native_conductors() {
         clients.push(client);
     }
     let counter = clients[0].add_counter(86, &[], "callback-safety", WAIT).unwrap();
-    let deadline = Instant::now() + WAIT;
-    while calls.load(Ordering::Relaxed) < 2 {
-        assert!(
-            Instant::now() < deadline,
-            "both conductors did not deliver the callback"
-        );
-        std::thread::yield_now();
-    }
+    wait_for("both conductors did not deliver the callback", || {
+        calls.load(Ordering::Relaxed) >= 2
+    });
     drop(counter);
     drop(clients);
 }
@@ -655,11 +626,8 @@ fn vectored_offers_handle_empty_parts_capacity_and_fragmentation() {
     let client = connect(&driver);
     let (publication, subscription) = pair(&client, 8607);
     let exclusive = client.add_exclusive_publication(AERON_IPC_STREAM, 8607, WAIT).unwrap();
+    wait_for("exclusive publication did not connect", || exclusive.is_connected());
     let deadline = Instant::now() + WAIT;
-    while !exclusive.is_connected() {
-        assert!(Instant::now() < deadline);
-        std::thread::yield_now();
-    }
     let large = vec![9; publication.max_payload_length().unwrap() + 17];
     let cases: Vec<Vec<&[u8]>> = vec![
         vec![],
@@ -745,10 +713,7 @@ fn owned_assembler_borrows_callback_state_and_recovers_after_a_fragmented_panic(
             .enumerate()
         {
             assembler.handler_mut().panic_next = index == 1;
-            while publication.offer(bytes).is_err() {
-                assert!(Instant::now() < deadline);
-                std::thread::yield_now();
-            }
+            wait_for("publisher stalled", || publication.offer(bytes).is_ok());
             let mut panicked = false;
             while assembler.handler().calls <= index {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -813,11 +778,8 @@ fn controlled_owned_assembler_retries_a_fragmented_message_after_abort() {
     let client = connect(&driver);
     let (publication, subscription) = pair(&client, 8610);
     let large = vec![0x5a; publication.max_payload_length().unwrap() * 2 + 17];
+    wait_for("publisher stalled", || publication.offer(&large).is_ok());
     let deadline = Instant::now() + WAIT;
-    while publication.offer(&large).is_err() {
-        assert!(Instant::now() < deadline);
-        std::thread::yield_now();
-    }
 
     let mut seen = Vec::new();
     {
@@ -863,11 +825,8 @@ fn controlled_owned_assembler_resumes_panic_and_retries() {
     let client = connect(&driver);
     let (publication, subscription) = pair(&client, 8611);
     let large = vec![0x4b; publication.max_payload_length().unwrap() * 2 + 17];
+    wait_for("publisher stalled", || publication.offer(&large).is_ok());
     let deadline = Instant::now() + WAIT;
-    while publication.offer(&large).is_err() {
-        assert!(Instant::now() < deadline);
-        std::thread::yield_now();
-    }
 
     let mut seen = Vec::new();
     {

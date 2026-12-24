@@ -75,10 +75,11 @@ while your loop runs can corrupt memory. Set the mode before `Aeron::new`, and n
 {{#include ../ergo-aeron/examples/client_invoker.rs:run_invoker}}
 ```
 
-- Poll your subscriptions in the same loop.
+- Poll all your subscriptions in this loop. Give the idle strategy the work of the polls and of `main_do_work` together.
 - Calls that wait, such as `add_publication`, run the conductor themselves. After an `async_` call, `poll()` gets no
   answer until your loop calls `main_do_work`.
-- Call `main_idle_strategy` only in this mode.
+- **Do not call `main_idle_strategy` in a trading loop.** With default settings it sleeps for 16 ms whenever its work count
+  is 0. Use an idle strategy of your own, as above. Outside this mode, never call it.
 
 ### Running the conductor less often
 

@@ -3,7 +3,6 @@ use ergo_aeron::testing::EmbeddedDriver;
 use ergo_aeron::*;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -63,17 +62,7 @@ fn transport_handles_keep_their_native_threading_contracts_in_the_archive_crate(
 }
 
 fn driver() -> EmbeddedDriver {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let directory = std::env::temp_dir().join(format!(
-        "ergo-aeron-archive-threads-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    EmbeddedDriver::launch_with(|context| {
-        context.set_dir(&directory.to_string_lossy().into_c_string())?;
-        Ok(())
-    })
-    .unwrap()
+    EmbeddedDriver::launch().unwrap()
 }
 
 #[test]

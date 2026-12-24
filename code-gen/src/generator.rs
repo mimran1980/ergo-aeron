@@ -1,11 +1,9 @@
 use crate::c_facts::{Failure, FnFact, Need, TypeFact, can_be_null, family, type_has};
-use crate::get_possible_wrappers;
-#[allow(unused_imports)]
-use crate::snake_to_pascal_case;
 use crate::thread_safety::{
     handle_has_stable_pointer, handle_is_archive_context, handle_is_consumed_by_poll, handle_is_send_only,
     handle_is_shared, handle_is_single_owner, owner_is_shared,
 };
+use crate::{get_possible_wrappers, snake_to_pascal_case};
 use itertools::Itertools;
 use proc_macro2::{Ident, TokenStream};
 use quote::{ToTokens, format_ident, quote};
@@ -621,53 +619,39 @@ impl<'a> ReturnType<'a> {
     }
 
     pub fn get_new_return_type(&self, use_ref_for_cwrapper: bool) -> TokenStream {
-        if let ArgProcessing::Handler(_) = self.original.processing {
-            if self.original.name.len() > 0 {
-                if !self.original.is_mut_pointer() {
-                    let new_type =
-                        parse_str::<Type>(&format!("{}HandlerImpl", snake_to_pascal_case(&self.original.c_type)))
-                            .expect("Invalid class name in wrapper");
-                    let policy = self.callback_policy(&new_type);
-                    return quote! { Option<&Handler<#new_type, #policy>> };
-                } else {
+        let text = || {
+            if self.owned_strings {
+                quote! { String }
+            } else {
+                quote! { &str }
+            }
+        };
+        let named = !self.original.name.is_empty();
+        match self.original.processing {
+            ArgProcessing::Handler(_) if named => {
+                if self.original.is_mut_pointer() {
                     return quote! {};
                 }
+                let new_type =
+                    parse_str::<Type>(&format!("{}HandlerImpl", snake_to_pascal_case(&self.original.c_type)))
+                        .expect("Invalid class name in wrapper");
+                let policy = self.callback_policy(&new_type);
+                return quote! { Option<&Handler<#new_type, #policy>> };
             }
-        } else if let ArgProcessing::StringWithLength(_) = self.original.processing {
-            if self.original.name.len() > 0 {
-                if self.original.is_c_string() {
-                    return if self.owned_strings {
-                        quote! { String }
-                    } else {
-                        quote! { &str }
-                    };
-                } else if self.original.is_mut_c_string() {
-                    // snprintf-style fill buffer: `&mut [u8]` as arg, `&str` as field.
-                    if use_ref_for_cwrapper {
-                        return quote! { &mut [u8] };
-                    } else {
-                        return if self.owned_strings {
-                            quote! { String }
-                        } else {
-                            quote! { &str }
-                        };
-                    }
-                } else {
-                    return quote! {};
-                }
+            // snprintf-style fill buffer: `&mut [u8]` as arg, `&str` as field.
+            ArgProcessing::StringWithLength(_) if named && self.original.is_mut_c_string() && use_ref_for_cwrapper => {
+                return quote! { &mut [u8] };
             }
-        } else if let ArgProcessing::ByteArrayWithLength(_) = self.original.processing {
-            if self.original.name.len() > 0 {
-                if self.original.is_byte_array() {
-                    if self.original.is_mut_byte_array() {
-                        return quote! { &mut [u8] };
-                    } else {
-                        return quote! { &[u8] };
-                    }
-                } else {
-                    return quote! {};
-                }
+            ArgProcessing::StringWithLength(_) if named && self.original.is_c_string_any() => return text(),
+            ArgProcessing::ByteArrayWithLength(_) if named && self.original.is_mut_byte_array() => {
+                return quote! { &mut [u8] };
             }
+            ArgProcessing::ByteArrayWithLength(_) if named && self.original.is_byte_array() => {
+                return quote! { &[u8] };
+            }
+            // The length, which the slice or text carries
+            ArgProcessing::StringWithLength(_) | ArgProcessing::ByteArrayWithLength(_) if named => return quote! {},
+            _ => {}
         }
 
         if let Some(wrapper) = self.pointee_wrapper() {
@@ -684,15 +668,10 @@ impl<'a> ReturnType<'a> {
             return quote! { #new_type<Inline<#native>> };
         }
         if self.original.is_c_string() {
-            if self.owned_strings {
-                return quote! { String };
-            }
-            // if incoming argument use &CString
-            if use_ref_for_cwrapper {
+            if use_ref_for_cwrapper && !self.owned_strings {
                 return quote! { &std::ffi::CStr };
-            } else {
-                return quote! { &str };
             }
+            return text();
         }
         let return_type = self.original.as_type();
         if use_ref_for_cwrapper && self.original.is_single_mut_pointer() && self.original.is_primitive() {
@@ -779,60 +758,49 @@ impl<'a> ReturnType<'a> {
     }
 
     pub fn handle_c_to_rs_return(&self, result: TokenStream, use_self: bool) -> TokenStream {
+        let me = use_self.then(|| quote! { unsafe { self.get_inner_ref() }. });
         if let ArgProcessing::StringWithLength(args) = &self.original.processing {
             if !self.original.is_c_string_any() {
                 return quote! {};
             }
             // Field read: text + stored length (buffer need not be NUL-terminated).
-            let string_ptr = &args[0].as_ident();
-            let length = &args[1].as_ident();
-            let me = if use_self {
-                quote! {unsafe { self.get_inner_ref() }.}
-            } else {
-                quote! {}
+            let string_ptr = args[0].as_ident();
+            let length = args[1].as_ident();
+            let text = quote! {
+                std::str::from_utf8(std::slice::from_raw_parts(#me #string_ptr as *const u8, #me #length.try_into().unwrap())).unwrap_or("")
             };
             if self.owned_strings {
-                return quote! {
-                    if #me #string_ptr.is_null() { String::new() } else {
-                        unsafe { std::str::from_utf8(std::slice::from_raw_parts(#me #string_ptr as *const u8, #me #length.try_into().unwrap())).unwrap_or("").to_owned() }
-                    }
-                };
+                return quote! { if #me #string_ptr.is_null() { String::new() } else { unsafe { #text.to_owned() } } };
             }
-            return quote! {
-                if #me #string_ptr.is_null() { "" } else { unsafe { std::str::from_utf8(std::slice::from_raw_parts(#me #string_ptr as *const u8, #me #length.try_into().unwrap())).unwrap_or("") } }
-            };
+            return quote! { if #me #string_ptr.is_null() { "" } else { unsafe { #text } } };
         }
         if let ArgProcessing::ByteArrayWithLength(args) = &self.original.processing {
             if !self.original.is_byte_array() {
                 return quote! {};
-            } else {
-                let star_const = &args[0].as_ident();
-                let length = &args[1].as_ident();
-                let me = if use_self {
-                    quote! {unsafe { self.get_inner_ref() }.}
-                } else {
-                    quote! {}
-                };
-                if self.original.is_mut_byte_array() {
-                    return quote! {
-                        unsafe { if #me #star_const.is_null() { &mut [] as &mut [_]  } else {std::slice::from_raw_parts_mut(#me #star_const, #me #length.try_into().unwrap()) } }
-                    };
-                } else {
-                    return quote! {
-                        if #me #star_const.is_null() { &[] as &[_]  } else { std::slice::from_raw_parts(#me #star_const, #me #length.try_into().unwrap()) }
-                    };
-                }
             }
+            let star_const = args[0].as_ident();
+            let length = args[1].as_ident();
+            if self.original.is_mut_byte_array() {
+                return quote! {
+                    unsafe { if #me #star_const.is_null() { &mut [] as &mut [_]  } else {std::slice::from_raw_parts_mut(#me #star_const, #me #length.try_into().unwrap()) } }
+                };
+            }
+            return quote! {
+                if #me #star_const.is_null() { &[] as &[_]  } else { std::slice::from_raw_parts(#me #star_const, #me #length.try_into().unwrap()) }
+            };
         }
 
         if self.original.is_c_string() {
+            let text = quote! { std::ffi::CStr::from_ptr(#result).to_str().unwrap_or("") };
             if self.owned_strings {
-                return quote! { if #result.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(#result).to_str().unwrap_or("").to_owned() } } };
+                return quote! { if #result.is_null() { String::new() } else { unsafe { #text.to_owned() } } };
             }
-            return quote! { if #result.is_null() { ""} else { unsafe { std::ffi::CStr::from_ptr(#result).to_str().unwrap_or("") } } };
-        } else if self.original.is_single_mut_pointer() && self.original.is_primitive() {
+            return quote! { if #result.is_null() { ""} else { unsafe { #text } } };
+        }
+        if self.original.is_single_mut_pointer() && self.original.is_primitive() {
             return result;
-        } else if let Some(wrapper) = self.pointee_wrapper() {
+        }
+        if let Some(wrapper) = self.pointee_wrapper() {
             let class = format_ident!("{}", wrapper.class_name);
             quote! { unsafe { #class::from_ptr(std::ptr::NonNull::new(#result as *mut _).expect("native getter returned null").as_ptr()) } }
         } else if let Some(wrapper) = self.wrappers.get(&self.original.c_type) {
@@ -850,159 +818,104 @@ impl<'a> ReturnType<'a> {
     /// Synchronous handlers may borrow local state, and their `_fn` closure variants
     /// rely on that.
     pub fn method_generics_for_where(&self, force_static: bool, shared_owner: bool) -> Option<TokenStream> {
-        if let ArgProcessing::Handler(handler_client) = &self.original.processing {
-            if !self.original.is_mut_pointer() {
-                let handler = handler_client.get(0).unwrap();
-                let new_type = parse_str::<Type>(&format!("{}HandlerImpl", snake_to_pascal_case(&handler.c_type)))
-                    .expect("Invalid class name in wrapper");
-                let new_handler = parse_str::<Type>(&format!("{}Callback", snake_to_pascal_case(&handler.c_type)))
-                    .expect("Invalid class name in wrapper");
-                let policy = self.callback_policy(&new_type);
-                let policy_generic = if self.local_callbacks {
-                    quote! { , #policy: CallbackPolicy }
-                } else {
-                    quote! {}
-                };
-                let needs_static = force_static || !is_sync_handler_type(&handler.c_type);
-                let send = if shared_owner {
-                    quote! { + Send }
-                } else {
-                    quote! {}
-                };
-                return if needs_static {
-                    Some(quote! {
-                        #new_type: #new_handler #send + 'static #policy_generic
-                    })
-                } else {
-                    Some(quote! {
-                        #new_type: #new_handler #policy_generic
-                    })
-                };
-            }
+        let ArgProcessing::Handler(handler_client) = &self.original.processing else {
+            return None;
+        };
+        if self.original.is_mut_pointer() {
+            return None;
         }
-        None
+        let handler = &handler_client[0];
+        let new_type = parse_str::<Type>(&format!("{}HandlerImpl", snake_to_pascal_case(&handler.c_type)))
+            .expect("Invalid class name in wrapper");
+        let new_handler = parse_str::<Type>(&format!("{}Callback", snake_to_pascal_case(&handler.c_type)))
+            .expect("Invalid class name in wrapper");
+        let policy = self.callback_policy(&new_type);
+        let policy_generic = self.local_callbacks.then(|| quote! { , #policy: CallbackPolicy });
+        let needs_static = force_static || !is_sync_handler_type(&handler.c_type);
+        let bounds = needs_static.then(|| {
+            let send = shared_owner.then(|| quote! { + Send });
+            quote! { #send + 'static }
+        });
+        Some(quote! { #new_type: #new_handler #bounds #policy_generic })
     }
 
     pub fn handle_rs_to_c_return(&self, result: TokenStream, include_field_name: bool) -> TokenStream {
+        // One Rust argument gives C a pair of them, such as a pointer and its length
+        let pair = |args: &[Arg], first: TokenStream, second: TokenStream| {
+            if !include_field_name {
+                return quote! { #first, #second };
+            }
+            let (first_name, second_name) = (args[0].as_ident(), args[1].as_ident());
+            quote! { #first_name: #first, #second_name: #second }
+        };
         if let ArgProcessing::Handler(handler_client) = &self.original.processing {
-            if !self.original.is_mut_pointer() {
-                let handler = handler_client.get(0).unwrap();
-                let handler_name = handler.as_ident();
-                let handler_type = handler.as_type();
-                let clientd_name = handler_client.get(1).unwrap().as_ident();
-                // constructors keep the handler: a poll-path handler panic is caught and raised by
-                // the poll above, anything else C fires later is logged (as in arg_classifier)
-                let suffix = if type_has(&handler.c_type, TypeFact::PanicsThrough) {
-                    "_catch"
-                } else {
-                    ""
-                };
-                let method_name = format_ident!("{}_callback{}", handler.c_type, suffix);
-                let new_type =
-                    parse_str::<Type>(&format!("{}HandlerImpl", snake_to_pascal_case(&self.original.c_type)))
-                        .expect("Invalid class name in wrapper");
-                let policy = self.callback_policy(&new_type);
-                if include_field_name {
-                    return quote! {
-                        #handler_name: { let callback: #handler_type = if #handler_name.is_none() { None } else { Some(#method_name::<#new_type, #policy>) }; callback },
-                        #clientd_name: #handler_name.map(|m|m.as_raw()).unwrap_or_else(|| std::ptr::null_mut())
-                    };
-                } else {
-                    return quote! {
-                        { let callback: #handler_type = if #handler_name.is_none() { None } else { Some(#method_name::<#new_type, #policy>) }; callback },
-                        #handler_name.map(|m|m.as_raw()).unwrap_or_else(|| std::ptr::null_mut())
-                    };
-                }
-            } else {
+            if self.original.is_mut_pointer() {
                 return quote! {};
             }
+            let handler = &handler_client[0];
+            let handler_name = handler.as_ident();
+            let handler_type = handler.as_type();
+            // constructors keep the handler: a poll-path handler panic is caught and raised by
+            // the poll above, anything else C fires later is logged (as in arg_classifier)
+            let suffix = if type_has(&handler.c_type, TypeFact::PanicsThrough) {
+                "_catch"
+            } else {
+                ""
+            };
+            let method_name = format_ident!("{}_callback{}", handler.c_type, suffix);
+            let new_type = parse_str::<Type>(&format!("{}HandlerImpl", snake_to_pascal_case(&self.original.c_type)))
+                .expect("Invalid class name in wrapper");
+            let policy = self.callback_policy(&new_type);
+            return pair(
+                handler_client,
+                quote! {
+                    { let callback: #handler_type = if #handler_name.is_none() { None } else { Some(#method_name::<#new_type, #policy>) }; callback }
+                },
+                quote! { #handler_name.map(|m|m.as_raw()).unwrap_or_else(|| std::ptr::null_mut()) },
+            );
         }
         // Slice lengths are cast with `as _` because the C length is `usize` or `int32_t` (see
         // `process_types`); a slice over `i32::MAX` bytes would wrap for the `int32_t` case
-        if let ArgProcessing::StringWithLength(handler_client) = &self.original.processing {
+        if let ArgProcessing::StringWithLength(args) = &self.original.processing {
             // Emit the (pointer, length) pair once, on the length argument.
-            if !self.original.is_c_string_any() {
-                let array = handler_client.get(0).unwrap();
-                let array_name = array.as_ident();
-                let length_name = handler_client.get(1).unwrap().as_ident();
-                // `&str` in-param for const buffers; `&mut [u8]` fill-buffer for mut ones.
-                let ptr = if array.is_mut_c_string() {
-                    quote! { #array_name.as_mut_ptr() as *mut _ }
-                } else {
-                    quote! { #array_name.as_ptr() as *const _ }
-                };
-                if include_field_name {
-                    return quote! {
-                        #array_name: #ptr,
-                        #length_name: #array_name.len() as _
-                    };
-                } else {
-                    return quote! {
-                        #ptr,
-                        #array_name.len() as _
-                    };
-                }
-            } else {
+            if self.original.is_c_string_any() {
                 return quote! {};
             }
-        }
-        if let ArgProcessing::ByteArrayWithLength(handler_client) = &self.original.processing {
-            if !self.original.is_byte_array() {
-                let array = handler_client.get(0).unwrap();
-                let array_name = array.as_ident();
-                let length_name = handler_client.get(1).unwrap().as_ident();
-                // C may write through a `*mut u8`: its pointer must come from the `&mut` slice
-                let pointer = if array.is_mut_byte_array() {
-                    quote! { #array_name.as_mut_ptr() }
-                } else {
-                    quote! { #array_name.as_ptr() as *mut _ }
-                };
-                if include_field_name {
-                    return quote! {
-                        #array_name: #pointer,
-                        #length_name: #array_name.len() as _
-                    };
-                } else {
-                    return quote! {
-                        #pointer,
-                        #array_name.len() as _
-                    };
-                }
+            let array_name = args[0].as_ident();
+            // `&str` in-param for const buffers; `&mut [u8]` fill-buffer for mut ones.
+            let pointer = if args[0].is_mut_c_string() {
+                quote! { #array_name.as_mut_ptr() as *mut _ }
             } else {
+                quote! { #array_name.as_ptr() as *const _ }
+            };
+            return pair(args, pointer, quote! { #array_name.len() as _ });
+        }
+        if let ArgProcessing::ByteArrayWithLength(args) = &self.original.processing {
+            if self.original.is_byte_array() {
                 return quote! {};
             }
-        }
-
-        if include_field_name {
-            let arg_name = self.original.as_ident();
-            return if self.original.is_c_string() {
-                quote! {
-                    #arg_name: #result.as_ptr()
-                }
+            let array_name = args[0].as_ident();
+            // C may write through a `*mut u8`: its pointer must come from the `&mut` slice
+            let pointer = if args[0].is_mut_byte_array() {
+                quote! { #array_name.as_mut_ptr() }
             } else {
-                if self.original.is_single_mut_pointer() && self.original.is_primitive() {
-                    return quote! {
-                        #arg_name: #result as *mut _
-                    };
-                }
-
-                quote! { #arg_name: #result.into() }
+                quote! { #array_name.as_ptr() as *mut _ }
             };
+            return pair(args, pointer, quote! { #array_name.len() as _ });
         }
 
-        if self.original.is_single_mut_pointer() && self.original.is_primitive() {
-            return quote! {
-                #result as *mut _
-            };
-        }
-
-        if self.original.is_c_string() {
-            quote! {
-                #result.as_ptr()
-            }
+        let value = if self.original.is_c_string() {
+            quote! { #result.as_ptr() }
+        } else if self.original.is_single_mut_pointer() && self.original.is_primitive() {
+            quote! { #result as *mut _ }
         } else {
             quote! { #result.into() }
+        };
+        if !include_field_name {
+            return value;
         }
+        let arg_name = self.original.as_ident();
+        quote! { #arg_name: #value }
     }
 }
 
@@ -1073,20 +986,19 @@ pub fn parse_custom_methods(src: &str) -> HashMap<String, BTreeSet<String>> {
         )
     });
     for item in &file.items {
-        if let Item::Impl(impl_block) = item {
-            // Only plain `impl TypeName { ... }`, no trait impls
-            if impl_block.trait_.is_some() {
-                continue;
-            }
-            let syn::Type::Path(path) = impl_block.self_ty.as_ref() else {
-                continue;
-            };
-            let type_name = path.path.segments.last().unwrap().ident.to_string();
-            let entry = result.entry(type_name).or_default();
-            for impl_item in &impl_block.items {
-                if let ImplItem::Fn(method) = impl_item {
-                    entry.insert(method.sig.ident.to_string());
-                }
+        let Item::Impl(impl_block) = item else { continue };
+        // Only plain `impl TypeName { ... }`, no trait impls
+        if impl_block.trait_.is_some() {
+            continue;
+        }
+        let Type::Path(path) = impl_block.self_ty.as_ref() else {
+            continue;
+        };
+        let type_name = path.path.segments.last().unwrap().ident.to_string();
+        let entry = result.entry(type_name).or_default();
+        for impl_item in &impl_block.items {
+            if let ImplItem::Fn(method) = impl_item {
+                entry.insert(method.sig.ident.to_string());
             }
         }
     }
@@ -1358,7 +1270,6 @@ impl CWrapper {
             .ok()
     }
 
-    /// Generate logging expressions for method arguments
     fn generate_arg_logging(arguments: &[Arg], arg_names: &[TokenStream]) -> TokenStream {
         let mut arg_names_idx = 0;
         let mut arg_names_for_logging = vec![];
@@ -1372,39 +1283,29 @@ impl CWrapper {
             let arg_type = arg.as_type();
             let arg_ident = arg.as_ident();
 
-            // Determine how to log this argument
             match &arg.processing {
                 ArgProcessing::Handler(_) if !arg.is_mut_pointer() => {
-                    // Show the type for handlers.
                     arg_names_for_logging.push(quote! {
                         concat!(#arg_name_str, ": ", stringify!(#arg_type)).to_string()
                     });
                     arg_names_idx += 2; // Skip BOTH expanded values (callback + clientd)
                 }
-                ArgProcessing::StringWithLength(_args) => {
-                    // Check if this is the length argument (second in pair) - skip it
-                    if arg_idx > 0 && arguments[arg_idx - 1].processing == arg.processing {
-                        continue;
-                    }
-                    // This is the string argument - show the actual string value
+                // The length is logged with its pointer
+                ArgProcessing::StringWithLength(_) | ArgProcessing::ByteArrayWithLength(_)
+                    if arg_idx > 0 && arguments[arg_idx - 1].processing == arg.processing => {}
+                ArgProcessing::StringWithLength(_) => {
                     arg_names_for_logging.push(quote! {
                         format!("{} = {:?}", #arg_name_str, #arg_ident)
                     });
                     arg_names_idx += 2;
                 }
-                ArgProcessing::ByteArrayWithLength(_args) => {
-                    // Check if this is the length argument (second in pair) - skip it
-                    if arg_idx > 0 && arguments[arg_idx - 1].processing == arg.processing {
-                        continue;
-                    }
-                    // This is the byte array argument - show name, type, and length
+                ArgProcessing::ByteArrayWithLength(_) => {
                     arg_names_for_logging.push(quote! {
                         format!("{}: {} (len={})", #arg_name_str, stringify!(#arg_type), #arg_ident.len())
                     });
                     arg_names_idx += 2;
                 }
                 _ => {
-                    // For primitive types, show value. For pointers and structs, show name:type
                     if arg.is_primitive() && !arg.is_any_pointer() {
                         arg_names_for_logging.push(quote! {
                             format!("{} = {:?}", #arg_name_str, #arg_ident)
@@ -1470,6 +1371,9 @@ impl CWrapper {
         let error_type = self.error_type();
         let failure = method.failure();
         let error = match failure {
+            _ if method.has(FnFact::SetsAnswerNumber) && self.has(TypeFact::ArchiveRequests) => {
+                quote! { #error_type::from_answer_number() }
+            }
             _ if method.has(FnFact::SetsAnswerNumber) => quote! { self.answer_error(result as i32) },
             Failure::SetsError if self.has(TypeFact::ArchiveRequests) => {
                 quote! { #error_type::from_code(result as i32) }
@@ -1502,7 +1406,6 @@ impl CWrapper {
         }
     }
 
-    /// Generate methods for the struct
     fn generate_methods(
         &self,
         wrappers: &BTreeMap<String, CWrapper>,
@@ -1556,7 +1459,7 @@ impl CWrapper {
                 // Text looked up by a key is null when there is no such key
                 let keyed_text = owned_text && method.arguments.iter().any(|arg| arg.name == "key" && arg.is_c_string());
                 let uses_self = classified.uses_self;
-                let owned_retained_handler = classified.owned_retained.clone();
+                let owned_retained_handler = &classified.owned_retained;
 
                 let mut generic_types: Vec<TokenStream> = classified.generics();
                 let mut fn_arguments: Vec<TokenStream> = classified.signatures();
@@ -1663,9 +1566,18 @@ impl CWrapper {
 
                 // Heap-allocate the owned callback and capture its raw clientd before the
                 // FFI call, so the Handler itself stays available for registration/return.
-                let handler_prelude = if let Some(arg) = &owned_retained_handler {
+                let handler_prelude = if let Some(arg) = owned_retained_handler {
                     let name = arg.as_ident();
                     let raw_name = format_ident!("{}_raw", arg.name);
+                    let new_type = parse_str::<Type>(&format!(
+                        "{}HandlerImpl",
+                        snake_to_pascal_case(&arg.c_type)
+                    ))
+                    .expect("Invalid class name in wrapper");
+                    return_type = quote! { Result<Option<SharedHandler<#new_type>>, #error_type> };
+                    converter = quote! {
+                        __outcome.map(|_| #name)
+                    };
                     quote! {
                         let #name = #name.map(SharedHandler::new_shared);
                         let #raw_name = #name
@@ -1676,19 +1588,6 @@ impl CWrapper {
                 } else {
                     quote! {}
                 };
-
-                if let Some(arg) = &owned_retained_handler {
-                    let name = arg.as_ident();
-                    let new_type = parse_str::<Type>(&format!(
-                        "{}HandlerImpl",
-                        snake_to_pascal_case(&arg.c_type)
-                    ))
-                    .expect("Invalid class name in wrapper");
-                    return_type = quote! { Result<Option<SharedHandler<#new_type>>, #error_type> };
-                    converter = quote! {
-                        __outcome.map(|_| #name)
-                    };
-                }
 
                 // A C object reached through `self` belongs to `self`'s owner, so the lifetime stops
                 // it outliving that owner without a reference count on the hot path
@@ -1758,14 +1657,7 @@ impl CWrapper {
                 } else {
                     quote! {}
                 };
-
-
-
-                let register_handlers = if uses_self && !retained_handler_registrations.is_empty() {
-                    quote! { #(#retained_handler_registrations)* }
-                } else {
-                    quote! {}
-                };
+                let register_handlers = uses_self.then(|| quote! { #(#retained_handler_registrations)* });
 
                 let mut additional_methods = vec![];
                 if named_copy && uses_self && !unsafety.any() {
@@ -1816,19 +1708,26 @@ impl CWrapper {
                     });
                 }
                 let finish_async_poll = handle_is_consumed_by_poll(&self.type_name) && method.fn_name.ends_with("_poll");
-                let mark_poll_complete = if finish_async_poll {
-                    quote! { if result != 0 { if let Some(owner) = self.inner.as_owned() { owner.mark_resource_released(); } } }
-                } else { quote! {} };
+                let mark_poll_complete = finish_async_poll.then(|| quote! {
+                    if result != 0 { if let Some(owner) = self.inner.as_owned() { owner.mark_resource_released(); } }
+                });
                 self.add_mut_string_methods_if_applicable(method, &fn_name, uses_self, &unsafety, &method_docs, &mut additional_methods);
 
-                // getter methods
                 self.add_getter_instead_of_mut_arg_if_applicable(wrappers, method, &where_clause, &possible_self, &method_docs, &mut additional_methods);
                 self.add_constants_forwarders(wrappers, method, &mut additional_methods);
 
-                let mut_primitivies = method.arguments.iter()
+                let mut_primitives = method.arguments.iter()
                     .filter(|a| a.is_mut_pointer() && a.is_primitive())
                     .collect_vec();
-                let single_mut_field = status && method.return_type.is_c_raw_int() && mut_primitivies.len() == 1;
+                // The one output of a call that returns a status, with its type. The type keeps the
+                // qualified path (`c_int` is only valid qualified), not only its last segment
+                let single_output = match mut_primitives[..] {
+                    [output] if status && method.return_type.is_c_raw_int() => {
+                        let ty: Type = parse_str(output.c_type.trim_start_matches("* mut").trim()).unwrap();
+                        Some((output, ty))
+                    }
+                    _ => None,
+                };
 
                 // Stack-closure variant, emitted straight from the plan (sync-only: a stack
                 // closure handed to a retained callback would dangle). It is `<name>_fn`, or
@@ -1853,8 +1752,7 @@ impl CWrapper {
                     let mut once_calls = classified.once_calls();
                     let once_preludes = classified.once_preludes();
                     // The closure form returns an output as the other form does
-                    let (once_docs, once_return_type, once_output, once_result) = if single_mut_field {
-                        let rt: Type = parse_str(mut_primitivies[0].c_type.trim_start_matches("* mut").trim()).unwrap();
+                    let (once_docs, once_return_type, once_output, once_result) = if let Some((_, rt)) = &single_output {
                         once_args.retain(|arg| !arg.to_string().contains("& mut "));
                         let output = once_calls.iter_mut().find(|call| call.to_string().ends_with("* mut _"));
                         *output.expect("the output argument") = quote! { &mut mut_result };
@@ -1927,10 +1825,7 @@ impl CWrapper {
 
                 // Some Aeron methods return an error code and write a result through `&mut primitive`.
                 // Return that primitive instead of making the caller pass it in
-                let forms = if single_mut_field {
-                    let mut_field = mut_primitivies.first().unwrap();
-                    // keep the qualified path (`c_int` is only valid qualified), not only its last segment
-                    let rt: Type = parse_str(mut_field.c_type.trim_start_matches("* mut").trim()).unwrap();
+                let forms = if let Some((mut_field, rt)) = &single_output {
                     // A URI lookup writes a default for a missing parameter, which looks like a value.
                     // Not every lookup says so in its result, so first ask for the parameter's text
                     let text_lookup = self.methods.iter().find(|m| {
@@ -1972,29 +1867,23 @@ impl CWrapper {
                     let fn_arguments= fn_arguments.into_iter().filter(|arg| {!arg.to_string().contains("& mut ")})
                         .collect_vec();
 
-                    let idx = arg_names.iter().enumerate()
-                        .filter(|(_, arg)| arg.to_string().ends_with("* mut _"))
-                        .map(|(i, _)| i)
-                        .next().unwrap();
+                    let idx = arg_names.iter().position(|arg| arg.to_string().ends_with("* mut _")).unwrap();
 
                     // Other calls can return success without writing, for example a missing URI
                     // timeout parameter.
-                    let writes_output_on_success = method.has(FnFact::WritesOutput);
-                    let output_init = if writes_output_on_success {
+                    let (output_init, output_read) = if method.has(FnFact::WritesOutput) {
                         arg_names[idx] = quote! { mut_result.as_mut_ptr() };
-                        quote! { let mut mut_result = std::mem::MaybeUninit::<#rt>::uninit(); }
+                        (
+                            quote! { let mut mut_result = std::mem::MaybeUninit::<#rt>::uninit(); },
+                            quote! {
+                                // SAFETY: the audited native function wrote the output.
+                                // The error path above neither reads nor logs its value.
+                                let mut_result = mut_result.assume_init();
+                            },
+                        )
                     } else {
                         arg_names[idx] = quote! { &mut mut_result };
-                        quote! { let mut mut_result: #rt = Default::default(); }
-                    };
-                    let output_read = if writes_output_on_success {
-                        quote! {
-                            // SAFETY: the audited native function wrote the output.
-                            // The error path above neither reads nor logs its value.
-                            let mut_result = mut_result.assume_init();
-                        }
-                    } else {
-                        quote! {}
+                        (quote! { let mut mut_result: #rt = Default::default(); }, quote! {})
                     };
 
                     let mut method_docs = Self::output_docs(&method_docs);
@@ -2180,20 +2069,16 @@ impl CWrapper {
     fn handler_dependency_registrations(arguments: &[Arg]) -> Vec<TokenStream> {
         arguments
             .iter()
-            .filter_map(|arg| {
-                if let ArgProcessing::Handler(_) = &arg.processing {
-                    if !arg.is_mut_pointer() {
-                        let name = arg.as_ident();
-                        return Some(quote! {
-                            if let Some(__handler) = #name {
-                                if let Some(__inner) = result.inner.as_owned() {
-                                    __inner.add_dependency(__handler.clone());
-                                }
-                            }
-                        });
+            .filter(|arg| matches!(arg.processing, ArgProcessing::Handler(_)) && !arg.is_mut_pointer())
+            .map(|arg| {
+                let name = arg.as_ident();
+                quote! {
+                    if let Some(__handler) = #name {
+                        if let Some(__inner) = result.inner.as_owned() {
+                            __inner.add_dependency(__handler.clone());
+                        }
                     }
                 }
-                None
             })
             .collect()
     }
@@ -2280,73 +2165,69 @@ impl CWrapper {
         method_docs: &Vec<TokenStream>,
         additional_methods: &mut Vec<TokenStream>,
     ) {
-        if method.fills_record() && method.arguments.len() == 2 {
-            let rt = ReturnType::new(&method.arguments[1], wrappers);
-            let class = format_ident!("{}", rt.pointee_wrapper().expect("native constants output").class_name);
-            let native = format_ident!("{}", rt.pointee_wrapper().unwrap().type_name);
-            let borrows_parent = rt.pointee_wrapper().unwrap().borrows_native_storage(wrappers);
-            let (return_type, output_storage) = if borrows_parent {
-                (
-                    quote! { #class<ScopedInline<'_, #native>> },
-                    quote! { ScopedInline {
-                        value: Inline::new(unsafe { value.assume_init() }), _owner: std::marker::PhantomData,
-                    } },
-                )
-            } else {
-                (
-                    quote! { #class<Inline<#native>> },
-                    quote! { Inline::new(unsafe { value.assume_init() }) },
-                )
-            };
-            let name = &*method.struct_method_name;
-            let getter_method = format_ident!("get_{}", name.strip_prefix("get_").unwrap_or(name));
-            let c_fn = format_ident!("{}", method.fn_name);
-            let method_docs = method_docs
-                .iter()
-                .cloned()
-                .take_while(|t| !t.to_string().contains(" Parameter"))
-                .collect_vec();
-            let error_type = self.error_type();
-            let failure = if method.failure() == Failure::Never {
-                quote! { #error_type::from_code }
-            } else {
-                quote! { #error_type::from_status }
-            };
-            // A handle in the constants that can be null is gone once the object has closed, but C
-            // clears it only some time later
-            let output = rt.pointee_wrapper().unwrap();
-            let closed = output
-                .fields
-                .iter()
-                .filter(|field| field.is_any_pointer() && can_be_null(&output.type_name, &field.name))
-                .map(|field| {
-                    let is_closed = format_ident!("{}", method.fn_name.replace("_constants", "_is_closed"));
-                    let field = field.as_ident();
-                    quote! {
-                        // SAFETY: the object is live, and C has filled the value.
-                        unsafe {
-                            if #is_closed(self.get_inner()) {
-                                (*value.as_mut_ptr()).#field = std::ptr::null_mut();
-                            }
+        if !method.fills_record() || method.arguments.len() != 2 {
+            return;
+        }
+        let rt = ReturnType::new(&method.arguments[1], wrappers);
+        let output = rt.pointee_wrapper().expect("native constants output");
+        let class = format_ident!("{}", output.class_name);
+        let native = format_ident!("{}", output.type_name);
+        let (return_type, output_storage) = if output.borrows_native_storage(wrappers) {
+            (
+                quote! { #class<ScopedInline<'_, #native>> },
+                quote! { ScopedInline {
+                    value: Inline::new(unsafe { value.assume_init() }), _owner: std::marker::PhantomData,
+                } },
+            )
+        } else {
+            (
+                quote! { #class<Inline<#native>> },
+                quote! { Inline::new(unsafe { value.assume_init() }) },
+            )
+        };
+        let name = &*method.struct_method_name;
+        let getter_method = format_ident!("get_{}", name.strip_prefix("get_").unwrap_or(name));
+        let c_fn = format_ident!("{}", method.fn_name);
+        let method_docs = method_docs.iter().take_while(|t| !t.to_string().contains(" Parameter"));
+        let error_type = self.error_type();
+        let failure = if method.failure() == Failure::Never {
+            quote! { #error_type::from_code }
+        } else {
+            quote! { #error_type::from_status }
+        };
+        // A handle in the constants that can be null is gone once the object has closed, but C
+        // clears it only some time later
+        let closed = output
+            .fields
+            .iter()
+            .filter(|field| field.is_any_pointer() && can_be_null(&output.type_name, &field.name))
+            .map(|field| {
+                let is_closed = format_ident!("{}", method.fn_name.replace("_constants", "_is_closed"));
+                let field = field.as_ident();
+                quote! {
+                    // SAFETY: the object is live, and C has filled the value.
+                    unsafe {
+                        if #is_closed(self.get_inner()) {
+                            (*value.as_mut_ptr()).#field = std::ptr::null_mut();
                         }
                     }
-                });
-            additional_methods.push(quote! {
-                #[inline]
-                #(#method_docs)*
-                pub fn #getter_method #where_clause(#possible_self) -> Result<#return_type, #error_type> {
-                    let mut value = std::mem::MaybeUninit::uninit();
-                    // SAFETY: Aeron's constants/values functions fill every field when they
-                    // return 0 and write nothing otherwise, so no zeroing is needed
-                    let code = unsafe { #c_fn(self.get_inner(), value.as_mut_ptr()) };
-                    if code < 0 {
-                        return Err(#failure(code));
-                    }
-                    #(#closed)*
-                    Ok(#class::from_resource(#output_storage))
                 }
             });
-        }
+        additional_methods.push(quote! {
+            #[inline]
+            #(#method_docs)*
+            pub fn #getter_method #where_clause(#possible_self) -> Result<#return_type, #error_type> {
+                let mut value = std::mem::MaybeUninit::uninit();
+                // SAFETY: Aeron's constants/values functions fill every field when they
+                // return 0 and write nothing otherwise, so no zeroing is needed
+                let code = unsafe { #c_fn(self.get_inner(), value.as_mut_ptr()) };
+                if code < 0 {
+                    return Err(#failure(code));
+                }
+                #(#closed)*
+                Ok(#class::from_resource(#output_storage))
+            }
+        });
     }
 
     /// The helpers inherit the base method's contract because an empty `String`
@@ -2360,81 +2241,81 @@ impl CWrapper {
         method_docs: &Vec<TokenStream>,
         additional_methods: &mut Vec<TokenStream>,
     ) {
-        if method.arguments.len() == 3 && uses_self && !method.has(FnFact::CutsText) {
-            let method_docs = method_docs.clone();
-            let into_method = format_ident!("{}_into", fn_name);
-            if method.arguments[1].is_mut_c_string() && method.arguments[2].is_usize() {
-                let unsafe_base = unsafety.any();
-                let safety_docs = unsafety.docs(method);
-                let string_method = format_ident!("{}_as_string", fn_name);
-                let error_type = self.error_type();
-                let unsafe_fn = unsafe_base.then(|| quote! { unsafe });
-                // The base's Safety text talks about its `buffer`: here that is the `String`'s capacity
-                let capacity_note = if unsafe_base {
-                    "NOTE: allocation friendly method: the text is truncated to the string's capacity, which never grows. The capacity (or `max_length`) is the buffer the Safety section describes, so it must not be 0."
-                } else {
-                    "NOTE: allocation friendly method, the string capacity must be set as it will truncate string to capacity it will never grow the string. So if you pass String::new() it will write 0 chars"
-                };
-                // Inside an `unsafe fn` the caller has taken on the base method's contract
-                let (fill, call_into) = if unsafe_base {
-                    (
-                        quote! { unsafe { self.#fn_name(&mut vec[..]) } },
-                        quote! { unsafe { self.#into_method(&mut result)? } },
-                    )
-                } else {
-                    (
-                        quote! { self.#fn_name(&mut vec[..]) },
-                        quote! { self.#into_method(&mut result)? },
-                    )
-                };
-                // `max_length` becomes the buffer, so the unsafe base's capacity rule applies here too
-                let string_note = unsafe_base.then(|| quote! { #[doc = #capacity_note] });
-                additional_methods.push(quote! {
-                #[inline]
-                #(#method_docs)*
-                #string_note
-                #safety_docs
-                pub #unsafe_fn fn #string_method(
-                    &self,
-                    max_length: usize,
-                ) -> Result<String, #error_type> {
-                    let mut result = String::with_capacity(max_length);
-                    #call_into;
-                    Ok(result)
-                }
-
-                #[inline]
-                #(#method_docs)*
-                #[doc = #capacity_note]
-                #safety_docs
-                pub #unsafe_fn fn #into_method(
-                    &self,
-                    dst_truncate_to_capacity: &mut String,
-                ) -> Result<i32, #error_type> {
-                    let capacity = dst_truncate_to_capacity.capacity();
-                    // SAFETY: the bytes are zeros (valid UTF-8) until truncated to a checked UTF-8 prefix.
-                    let vec = unsafe { dst_truncate_to_capacity.as_mut_vec() };
-                    // Zeroed so C never leaves uninitialised bytes behind, including when it fails without writing.
-                    vec.clear();
-                    vec.resize(capacity, 0);
-                    let result = #fill;
-                    let len = match result {
-                        Ok(_) => {
-                            let len = vec.iter().position(|&b| b == 0).unwrap_or(capacity);
-                            // C truncation can split a multi-byte character.
-                            std::str::from_utf8(&vec[..len]).map_or_else(|e| e.valid_up_to(), |s| s.len())
-                        }
-                        Err(_) => 0,
-                    };
-                    vec.truncate(len);
-                    result
-                }
-                                    });
-            }
+        let [_, buffer, length] = &method.arguments[..] else {
+            return;
+        };
+        if !uses_self || method.has(FnFact::CutsText) || !buffer.is_mut_c_string() || !length.is_usize() {
+            return;
         }
+        let into_method = format_ident!("{}_into", fn_name);
+        let unsafe_base = unsafety.any();
+        let safety_docs = unsafety.docs(method);
+        let string_method = format_ident!("{}_as_string", fn_name);
+        let error_type = self.error_type();
+        let unsafe_fn = unsafe_base.then(|| quote! { unsafe });
+        // The base's Safety text talks about its `buffer`: here that is the `String`'s capacity
+        let capacity_note = if unsafe_base {
+            "NOTE: allocation friendly method: the text is truncated to the string's capacity, which never grows. The capacity (or `max_length`) is the buffer the Safety section describes, so it must not be 0."
+        } else {
+            "NOTE: allocation friendly method, the string capacity must be set as it will truncate string to capacity it will never grow the string. So if you pass String::new() it will write 0 chars"
+        };
+        // Inside an `unsafe fn` the caller has taken on the base method's contract
+        let (fill, call_into) = if unsafe_base {
+            (
+                quote! { unsafe { self.#fn_name(&mut vec[..]) } },
+                quote! { unsafe { self.#into_method(&mut result)? } },
+            )
+        } else {
+            (
+                quote! { self.#fn_name(&mut vec[..]) },
+                quote! { self.#into_method(&mut result)? },
+            )
+        };
+        // `max_length` becomes the buffer, so the unsafe base's capacity rule applies here too
+        let string_note = unsafe_base.then(|| quote! { #[doc = #capacity_note] });
+        additional_methods.push(quote! {
+            #[inline]
+            #(#method_docs)*
+            #string_note
+            #safety_docs
+            pub #unsafe_fn fn #string_method(
+                &self,
+                max_length: usize,
+            ) -> Result<String, #error_type> {
+                let mut result = String::with_capacity(max_length);
+                #call_into;
+                Ok(result)
+            }
+
+            #[inline]
+            #(#method_docs)*
+            #[doc = #capacity_note]
+            #safety_docs
+            pub #unsafe_fn fn #into_method(
+                &self,
+                dst_truncate_to_capacity: &mut String,
+            ) -> Result<i32, #error_type> {
+                let capacity = dst_truncate_to_capacity.capacity();
+                // SAFETY: the bytes are zeros (valid UTF-8) until truncated to a checked UTF-8 prefix.
+                let vec = unsafe { dst_truncate_to_capacity.as_mut_vec() };
+                // Zeroed so C never leaves uninitialised bytes behind, including when it fails without writing.
+                vec.clear();
+                vec.resize(capacity, 0);
+                let result = #fill;
+                let len = match result {
+                    Ok(_) => {
+                        let len = vec.iter().position(|&b| b == 0).unwrap_or(capacity);
+                        // C truncation can split a multi-byte character.
+                        std::str::from_utf8(&vec[..len]).map_or_else(|e| e.valid_up_to(), |s| s.len())
+                    }
+                    Err(_) => 0,
+                };
+                vec.truncate(len);
+                result
+            }
+        });
     }
 
-    /// Generate the fields / getters
     fn generate_fields(
         &self,
         cwrappers: &BTreeMap<String, CWrapper>,
@@ -2464,13 +2345,8 @@ impl CWrapper {
                 }
                 let mut rt = ReturnType::new(&arg, cwrappers);
                 let mut return_type = rt.get_new_return_type(false);
-                let handler = if let ArgProcessing::Handler(_) = &arg.processing {
-                    true
-                } else {
-                    false
-                };
                 let plain;
-                if return_type.is_empty() || handler {
+                if return_type.is_empty() || matches!(arg.processing, ArgProcessing::Handler(_)) {
                     plain = Arg {
                         processing: ArgProcessing::Default,
                         ..arg.clone()
@@ -2479,9 +2355,8 @@ impl CWrapper {
                     return_type = rt.get_new_return_type(false);
                 }
                 let mut converter = rt.handle_c_to_rs_return(quote! { unsafe { self.get_inner_ref() }.#fn_name }, true);
-                if let crate::string_views::StringView::BorrowedWithLength(length) =
-                    crate::string_views::field(self, field_name)
-                {
+                let string_view = crate::string_views::field(self, field_name);
+                if let crate::string_views::StringView::BorrowedWithLength(length) = string_view {
                     let length = format_ident!("{}", length);
                     converter = quote! {
                         {
@@ -2520,11 +2395,11 @@ impl CWrapper {
                         (unsafe { self.get_inner_ref() }.#fn_name != AERON_NULL_VALUE).then(|| #converter)
                     };
                 }
-                let unchecked_text_field = return_type.to_string() == "& str"
-                    && crate::string_views::field(self, field_name) == crate::string_views::StringView::Unchecked;
+                let returns_text = return_type.to_string() == "& str";
+                let unchecked_text_field = returns_text && string_view == crate::string_views::StringView::Unchecked;
                 let mut text_variants = quote! {};
-                let bytes_field = match crate::string_views::field(self, field_name) {
-                    crate::string_views::StringView::Bytes(length) if return_type.to_string() == "& str" => {
+                let bytes_field = match string_view {
+                    crate::string_views::StringView::Bytes(length) if returns_text => {
                         Some(length.parse::<TokenStream>().expect("length field path"))
                     }
                     _ => None,
@@ -2654,7 +2529,6 @@ impl CWrapper {
                     #text_variants
                 }
             })
-            .filter(|t| !t.is_empty())
             .collect()
     }
 
@@ -2666,6 +2540,9 @@ impl CWrapper {
     }
 
     fn zeroed_constructors(&self, wrappers: &BTreeMap<String, CWrapper>, internal: bool) -> TokenStream {
+        if self.has_invalid_zero() {
+            return quote! {};
+        }
         let type_name = format_ident!("{}", self.type_name);
         let class_name = format_ident!("{}", self.class_name);
         let visibility = (!internal).then(|| quote! { pub });
@@ -2691,44 +2568,38 @@ impl CWrapper {
         } else {
             (quote! {}, quote! {})
         };
-        if self.has_invalid_zero() {
-            quote! {}
-        } else {
-            let heap = (!internal || self.has_default_method() && self.zeroed_is_valid(wrappers)).then(|| {
-                quote! {
-                    #[inline]
-                    /// Creates zeroed native storage on the heap.
-                    #zeroed_safety_docs
-                    #visibility #zeroed_unsafety fn new_zeroed_on_heap() -> Self {
-                        #[cfg(feature = "extra-logging")]
-                        log::info!("creating zeroed empty resource on heap {}", stringify!(#type_name));
-                        // SAFETY: has_invalid_zero excludes types with invalid zero values.
-                        let value: #type_name = unsafe { std::mem::zeroed() };
-                        Self {
-                            inner: CResource::owned_value(value).into(),
-                        }
-                    }
-
-                }
-            });
+        let heap = (!internal || self.has_default_method() && self.zeroed_is_valid(wrappers)).then(|| {
             quote! {
-                #heap
                 #[inline]
-                /// Creates zeroed native storage inline.
+                /// Creates zeroed native storage on the heap.
                 #zeroed_safety_docs
-                #visibility #zeroed_unsafety fn new_zeroed_on_stack() -> #class_name<Inline<#type_name>> {
+                #visibility #zeroed_unsafety fn new_zeroed_on_heap() -> Self {
                     #[cfg(feature = "extra-logging")]
-                    log::debug!("creating zeroed empty resource on stack {}", stringify!(#type_name));
-
-                    #class_name {
-                        inner: Inline::new(unsafe { std::mem::zeroed() }),
+                    log::info!("creating zeroed empty resource on heap {}", stringify!(#type_name));
+                    // SAFETY: has_invalid_zero excludes types with invalid zero values.
+                    let value: #type_name = unsafe { std::mem::zeroed() };
+                    Self {
+                        inner: CResource::owned_value(value).into(),
                     }
+                }
+            }
+        });
+        quote! {
+            #heap
+            #[inline]
+            /// Creates zeroed native storage inline.
+            #zeroed_safety_docs
+            #visibility #zeroed_unsafety fn new_zeroed_on_stack() -> #class_name<Inline<#type_name>> {
+                #[cfg(feature = "extra-logging")]
+                log::debug!("creating zeroed empty resource on stack {}", stringify!(#type_name));
+
+                #class_name {
+                    inner: Inline::new(unsafe { std::mem::zeroed() }),
                 }
             }
         }
     }
 
-    /// Generate the constructor for the struct
     fn generate_constructor(&self, wrappers: &BTreeMap<String, CWrapper>) -> Vec<TokenStream> {
         let native_type = format_ident!("{}", self.type_name);
         let methods = self
@@ -2752,23 +2623,21 @@ impl CWrapper {
                 // get a constructor
                 let is_destination_add_or_remove = method.fn_name.contains("_async_add_destination")
                     || method.fn_name.contains("_async_remove_destination");
-                let close_method = self.find_close_method(method).or(if is_destination_add_or_remove {
+                let close_method = if is_destination_add_or_remove {
                     Some(method)
                 } else {
-                    None
-                });
-                let found_close = is_destination_add_or_remove
-                    || (close_method.is_some()
-                        && close_method.unwrap().return_type.is_c_raw_int()
-                        && close_method.unwrap() != method
-                        && close_method
-                            .unwrap()
-                            .arguments
-                            .iter()
-                            .skip(1)
-                            .all(|a| method.arguments.iter().any(|a2| a.name == a2.name)));
-                if found_close {
-                    let close_fn = format_ident!("{}", close_method.unwrap().fn_name);
+                    self.find_close_method(method).filter(|close| {
+                        close.return_type.is_c_raw_int()
+                            && *close != method
+                            && close
+                                .arguments
+                                .iter()
+                                .skip(1)
+                                .all(|a| method.arguments.iter().any(|a2| a.name == a2.name))
+                    })
+                };
+                if let Some(close_method) = close_method {
+                    let close_fn = format_ident!("{}", close_method.fn_name);
                     let init_args: Vec<TokenStream> = method
                         .arguments
                         .iter()
@@ -2781,26 +2650,19 @@ impl CWrapper {
                                 quote! { #arg_name }
                             }
                         })
-                        .filter(|t| !t.is_empty())
                         .collect();
                     let close_args: Vec<TokenStream> = close_method
-                        .unwrap_or(method)
                         .arguments
                         .iter()
                         .enumerate()
                         .map(|(idx, arg)| {
                             if idx == 0 {
-                                if arg.is_double_mut_pointer() {
-                                    quote! { ctx_field }
-                                } else {
-                                    quote! { *ctx_field }
-                                }
+                                quote! { *ctx_field }
                             } else {
                                 let arg_name = arg.as_ident();
                                 quote! { #arg_name.into() }
                             }
                         })
-                        .filter(|t| !t.is_empty())
                         .collect();
                     let lets = Self::lets_for_copying_arguments(wrappers, &method.arguments, !owner_is_shared(&self.type_name));
                     let parent_deps: Vec<TokenStream> = method.arguments.iter()
@@ -2820,22 +2682,13 @@ impl CWrapper {
                     let new_args: Vec<TokenStream> = method
                         .arguments
                         .iter()
-                        .enumerate()
-                        .filter_map(|(_idx, arg)| {
-                            if arg.is_double_mut_pointer() {
-                                None
-                            } else {
-                                let arg_name = arg.as_ident();
-                                let arg_type =
-                                    ReturnType::new(arg, wrappers).with_local_callbacks(!owner_is_shared(&self.type_name)).get_new_return_type(true);
-                                if arg_type.clone().into_token_stream().is_empty() {
-                                    None
-                                } else {
-                                    Some(quote! { #arg_name: #arg_type })
-                                }
-                            }
+                        .filter(|arg| !arg.is_double_mut_pointer())
+                        .filter_map(|arg| {
+                            let arg_name = arg.as_ident();
+                            let arg_type =
+                                ReturnType::new(arg, wrappers).with_local_callbacks(!owner_is_shared(&self.type_name)).get_new_return_type(true);
+                            (!arg_type.is_empty()).then(|| quote! { #arg_name: #arg_type })
                         })
-                        .filter(|t| !t.is_empty())
                         .collect();
                     let (constructor_unsafety, constructor_safety_docs) = if new_args.iter().any(|arg| {
                         matches!(syn::parse2::<syn::FnArg>(arg.clone()),
@@ -2870,10 +2723,9 @@ impl CWrapper {
                     let generic_types: Vec<TokenStream> = method
                         .arguments
                         .iter()
-                        .flat_map(|arg| {
+                        .filter_map(|arg| {
                             ReturnType::new(arg, wrappers).with_local_callbacks(!owner_is_shared(&self.type_name))
                                 .method_generics_for_where(true, owner_is_shared(&self.type_name))
-                                .into_iter()
                         })
                         .collect_vec();
                     let where_clause = if generic_types.is_empty() {
@@ -2886,8 +2738,7 @@ impl CWrapper {
                     method_docs.extend(undocumented(method));
 
                     // The C struct created here stores every callback/clientd pair it is
-                    // given, so clone each
-                    // Handler into the new resource's dependencies to keep it alive until
+                    // given, so clone each Handler into the new resource's dependencies to keep it alive until
                     // the C resource is closed. `lets` shadows each Handler argument with
                     // its C callback pointer, so take the Handler under a fresh name first.
                     let (handler_keeps, handler_deps): (Vec<TokenStream>, Vec<TokenStream>) = method
@@ -2910,14 +2761,8 @@ impl CWrapper {
                         })
                         .unzip();
 
-                    // Generate logging expression token stream (will be evaluated in closure)
                     let init_log_expr_tokens = Self::generate_arg_logging(&method.arguments, &init_args);
-                    // Generate logging for close method arguments
-                    let close_log_expr_tokens = if let Some(close_m) = close_method {
-                        Self::generate_arg_logging(&close_m.arguments, &close_args)
-                    } else {
-                        quote! { "" }
-                    };
+                    let close_log_expr_tokens = Self::generate_arg_logging(&close_method.arguments, &close_args);
 
                     // `async_add_destination` handles must not run `async_remove_destination` on
                     // drop. Removing a destination is a separate, destructive operation, and the C
@@ -2974,136 +2819,120 @@ impl CWrapper {
             })
             .collect_vec();
 
-        let class_name = format_ident!("{}", self.class_name);
-        let no_constructor = constructors.iter().all(TokenStream::is_empty);
-        if no_constructor && handle_has_stable_pointer(&self.type_name) {
-            return constructors;
-        }
-        if no_constructor {
-            let type_name = format_ident!("{}", self.type_name);
-            let zeroed_impl = self.zeroed_constructors(wrappers, false);
-            if self.has_default_method() {
-                let type_name = format_ident!("{}", self.type_name);
-                let new_args: Vec<TokenStream> = self
-                    .fields
-                    .iter()
-                    .filter_map(|arg| {
-                        let arg_name = arg.as_ident();
-                        let arg_type = ReturnType::new(arg, wrappers)
-                            .with_local_callbacks(!owner_is_shared(&self.type_name))
-                            .get_new_return_type(true);
-                        if arg_type.is_empty() {
-                            None
-                        } else {
-                            Some(quote! { #arg_name: #arg_type })
-                        }
-                    })
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                let init_args: Vec<TokenStream> = self
-                    .fields
-                    .iter()
-                    .map(|arg| {
-                        let arg_name = arg.as_ident();
-                        let value = ReturnType::new(arg, wrappers)
-                            .with_local_callbacks(!owner_is_shared(&self.type_name))
-                            .handle_rs_to_c_return(quote! { #arg_name }, true);
-                        quote! { #value }
-                    })
-                    .filter(|t| !t.is_empty())
-                    .collect();
-
-                let generic_types: Vec<TokenStream> = self
-                    .fields
-                    .iter()
-                    .flat_map(|arg| {
-                        ReturnType::new(arg, wrappers)
-                            .with_local_callbacks(!owner_is_shared(&self.type_name))
-                            .method_generics_for_where(true, owner_is_shared(&self.type_name))
-                            .into_iter()
-                    })
-                    .collect_vec();
-                let where_clause = if generic_types.is_empty() {
-                    quote! {}
-                } else {
-                    quote! { <#(#generic_types),*> }
-                };
-
-                // The C struct stores these callback/clientd fields directly, so keep the
-                // Handler values alive alongside the resource.
-                let field_handler_deps: Vec<TokenStream> = Self::handler_dependency_registrations(&self.fields);
-                let pointer_fields = self
-                    .fields
-                    .iter()
-                    .filter(|field| {
-                        !matches!(field.processing, ArgProcessing::Handler(_))
-                            && self.field_borrows_native_storage(field, wrappers)
-                    })
-                    .collect_vec();
-                let keeps = pointer_fields
-                    .iter()
-                    .map(|field| self.kept_field(field, wrappers))
-                    .collect::<Option<Vec<_>>>();
-                let pointer_contract = self.pointer_contract(wrappers);
-                let (constructor_unsafety, constructor_safety_docs, keep_before, keep_after) = match keeps {
-                    _ if pointer_fields.is_empty() || !self.requires_live_targets(wrappers) => {
-                        (quote! {}, quote! {}, vec![], vec![])
-                    }
-                    // Every pointer field is text, copied here, or a handle, kept open here, so
-                    // the stored pointers stay valid as long as this value
-                    Some(keeps) => {
-                        let (before, after): (Vec<_>, Vec<_>) = keeps.into_iter().unzip();
-                        (
-                            quote! {},
-                            quote! {
-                                /// Copies each text argument and keeps each handle argument open for
-                                /// as long as this value, so the pointers it stores stay valid.
-                            },
-                            before,
-                            after,
-                        )
-                    }
-                    None => (
-                        quote! { unsafe },
-                        quote! {
-                            /// # Safety
-                            #[doc = #pointer_contract]
-                        },
-                        vec![],
-                        vec![],
-                    ),
-                };
-
-                if self.skipped_methods.contains("new") {
-                    return vec![zeroed_impl];
-                }
-                vec![quote! {
-                    #[inline]
-                    #constructor_safety_docs
-                    pub #constructor_unsafety fn new #where_clause(#(#new_args),*) -> Result<Self, AeronCError> {
-                        #(#keep_before)*
-                        let value = #type_name { #(#init_args),* };
-                        let result = Self {
-                            inner: CResource::owned_value(value).into(),
-                        };
-                        #(#field_handler_deps)*
-                        #(#keep_after)*
-                        Ok(result)
-                    }
-
-                    #zeroed_impl
-                }]
-            } else {
-                vec![zeroed_impl]
-            }
-        } else {
+        if !constructors.iter().all(TokenStream::is_empty) {
             let hand_written = |method: &Method| self.replaced_functions.contains(&method.fn_name);
             let generated = constructors.into_iter().zip(methods);
-            generated
+            return generated
                 .filter(|(_, method)| !hand_written(method))
                 .map(|(tokens, _)| tokens)
-                .collect()
+                .collect();
         }
+        if handle_has_stable_pointer(&self.type_name) {
+            return constructors;
+        }
+        let zeroed_impl = self.zeroed_constructors(wrappers, false);
+        if !self.has_default_method() || self.skipped_methods.contains("new") {
+            return vec![zeroed_impl];
+        }
+        let new_args: Vec<TokenStream> = self
+            .fields
+            .iter()
+            .filter_map(|arg| {
+                let arg_name = arg.as_ident();
+                let arg_type = ReturnType::new(arg, wrappers)
+                    .with_local_callbacks(!owner_is_shared(&self.type_name))
+                    .get_new_return_type(true);
+                (!arg_type.is_empty()).then(|| quote! { #arg_name: #arg_type })
+            })
+            .collect();
+        let init_args: Vec<TokenStream> = self
+            .fields
+            .iter()
+            .map(|arg| {
+                let arg_name = arg.as_ident();
+                ReturnType::new(arg, wrappers)
+                    .with_local_callbacks(!owner_is_shared(&self.type_name))
+                    .handle_rs_to_c_return(quote! { #arg_name }, true)
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        let generic_types: Vec<TokenStream> = self
+            .fields
+            .iter()
+            .filter_map(|arg| {
+                ReturnType::new(arg, wrappers)
+                    .with_local_callbacks(!owner_is_shared(&self.type_name))
+                    .method_generics_for_where(true, owner_is_shared(&self.type_name))
+            })
+            .collect_vec();
+        let where_clause = if generic_types.is_empty() {
+            quote! {}
+        } else {
+            quote! { <#(#generic_types),*> }
+        };
+
+        // The C struct stores these callback/clientd fields directly, so keep the
+        // Handler values alive alongside the resource.
+        let field_handler_deps: Vec<TokenStream> = Self::handler_dependency_registrations(&self.fields);
+        let pointer_fields = self
+            .fields
+            .iter()
+            .filter(|field| {
+                !matches!(field.processing, ArgProcessing::Handler(_))
+                    && self.field_borrows_native_storage(field, wrappers)
+            })
+            .collect_vec();
+        let keeps = pointer_fields
+            .iter()
+            .map(|field| self.kept_field(field, wrappers))
+            .collect::<Option<Vec<_>>>();
+        let pointer_contract = self.pointer_contract(wrappers);
+        let (constructor_unsafety, constructor_safety_docs, keep_before, keep_after) = match keeps {
+            _ if pointer_fields.is_empty() || !self.requires_live_targets(wrappers) => {
+                (quote! {}, quote! {}, vec![], vec![])
+            }
+            // Every pointer field is text, copied here, or a handle, kept open here, so
+            // the stored pointers stay valid as long as this value
+            Some(keeps) => {
+                let (before, after): (Vec<_>, Vec<_>) = keeps.into_iter().unzip();
+                (
+                    quote! {},
+                    quote! {
+                        /// Copies each text argument and keeps each handle argument open for
+                        /// as long as this value, so the pointers it stores stay valid.
+                    },
+                    before,
+                    after,
+                )
+            }
+            None => (
+                quote! { unsafe },
+                quote! {
+                    /// # Safety
+                    #[doc = #pointer_contract]
+                },
+                vec![],
+                vec![],
+            ),
+        };
+
+        vec![quote! {
+            #[inline]
+            #constructor_safety_docs
+            pub #constructor_unsafety fn new #where_clause(#(#new_args),*) -> Result<Self, AeronCError> {
+                #(#keep_before)*
+                let value = #native_type { #(#init_args),* };
+                let result = Self {
+                    inner: CResource::owned_value(value).into(),
+                };
+                #(#field_handler_deps)*
+                #(#keep_after)*
+                Ok(result)
+            }
+
+            #zeroed_impl
+        }]
     }
 
     fn lets_for_copying_arguments(
@@ -3154,10 +2983,8 @@ impl CWrapper {
     }
 
     fn find_close_method(&self, method: &Method) -> Option<&Method> {
-        let mut close_method = None;
-
-        // must have init, create, add or remove method name. `_remove` is needed so
-        // that e.g. `aeron_publication_async_remove_destination`
+        // must have init, create, add or remove method name. `_remove` is needed for
+        // e.g. `aeron_publication_async_remove_destination`
         if ["_init", "_create", "_add", "_remove"]
             .iter()
             .all(|find| !method.fn_name.contains(find))
@@ -3165,11 +2992,11 @@ impl CWrapper {
             return None;
         }
 
-        for name in ["_destroy", "_delete"] {
+        ["_destroy", "_delete"].iter().find_map(|name| {
             let mut candidate = method.fn_name.replace("_init", "_close").replace("_create", name);
             if method.fn_name.contains("_remove_") {
                 // A `_remove_` method (e.g. `..._async_remove_destination`) looks for its paired
-                // `_add_` method so `found_close` is satisfied too. `..._remove_destination_by_id`
+                // `_add_` method, so that it counts as a constructor too. `..._remove_destination_by_id`
                 // has no `_add_..._by_id` counterpart, so drop the `_by_id` suffix before pairing.
                 // This only gates eligibility. `cleanup_tokens` forces `None` for every
                 // `_destination` method whatever this resolves to
@@ -3177,14 +3004,8 @@ impl CWrapper {
             } else {
                 candidate = candidate.replace("_add_", "_remove_");
             }
-            let close_fn = format_ident!("{}", candidate);
-            let method = self.methods.iter().find(|m| close_fn.to_string().contains(&m.fn_name));
-            if method.is_some() {
-                close_method = method;
-                break;
-            }
-        }
-        close_method
+            self.methods.iter().find(|m| candidate.contains(&m.fn_name))
+        })
     }
 
     fn has_default_method(&self) -> bool {
@@ -3399,7 +3220,6 @@ mod arg_classification_tests {
         assert!(arg("* const :: std :: os :: raw :: c_char").is_c_string_any());
         assert!(arg("* mut :: std :: os :: raw :: c_char").is_mut_c_string());
         assert!(arg("* mut :: std :: os :: raw :: c_char").is_c_string_any());
-        // Not a C string:
         assert!(!arg("* const u8").is_c_string());
         assert!(!arg("i32").is_c_string_any());
     }
@@ -3427,15 +3247,12 @@ mod arg_classification_tests {
 
     #[test]
     fn classifies_mut_pointers_single_vs_double() {
-        // Single `*mut`:
         assert!(arg("* mut i32").is_mut_pointer());
         assert!(arg("* mut i32").is_single_mut_pointer());
         assert!(!arg("* mut i32").is_double_mut_pointer());
-        // Double `*mut *mut` (output param / handle out):
         assert!(arg("* mut * mut aeron_foo_t").is_mut_pointer());
         assert!(arg("* mut * mut aeron_foo_t").is_double_mut_pointer());
         assert!(!arg("* mut * mut aeron_foo_t").is_single_mut_pointer());
-        // `*const` is not a mut pointer:
         assert!(!arg("* const i32").is_mut_pointer());
     }
 
@@ -3469,25 +3286,17 @@ fn returned_value(text: &str) -> Option<String> {
     let cause = r"(?: (?:for|on|if)(?: there is)?(?: an)? (?:error|failure|issue))?";
     let patterns = [
         // "0 for success, -1 for failure"
-        (r"^0 (?:for|on) success\b.*$".to_owned(), ""),
+        r"^0 (?:for|on) success\b.*$",
         // "-1 on failure, max counter id on success"
-        (
-            r"^-1 (?:for|on) (?:error|failure)(?:, | or )(?:0 on success\.?$)?".to_owned(),
-            "",
-        ),
-        (r" on success\b".to_owned(), ""),
+        r"^-1 (?:for|on) (?:error|failure)(?:, | or )(?:0 on success\.?$)?",
+        r" on success\b",
         // "the number of fragments or -1 for error."
-        (format!(r"(?:[,.]? (?:or|Or|otherwise))+ {failure}{cause}"), ""),
-        (format!(r", {failure}{cause}"), ""),
+        &format!(r"(?:[,.]? (?:or|Or|otherwise))+ {failure}{cause}"),
+        &format!(r", {failure}{cause}"),
     ];
-    let text = patterns
-        .iter()
-        .fold(text.trim().to_owned(), |text, (pattern, replacement)| {
-            Regex::new(pattern)
-                .unwrap()
-                .replace_all(&text, *replacement)
-                .into_owned()
-        });
+    let text = patterns.iter().fold(text.trim().to_owned(), |text, pattern| {
+        Regex::new(pattern).unwrap().replace_all(&text, "").into_owned()
+    });
     let text = text.trim();
     (!text.trim_end_matches('.').is_empty()).then(|| text.to_owned())
 }
@@ -3693,7 +3502,6 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
             let arg_type: Type = arg.as_type();
             quote! { #arg_name: #arg_type }
         })
-        .filter(|t| !t.is_empty())
         .collect();
 
     let arg_names_for_logging: Vec<TokenStream> = handler
@@ -4183,13 +3991,13 @@ fn generate_debug_fields(
         .filter_map(|item| match item {
             // Not there without the `internals` feature
             ImplItem::Fn(method) if method.attrs.iter().any(|attr| attr.path().is_ident("cfg")) => None,
-            ImplItem::Fn(method) if method.sig.inputs.len() == 1 && method.sig.receiver().is_some() => {
+            ImplItem::Fn(method)
+                if method.sig.inputs.len() == 1
+                    && method.sig.receiver().is_some()
+                    && matches!(method.sig.safety, syn::Safety::Default) =>
+            {
                 let ident = &method.sig.ident;
-                if matches!(method.sig.safety, syn::Safety::Default) {
-                    Some((ident.to_string(), quote! { self.#ident() }))
-                } else {
-                    None
-                }
+                Some((ident.to_string(), quote! { self.#ident() }))
             }
             _ => None,
         })
@@ -4749,7 +4557,6 @@ pub(crate) fn generate_wrapper(
                 }
             };
 
-            // Generate logging for poll method arguments (as token stream)
             let poll_log_expr_tokens = CWrapper::generate_arg_logging(&poll_method.arguments, &init_args);
 
             let close_cleanup = if let Some(close_method) = main.get_close_method() {
@@ -4777,26 +4584,19 @@ pub(crate) fn generate_wrapper(
             // only for a non-null pointer. After `poll()` returns `Ok(Some(_))` or C's error, neither
             // `Drop` nor `.cancel()` calls cancel on the consumed pointer
             let cancel_method_name = format!("{}_cancel", new_method.fn_name);
-            let cancel = client_class
-                .methods
-                .iter()
-                .find(|m| m.fn_name == cancel_method_name)
-                .map(|method| (method, &client_var));
-            let async_new_cleanup_tokens = if let Some((_, client)) = &cancel {
-                quote! { Some(Self::cancel_cleanup(#client)) }
+            let cancel = client_class.methods.iter().find(|m| m.fn_name == cancel_method_name);
+            let async_new_cleanup_tokens = if cancel.is_some() {
+                quote! { Some(Self::cancel_cleanup(#client_var)) }
             } else {
                 quote! { None }
             };
-            // Only poll() may consume a registration. It also transfers parents
-            // and invalidates every alias of the native async allocation.
-            let main_constructor_visibility = quote! { pub(crate) };
             let transfer_dependencies = if handle_is_archive_context(&client_class.type_name) {
                 quote! { result.inner.take_dependencies_from(&self.inner); }
             } else {
                 quote! { result.inner.copy_dependencies_from(&self.inner); }
             };
 
-            let cancel_method_impl = if let Some((method, _)) = cancel {
+            let cancel_method_impl = if let Some(method) = cancel {
                 let cancel_fn = format_ident!("{}", method.fn_name);
                 quote! {
                     fn cancel_cleanup(client: &#client_type) -> CleanupBox<#type_name> {
@@ -4861,8 +4661,10 @@ pub(crate) fn generate_wrapper(
             let poll_blocks = blocks_doc("the operation finishes, at most for `timeout`", "[`Self::poll`]");
             quote! {
             impl #main_class_name {
+                // Only poll() may consume a registration. It also transfers parents
+                // and invalidates every alias of the native async allocation.
                 #[inline]
-                #main_constructor_visibility fn new #where_clause_main (#(#new_args),*) -> Result<Self, AeronCError> {
+                pub(crate) fn new #where_clause_main (#(#new_args),*) -> Result<Self, AeronCError> {
                     let resource = ManagedCResource::<#main_native_type>::new(
                         move |ctx_field| unsafe {
                             #[cfg(feature = "log-c-bindings")]
@@ -4981,7 +4783,6 @@ pub(crate) fn generate_wrapper(
                         /// reference (child or clone) is released.
                         pub fn close(self) -> Result<(), AeronCError> {
                             let result = #close_resource_call;
-                            // Drop this handle (decrements Rc, releases deps).
                             drop(self);
                             result
                         }
@@ -5006,7 +4807,6 @@ pub(crate) fn generate_wrapper(
                         /// when the resource can be retained by another handle.
                         pub fn close(self) -> Result<(), AeronCError> {
                             let result = #close_resource_call;
-                            // Drop this handle (decrements Rc, releases deps).
                             drop(self);
                             result
                         }
@@ -5126,7 +4926,7 @@ pub(crate) fn generate_wrapper(
         })
         .collect();
 
-    let fields = wrapper.generate_fields(&wrappers, closure_handlers, &mut ref_getters);
+    let fields = wrapper.generate_fields(wrappers, closure_handlers, &mut ref_getters);
     let debug_fields = generate_debug_fields(wrapper, wrappers, &fields, &methods);
     let ref_impl = if ref_getters.is_empty() {
         quote! {}

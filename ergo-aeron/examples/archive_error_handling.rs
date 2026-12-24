@@ -137,10 +137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &response_channel,
         &events_channel,
     )?;
-    let aeron_context2 = AeronContext::new()?;
-    aeron_context2.set_dir(&cformat!("{}", process2.aeron_dir()))?;
-    let aeron2 = Aeron::new(&aeron_context2)?;
-    aeron2.start()?;
+    let aeron2 = Aeron::connect_dir(process2.aeron_dir())?;
     let archive_context2 = process2.archive_context(&aeron2)?;
     archive_context2.set_error_handler(Some(|code: i32, msg: &str| eprintln!("[archive error] {code}: {msg}")))?;
     let archive2 = archive_context2.connect(Duration::from_secs(30))?;

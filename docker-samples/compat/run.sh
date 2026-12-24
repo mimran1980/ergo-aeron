@@ -164,7 +164,6 @@ for name in "${cases[@]}"; do
     rows+=("$name|${libc:-?}|$mode|$result|$((SECONDS - start))")
 done
 
-# plain-text table, each column as wide as its widest cell
 print_table() {
     local header="case|glibc/musl|build mode|result|seconds"
     local -a widths=(0 0 0 0 0) cells

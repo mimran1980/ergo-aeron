@@ -57,7 +57,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("published {count} messages; shutting down");
-    drop(publication);
-    drop(aeron);
     Ok(())
 }

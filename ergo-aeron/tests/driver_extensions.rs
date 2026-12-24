@@ -1,12 +1,13 @@
+mod common;
+
+use common::{TIMEOUT, eventually};
 use ergo_aeron::extensions::IdleStrategy as _;
 use ergo_aeron::*;
 use ergo_aeron::{bindings as native, extensions::*, testing::EmbeddedDriver};
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, Instant},
+    time::Instant,
 };
-
-const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn temp_dir(name: &str) -> String {
     let name = format!("ergo-aeron-{name}-{}", std::process::id());
@@ -82,6 +83,15 @@ mod native_transport;
 #[allow(dead_code)]
 #[path = "../examples/extensions/native_transport_owned.rs"]
 mod native_transport_owned;
+#[allow(dead_code)]
+#[path = "../examples/extensions/outgoing_interceptor.rs"]
+mod outgoing_interceptor;
+#[allow(dead_code)]
+#[path = "../examples/extensions/packet_loss.rs"]
+mod packet_loss;
+#[allow(dead_code)]
+#[path = "../examples/extensions/port_manager.rs"]
+mod port_manager;
 
 #[test]
 fn owned_transport_runtime_can_close_on_another_thread() {
@@ -207,15 +217,6 @@ fn owned_transport_closes_after_agent_join_and_context_close_with_interceptors_i
     }
 }
 
-#[allow(dead_code)]
-#[path = "../examples/extensions/outgoing_interceptor.rs"]
-mod outgoing_interceptor;
-#[allow(dead_code)]
-#[path = "../examples/extensions/packet_loss.rs"]
-mod packet_loss;
-#[allow(dead_code)]
-#[path = "../examples/extensions/port_manager.rs"]
-mod port_manager;
 use self::{
     congestion_control::REBUILDS,
     duty_cycle_tracker::MAX_CYCLE_NS,
@@ -269,7 +270,7 @@ impl Drop for CountedFlow {
 }
 impl FlowControl for CountedFlow {
     type Shared = ();
-    fn new(_: &FlowControlArgs<'_>) -> Result<(Self, ()), ergo_aeron::AeronCError> {
+    fn new(_: &FlowControlArgs<'_>) -> Result<(Self, ()), AeronCError> {
         CREATED.fetch_add(1, Ordering::Relaxed);
         Ok((Self, ()))
     }
@@ -300,7 +301,7 @@ impl Drop for Out {
     }
 }
 impl InterceptorFactory for Out {
-    fn new(_: StrategyContext, _: TransportAffinity) -> Result<Self, ergo_aeron::AeronCError> {
+    fn new(_: StrategyContext, _: TransportAffinity) -> Result<Self, AeronCError> {
         OUT_CREATED.fetch_add(1, Ordering::Relaxed);
         Ok(Self)
     }
@@ -335,7 +336,7 @@ impl Drop for Incoming {
     }
 }
 impl InterceptorFactory for Incoming {
-    fn new(_: StrategyContext, _: TransportAffinity) -> Result<Self, ergo_aeron::AeronCError> {
+    fn new(_: StrategyContext, _: TransportAffinity) -> Result<Self, AeronCError> {
         IN_CREATED.fetch_add(1, Ordering::Relaxed);
         Ok(Self)
     }
@@ -362,34 +363,28 @@ impl IncomingInterceptor for Incoming {
         next.receive(packet);
     }
 }
-fn eventually<T>(mut f: impl FnMut() -> Option<T>) -> T {
-    let start = Instant::now();
-    loop {
-        if let Some(result) = f() {
-            return result;
-        }
-        assert!(start.elapsed() < TIMEOUT, "driver test timed out");
-        std::thread::yield_now();
-    }
-}
 fn client(driver: &EmbeddedDriver) -> Aeron {
-    let context = AeronContext::new().unwrap();
-    context.set_dir(&driver.dir().into_c_string()).unwrap();
-    let client = Aeron::new(&context).unwrap();
-    client.start().unwrap();
-    client
+    Aeron::connect_dir(driver.dir()).unwrap()
 }
+/// A channel on a free local port
 fn channel() -> std::ffi::CString {
+    channel_to("127.0.0.1")
+}
+/// The same with `host` in the endpoint, for a name that a resolver maps to this host
+fn channel_to(host: &str) -> std::ffi::CString {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    format!("aeron:udp?endpoint={}", socket.local_addr().unwrap()).into_c_string()
+    let port = socket.local_addr().unwrap().port();
+    format!("aeron:udp?endpoint={host}:{port}").into_c_string()
 }
 fn round_trip(client: &Aeron, channel: &std::ffi::CStr, count: u64) {
     let subscription = client.add_subscription(channel, 78, TIMEOUT).unwrap();
     let publication = client.add_publication(channel, 78, TIMEOUT).unwrap();
-    eventually(|| publication.is_connected().then_some(()));
+    eventually("the publication to connect", || {
+        publication.is_connected().then_some(())
+    });
     let mut offered = 0u64;
     let mut received = 0u64;
-    eventually(|| {
+    eventually("every message", || {
         if offered < count {
             match publication.offer(&offered.to_le_bytes()) {
                 Ok(_) => offered += 1,
@@ -412,7 +407,6 @@ fn round_trip(client: &Aeron, channel: &std::ffi::CStr, count: u64) {
 #[test]
 #[serial_test::serial(driver_extensions)]
 fn typed_callbacks_deliver_udp_and_drop_once_in_each_threading_mode() {
-    use ergo_aeron::AeronThreadingMode;
     for mode in [
         AeronThreadingMode::Shared,
         AeronThreadingMode::SharedNetwork,
@@ -509,10 +503,10 @@ fn stateful_interceptors_report_to_the_state_of_their_own_driver() {
 #[serial_test::serial(driver_extensions)]
 fn documented_extensions_deliver_udp_in_every_threading_mode() {
     for mode in [
-        ergo_aeron::AeronThreadingMode::Shared,
-        ergo_aeron::AeronThreadingMode::SharedNetwork,
-        ergo_aeron::AeronThreadingMode::Dedicated,
-        ergo_aeron::AeronThreadingMode::Invoker,
+        AeronThreadingMode::Shared,
+        AeronThreadingMode::SharedNetwork,
+        AeronThreadingMode::Dedicated,
+        AeronThreadingMode::Invoker,
     ] {
         let requests = PORT_REQUESTS.load(Ordering::Relaxed);
         let releases = PORT_RELEASES.load(Ordering::Relaxed);
@@ -533,12 +527,7 @@ fn documented_extensions_deliver_udp_in_every_threading_mode() {
         }
         let driver = EmbeddedDriver::launch_with_context(context).unwrap();
         let client = client(&driver);
-        let named = channel()
-            .to_str()
-            .unwrap()
-            .replace("127.0.0.1", "example.local")
-            .into_c_string();
-        round_trip(&client, &named, 128);
+        round_trip(&client, &channel_to("example.local"), 128);
         drop(client);
         drop(driver);
         for (counter, before) in counters.into_iter().zip(before) {
@@ -575,11 +564,12 @@ fn each_example_works_without_other_extensions() {
         configure(&context).unwrap();
         let driver = EmbeddedDriver::launch_with_context(context).unwrap();
         let client = client(&driver);
-        let mut uri = channel().to_str().unwrap().to_owned();
-        if name == "name_resolver" {
-            uri = uri.replace("127.0.0.1", "example.local");
-        }
-        round_trip(&client, &uri.into_c_string(), 128);
+        let host = if name == "name_resolver" {
+            "example.local"
+        } else {
+            "127.0.0.1"
+        };
+        round_trip(&client, &channel_to(host), 128);
         drop(client);
         drop(driver);
         assert!(counter.load(Ordering::Relaxed) > before, "{name} received no callbacks");
@@ -722,7 +712,7 @@ fn added_duty_trackers_preserve_native_stall_counters_for_every_role() {
 #[test]
 #[serial_test::serial(driver_extensions)]
 fn native_agents_use_their_own_idle_state_and_trackers_until_shutdown() {
-    use ergo_aeron::AeronThreadingMode as Mode;
+    use AeronThreadingMode as Mode;
     for (mode, active) in [
         (Mode::Shared, [false, false, false, false, true, false]),
         (Mode::SharedNetwork, [true, false, false, true, false, true]),
@@ -755,7 +745,7 @@ fn native_agents_use_their_own_idle_state_and_trackers_until_shutdown() {
         let driver = EmbeddedDriver::launch_with_context(context).unwrap();
         let client = client(&driver);
         round_trip(&client, &channel(), 32);
-        eventually(|| {
+        eventually("every active agent to idle", || {
             active
                 .iter()
                 .enumerate()
@@ -884,11 +874,7 @@ fn native_transport_tables_cover_data_and_driver_resolver_sockets_and_pollers() 
 
 struct CountPorts(std::sync::Arc<AgentEvents>);
 impl PortManager for CountPorts {
-    fn get_managed_port(
-        &mut self,
-        _: ChannelRef<'_>,
-        requested: std::net::SocketAddr,
-    ) -> Result<u16, ergo_aeron::AeronCError> {
+    fn get_managed_port(&mut self, _: ChannelRef<'_>, requested: std::net::SocketAddr) -> Result<u16, AeronCError> {
         self.0.updates[0].fetch_add(1, Ordering::Relaxed);
         Ok(requested.port())
     }
@@ -944,7 +930,7 @@ fn failed_native_socket_setup_releases_the_reserved_port() {
 #[serial_test::serial(driver_extensions)]
 fn seeded_loss_recovers_all_sequences_and_records_retransmissions() {
     let driver = EmbeddedDriver::launch_with(|context| {
-        context.set_threading_mode(ergo_aeron::AeronThreadingMode::Dedicated)?;
+        context.set_threading_mode(AeronThreadingMode::Dedicated)?;
         packet_loss::configure(context)?;
         context.add_outgoing_interceptor::<Out>()?;
         context.add_incoming_interceptor::<Incoming>()?;
@@ -1029,7 +1015,7 @@ fn destination_burst_loss_recovers_sequences_while_the_other_path_has_no_loss() 
 #[serial_test::serial(driver_extensions)]
 fn bounded_archive_wait_releases_a_healthy_non_group_subscriber_and_records_a_gap() {
     let driver = EmbeddedDriver::launch_with(|context| {
-        context.set_threading_mode(ergo_aeron::AeronThreadingMode::Dedicated)?;
+        context.set_threading_mode(AeronThreadingMode::Dedicated)?;
         bounded_flow_control::configure(context)?;
         Ok(())
     })
@@ -1106,7 +1092,9 @@ fn publication_setup_failure_after_supplier_success_finalizes_once() {
     let client = client(&driver);
     let error = client.add_publication(&channel(), 78, TIMEOUT).unwrap_err();
     assert!(!error.to_string().is_empty());
-    eventually(|| (DROPPED.load(Ordering::Relaxed) > dropped).then_some(()));
+    eventually("the strategy to be dropped", || {
+        (DROPPED.load(Ordering::Relaxed) > dropped).then_some(())
+    });
     assert_eq!(CREATED.load(Ordering::Relaxed) - created, 1);
     assert_eq!(DROPPED.load(Ordering::Relaxed) - dropped, 1);
     drop(client);
@@ -1139,12 +1127,14 @@ fn a_full_shared_memory_refuses_new_streams_and_keeps_existing_ones() {
     let connect = |channel: &std::ffi::CStr, stream: i32| {
         let subscription = client.add_subscription(channel, stream, TIMEOUT).unwrap();
         let publication = client.add_publication(channel, stream, TIMEOUT).unwrap();
-        eventually(|| publication.is_connected().then_some(()));
+        eventually("the publication to connect", || {
+            publication.is_connected().then_some(())
+        });
         (publication, subscription)
     };
     let deliver = |(publication, subscription): &(AeronPublication, AeronSubscription)| {
         let (mut sent, mut received) = (0_u64, Vec::new());
-        eventually(|| {
+        eventually("all 100 messages", || {
             while sent < 100 {
                 match publication.offer(&sent.to_le_bytes()) {
                     Ok(_) => sent += 1,
@@ -1211,13 +1201,8 @@ fn multicast_publication_uses_the_typed_supplier_without_fc_override() {
     })
     .unwrap();
     let client = client(&driver);
-    let port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let channel = format!("aeron:udp?endpoint=224.0.1.1:{port}|interface=127.0.0.1").into_c_string();
-    round_trip(&client, &channel, 16);
+    let channel = format!("{}|interface=127.0.0.1", channel_to("224.0.1.1").to_str().unwrap());
+    round_trip(&client, &channel.into_c_string(), 16);
     assert_eq!(CREATED.load(Ordering::Relaxed) - created, 1);
 }
 
@@ -1231,19 +1216,14 @@ impl Drop for LoopbackResolver {
     }
 }
 impl NameResolverFactory for LoopbackResolver {
-    fn new(args: &std::ffi::CStr) -> Result<Self, ergo_aeron::AeronCError> {
+    fn new(args: &std::ffi::CStr) -> Result<Self, AeronCError> {
         assert_eq!(args, c"loopback");
         RESOLVERS_CREATED.fetch_add(1, Ordering::Relaxed);
         Ok(Self)
     }
 }
 impl NameResolver for LoopbackResolver {
-    fn resolve(
-        &mut self,
-        name: &std::ffi::CStr,
-        _: &std::ffi::CStr,
-        _: bool,
-    ) -> Result<std::net::IpAddr, ergo_aeron::AeronCError> {
+    fn resolve(&mut self, name: &std::ffi::CStr, _: &std::ffi::CStr, _: bool) -> Result<std::net::IpAddr, AeronCError> {
         assert_eq!(name, c"typed-test.invalid");
         RESOLVED.fetch_add(1, Ordering::Relaxed);
         Ok(std::net::Ipv4Addr::LOCALHOST.into())
@@ -1261,11 +1241,7 @@ fn typed_resolver_connects_a_named_udp_endpoint_and_closes_once() {
     })
     .unwrap();
     let client = client(&driver);
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let port = socket.local_addr().unwrap().port();
-    drop(socket);
-    let channel = format!("aeron:udp?endpoint=typed-test.invalid:{port}").into_c_string();
-    round_trip(&client, &channel, 128);
+    round_trip(&client, &channel_to("typed-test.invalid"), 128);
     drop(client);
     drop(driver);
     assert_eq!(RESOLVERS_CREATED.load(Ordering::Relaxed) - created, 1);
@@ -1288,9 +1264,7 @@ fn aeron_resolvers_connect_a_named_udp_endpoint() {
     for context in [table, named] {
         let driver = EmbeddedDriver::launch_with_context(context).unwrap();
         let client = client(&driver);
-        let port = ergo_aeron::testing::find_unused_udp_port(23_000).unwrap();
-        let channel = format!("aeron:udp?endpoint=named.invalid:{port}").into_c_string();
-        round_trip(&client, &channel, 128);
+        round_trip(&client, &channel_to("named.invalid"), 128);
     }
 }
 
@@ -1298,7 +1272,7 @@ fn aeron_resolvers_connect_a_named_udp_endpoint() {
 #[test]
 #[serial_test::serial(driver_extensions)]
 fn a_resolver_work_error_is_logged_and_the_driver_keeps_resolving() {
-    use ergo_aeron::AeronThreadingMode as Mode;
+    use AeronThreadingMode as Mode;
     struct FailsOnce(std::sync::Arc<AtomicUsize>);
     impl NameResolver for FailsOnce {
         fn resolve(
@@ -1325,10 +1299,10 @@ fn a_resolver_work_error_is_logged_and_the_driver_keeps_resolving() {
         })
         .unwrap();
         let client = client(&driver);
-        eventually(|| (calls.load(Ordering::Relaxed) > 1).then_some(()));
-        let port = channel().to_str().unwrap().rsplit(':').next().unwrap().to_owned();
-        let channel = format!("aeron:udp?endpoint=refresh.invalid:{port}").into_c_string();
-        round_trip(&client, &channel, 16);
+        eventually("work after the failed call", || {
+            (calls.load(Ordering::Relaxed) > 1).then_some(())
+        });
+        round_trip(&client, &channel_to("refresh.invalid"), 16);
 
         let cnc = AeronCnc::open(&driver.dir().into_c_string()).unwrap();
         let mut logged = Vec::new();
@@ -1350,7 +1324,7 @@ fn a_resolver_work_error_is_logged_and_the_driver_keeps_resolving() {
 #[test]
 #[serial_test::serial(driver_extensions)]
 fn captured_closures_deliver_udp_and_release_their_state_in_every_threading_mode() {
-    use ergo_aeron::AeronThreadingMode as Mode;
+    use AeronThreadingMode as Mode;
     for mode in [Mode::Shared, Mode::SharedNetwork, Mode::Dedicated, Mode::Invoker] {
         let events = std::sync::Arc::new(AgentEvents::default());
         let resolutions = std::sync::Arc::new(AtomicUsize::new(0));
@@ -1416,11 +1390,7 @@ fn captured_closures_deliver_udp_and_release_their_state_in_every_threading_mode
         configure(&context).unwrap();
         let driver = EmbeddedDriver::launch_with_context(context).unwrap();
         let client = client(&driver);
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = socket.local_addr().unwrap().port();
-        drop(socket);
-        let channel = format!("aeron:udp?endpoint=closures.invalid:{port}").into_c_string();
-        round_trip(&client, &channel, 128);
+        round_trip(&client, &channel_to("closures.invalid"), 128);
         assert!(resolutions.load(Ordering::Relaxed) >= 2);
         assert!(events.idle.iter().any(|count| count.load(Ordering::Relaxed) > 0));
         for count in &events.measurements {

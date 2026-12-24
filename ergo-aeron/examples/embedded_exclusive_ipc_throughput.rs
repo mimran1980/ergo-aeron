@@ -71,20 +71,12 @@ fn publish(running: &AtomicBool, dir: &str) -> Result<(), Box<dyn Error>> {
     let buffer = [0u8; MESSAGE_LENGTH];
     let mut retries = 0u64;
     let mut messages = 0u64;
-    'publish: while running.load(Ordering::Acquire) {
-        loop {
-            match publication.offer(&buffer) {
-                Ok(_) => break,
-                Err(e) if e.is_retryable() => {
-                    retries += 1;
-                    if !running.load(Ordering::Acquire) {
-                        break 'publish;
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            }
+    while running.load(Ordering::Acquire) {
+        match publication.offer(&buffer) {
+            Ok(_) => messages += 1,
+            Err(e) if e.is_retryable() => retries += 1,
+            Err(e) => return Err(e.into()),
         }
-        messages += 1;
     }
     if messages > 0 {
         println!("Publisher back pressure ratio: {:.6}", retries as f64 / messages as f64);

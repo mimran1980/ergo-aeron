@@ -12,7 +12,7 @@ they notice about 10 seconds later, by default.
 | The same, with your own Rust code inside the driver | [`media_driver`](#add-rust-extensions-to-the-program) |
 | A driver inside your program | [An embedded driver](#embed-the-driver) |
 | A driver for a test | `testing::EmbeddedDriver::launch()` |
-| To see what a driver is doing | [`aeron-stat`](#read-driver-statistics) |
+| To see what a driver is doing | [`aeron-stat`](#read-driver-statistics), or [Debug and monitor](debug-and-monitor.md) |
 
 ## The aeronmd and media_driver programs
 
@@ -196,7 +196,8 @@ counters, errors and losses. Without `DIR` it reads `AERON_DIR`, or else Aeron's
 [directory](#the-driver-directory), the one that `aeronmd` uses. Add `--interval-ms 1000` to print one every second.
 
 It only reads files, so it is safe beside a live driver and works on a read-only mount.
-[Driver diagnostics](client-guide.md#driver-diagnostics) reads the same data from Rust.
+[Driver diagnostics](client-guide.md#driver-diagnostics) reads the same data from Rust. To see which reader holds a
+publisher back, or what is in the messages, see [Debug and monitor](debug-and-monitor.md).
 
 ## Test packet loss
 

@@ -5,7 +5,6 @@ use ergo_aeron::{AeronCError, AeronDriverContext, extensions::*};
 use std::sync::atomic::{AtomicU64, Ordering};
 pub static REBUILDS: AtomicU64 = AtomicU64::new(0);
 
-/// A fixed receiver window without round-trip time sampling.
 struct FixedWindow;
 impl CongestionControl for FixedWindow {
     type Receiver = ();

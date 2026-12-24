@@ -2,7 +2,8 @@
 
 use super::testing::offer_until_sent;
 use crate::testing::{
-    EmbeddedArchiveMediaDriverProcess, find_counter_id_by_session_blocking, find_unused_udp_ports, valgrind_timeout,
+    EmbeddedArchiveMediaDriverProcess, find_counter_id_by_session_blocking, find_unused_udp_ports,
+    get_recording_id_blocking, valgrind_timeout,
 };
 use crate::*;
 use log::error;
@@ -394,7 +395,20 @@ pub fn recording_of(aeron: &Aeron, archive: &AeronArchive, session_id: i32) -> R
     let counters = aeron.counters_reader();
     let limit = valgrind_timeout(30);
     let counter = find_counter_id_by_session_blocking(&counters, session_id, Some(archive.get_archive_id()), limit)?;
-    RecordingPos::get_recording_id(&counters, counter)
+    get_recording_id_blocking(&counters, counter, limit)
+}
+
+/// Adds a publication that the Archive records, and returns it with its recording id.
+pub fn recorded_publication(
+    aeron: &Aeron,
+    archive: &AeronArchive,
+    channel: &std::ffi::CStr,
+    stream_id: i32,
+) -> Result<(AeronPublication, i64), Box<dyn Error>> {
+    archive.start_recording(channel, stream_id, SourceLocation::Local, AutoStop::Enabled)?;
+    let publication = aeron.add_publication(channel, stream_id, valgrind_timeout(30))?;
+    let recording_id = recording_of(aeron, archive, publication.session_id())?;
+    Ok((publication, recording_id))
 }
 
 /// Waits until the recording holds everything up to `position`.

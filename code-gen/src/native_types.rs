@@ -47,6 +47,9 @@ impl TypeFacts {
 
 impl NativeTypeMetadata {
     pub(crate) fn from_items(items: &[Item]) -> Self {
+        let field_types = |fields: syn::punctuated::Iter<syn::Field>| {
+            Definition::Struct(fields.map(|field| field.ty.to_token_stream().to_string()).collect())
+        };
         let mut types = BTreeMap::new();
         for item in items {
             match item {
@@ -57,15 +60,7 @@ impl NativeTypeMetadata {
                     );
                 }
                 Item::Struct(item) => {
-                    types.insert(
-                        item.ident.to_string(),
-                        Definition::Struct(
-                            item.fields
-                                .iter()
-                                .map(|field| field.ty.to_token_stream().to_string())
-                                .collect(),
-                        ),
-                    );
+                    types.insert(item.ident.to_string(), field_types(item.fields.iter()));
                 }
                 Item::Enum(item) if item.variants.iter().all(|v| matches!(v.fields, syn::Fields::Unit)) => {
                     let mut next = Some(0i128);
@@ -95,16 +90,7 @@ impl NativeTypeMetadata {
                 }
                 // Zero bytes are a valid union when they are valid for every field
                 Item::Union(item) => {
-                    types.insert(
-                        item.ident.to_string(),
-                        Definition::Struct(
-                            item.fields
-                                .named
-                                .iter()
-                                .map(|field| field.ty.to_token_stream().to_string())
-                                .collect(),
-                        ),
-                    );
+                    types.insert(item.ident.to_string(), field_types(item.fields.named.iter()));
                 }
                 Item::Use(item) => collect_renames(&item.tree, &mut Vec::new(), &mut types),
                 // Unknown aggregates need a separate validity contract.

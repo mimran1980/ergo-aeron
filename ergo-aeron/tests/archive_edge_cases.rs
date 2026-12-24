@@ -1,5 +1,8 @@
 //! Archive requests at the edges of what the Archive accepts: unknown ids, positions outside a
 //! recording, listing limits and a lost Archive process. Each test starts its own Java Archive
+mod common;
+
+use common::{TIMEOUT, eventually};
 use ergo_aeron::testing::{
     EmbeddedArchiveMediaDriverProcess, RecordingProgressExt, RecordingWait, find_unused_udp_ports,
 };
@@ -8,8 +11,6 @@ use serial_test::serial;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-
-const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Fields drop in order, so the clients close before the Archive process stops
 struct Running {
@@ -40,23 +41,11 @@ fn start_archive() -> Running {
     }
 }
 
-/// Repeats `attempt` until it returns a value, and fails the test once `TIMEOUT` has passed
-fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
-    let started = Instant::now();
-    loop {
-        if let Some(value) = attempt() {
-            return value;
-        }
-        assert!(started.elapsed() < TIMEOUT, "no result after {TIMEOUT:?}");
-        std::thread::park_timeout(Duration::from_micros(200));
-    }
-}
-
 /// Stops a recording and waits until the Archive has both dropped its live position and
 /// written `end` to the catalogue as the stop position
 fn stop(archive: &AeronArchive, subscription_id: RecordingSubscriptionId, recording_id: i64, end: i64) {
     archive.stop_recording_subscription(subscription_id).unwrap();
-    eventually(|| {
+    eventually("the recording to stop", || {
         let live = archive.get_recording_position(recording_id).unwrap();
         let stopped = archive.get_stop_position(recording_id).unwrap();
         (live.is_none() && stopped == Some(end)).then_some(())
@@ -82,7 +71,7 @@ fn record(archive: &AeronArchive, aeron: &Aeron, messages: &[&[u8]], keep_record
         .unwrap();
     let publication = aeron.add_exclusive_publication(channel, stream_id, TIMEOUT).unwrap();
     for message in messages {
-        eventually(|| publication.offer(message).ok());
+        eventually("the offer", || publication.offer(message).ok());
     }
     let reader = aeron.counters_reader();
     let counter = testing::find_counter_id_by_session_blocking(
@@ -94,7 +83,9 @@ fn record(archive: &AeronArchive, aeron: &Aeron, messages: &[&[u8]], keep_record
     .unwrap();
     let recording_id = RecordingPos::get_recording_id(&reader, counter).unwrap();
     let end = publication.position();
-    eventually(|| (reader.get_counter_value(counter).unwrap() >= end).then_some(()));
+    eventually("the Archive to record", || {
+        (reader.get_counter_value(counter).unwrap() >= end).then_some(())
+    });
     if !keep_recording {
         stop(archive, subscription_id, recording_id, end);
     }
@@ -286,7 +277,7 @@ fn a_delete_signal_has_no_subscription_and_no_position() {
         .unwrap();
     let archive = context.connect(TIMEOUT).unwrap();
     archive.purge_recording(recorded.recording_id).unwrap();
-    let signal = eventually(|| {
+    let signal = eventually("the delete signal", || {
         archive.do_work().unwrap();
         signals.try_recv().ok()
     });
@@ -355,9 +346,9 @@ fn the_default_replay_ends_at_the_recorded_position_of_an_open_recording() {
         .unwrap();
     let channel = format!("aeron:ipc?session-id={}", replay.image_session_id()).into_c_string();
     let subscription = aeron.add_subscription(&channel, 7400, TIMEOUT).unwrap();
-    let image = eventually(|| subscription.image_at_index(0));
+    let image = eventually("the replay image", || subscription.image_at_index(0));
     let mut messages = Vec::new();
-    eventually(|| {
+    eventually("the replay to end", || {
         subscription
             .poll_fragments(|message, _| messages.push(message.to_vec()), 10)
             .unwrap();
@@ -379,7 +370,7 @@ fn recording_progress_follows_an_archived_recording_to_its_stop() {
         .start_recording(channel, 7410, SourceLocation::Local, AutoStop::Enabled)
         .unwrap();
     let publication = aeron.add_exclusive_publication(channel, 7410, TIMEOUT).unwrap();
-    eventually(|| publication.offer(b"progress").ok());
+    eventually("the offer", || publication.offer(b"progress").ok());
     let end = publication.position();
 
     let deadline = Instant::now() + TIMEOUT;
@@ -395,7 +386,9 @@ fn recording_progress_follows_an_archived_recording_to_its_stop() {
     archive.stop_recording_subscription(subscription_id).unwrap();
     assert_eq!(progress.wait_until(end + 1, deadline).unwrap(), RecordingWait::Stopped);
     let id = progress.recording_id();
-    eventually(|| (archive.get_stop_position(id).unwrap() == Some(end)).then_some(()));
+    eventually("the stop position", || {
+        (archive.get_stop_position(id).unwrap() == Some(end)).then_some(())
+    });
 }
 
 /// Programs that choose their session IDs can use one ID on several streams
@@ -419,9 +412,11 @@ fn waiting_for_a_recording_tells_streams_with_one_session_id_apart() {
     let by_id = testing::wait_for_recording_id(archive, second.recording_id(), TIMEOUT).unwrap();
     assert_eq!(by_id.recording_id(), second.recording_id());
 
-    eventually(|| publications[1].offer(b"only on the second stream").ok());
+    eventually("the offer", || publications[1].offer(b"only on the second stream").ok());
     let end = publications[1].position();
-    eventually(|| (second.check().unwrap() == RecordingState::Recording(end)).then_some(()));
+    eventually("the second recording to grow", || {
+        (second.check().unwrap() == RecordingState::Recording(end)).then_some(())
+    });
     assert_eq!(first.check().unwrap(), RecordingState::Recording(0));
     assert_eq!(publications[0].get_archive_position().unwrap(), 0);
     assert_eq!(publications[1].get_archive_position().unwrap(), end);
@@ -433,7 +428,9 @@ fn waiting_for_a_recording_tells_streams_with_one_session_id_apart() {
         .start_recording(&other_channel, 7421, SourceLocation::Local, AutoStop::Enabled)
         .unwrap();
     let _other = aeron.add_exclusive_publication(&other_channel, 7421, TIMEOUT).unwrap();
-    let error = eventually(|| testing::wait_for_recording(archive, 7421, 17, TIMEOUT).err());
+    let error = eventually("a refusal to choose a recording", || {
+        testing::wait_for_recording(archive, 7421, 17, TIMEOUT).err()
+    });
     assert!(error.to_string().contains("on different channels"), "{error}");
     assert!(publications[1].get_archive_position().is_err());
     assert!(testing::wait_for_recording_id(archive, second.recording_id(), TIMEOUT).is_ok());
@@ -534,14 +531,16 @@ fn one_look_finds_a_recording_only_while_it_runs() {
     let subscription_id = archive
         .start_recording(channel, 7440, SourceLocation::Local, AutoStop::Enabled)
         .unwrap();
-    let recording = eventually(look);
+    let recording = eventually("the recording", look);
     let recording_id = recording.recording_id();
     let by_id = archive.poll_for_recording_id(recording_id).unwrap().unwrap();
     assert_eq!(by_id.recording_id(), recording_id);
     assert_eq!(by_id.check().unwrap(), RecordingState::Recording(0));
 
     archive.stop_recording_subscription(subscription_id).unwrap();
-    eventually(|| (recording.check().unwrap() == RecordingState::Stopped).then_some(()));
+    eventually("the recording to stop", || {
+        (recording.check().unwrap() == RecordingState::Stopped).then_some(())
+    });
     assert!(look().is_none(), "the recording has stopped");
     assert!(archive.poll_for_recording_id(recording_id).unwrap().is_none());
 }
@@ -559,7 +558,9 @@ fn one_look_does_not_choose_between_two_recordings() {
             .unwrap();
         aeron.add_exclusive_publication(channel, 7441, TIMEOUT).unwrap()
     });
-    let error = eventually(|| archive.poll_for_recording(7441, 18).err());
+    let error = eventually("a refusal to choose a recording", || {
+        archive.poll_for_recording(7441, 18).err()
+    });
     assert!(error.to_string().contains("on different channels"), "{error}");
     for recording_id in [0, 1] {
         let recording = archive.poll_for_recording_id(recording_id).unwrap().unwrap();
@@ -608,7 +609,9 @@ fn only_ssc_connects_a_recorded_publication_that_no_receiver_has_joined() {
         testing::find_counter_id_by_session_blocking(&aeron.counters_reader(), session_id, None, TIMEOUT).unwrap();
     }
     let [plain, simulated] = publications;
-    eventually(|| simulated.is_connected().then_some(()));
+    eventually("the publication with ssc to connect", || {
+        simulated.is_connected().then_some(())
+    });
     assert!(!plain.is_connected());
 }
 
@@ -634,7 +637,40 @@ fn a_lost_archive_process_turns_requests_into_errors_within_the_message_timeout(
     // The Archive client waits at most its message timeout
     assert!(started.elapsed() < 3 * MESSAGE_TIMEOUT, "took {:?}", started.elapsed());
     // The duty cycle reports the lost connection too, on every later call
-    eventually(|| archive.do_work().err());
+    eventually("the lost connection", || archive.do_work().err());
     assert!(archive.do_work().is_err());
     Ok(())
+}
+
+#[test]
+#[serial]
+fn a_refused_listing_reports_the_archive_error_code() {
+    let running = start_archive();
+    let archive = &running.archive;
+    // A listing whose reply nobody waits for, so the next one can reach the Archive during it
+    let list_and_leave = || {
+        let id = archive.next_correlation_id();
+        assert!(archive.proxy().list_recordings(id, 0, i32::MAX));
+    };
+    let error = eventually("a refused listing", || {
+        list_and_leave();
+        archive.list_recordings_fn(0, i32::MAX, |_| {}).err()
+    });
+    assert_eq!(error.code, AeronArchiveErrorCode::ActiveListing, "{error}");
+
+    // The same on a poller, which a loop uses
+    let consumer = Handler::new(|_: &AeronArchiveRecordingDescriptor| {});
+    let mut poller = AeronArchiveRecordingDescriptorPoller::new(archive, 10, &consumer).unwrap();
+    let error = eventually("a refused listing", || {
+        list_and_leave();
+        let id = archive.next_correlation_id();
+        poller.reset(id, i32::MAX, &consumer);
+        assert!(archive.proxy().list_recordings(id, 0, i32::MAX));
+        eventually("the Archive's answer", || match poller.poll() {
+            Ok(_) => poller.is_dispatch_complete().then_some(None),
+            Err(error) => Some(Some(error)),
+        })
+    });
+    let code = error.native_code().map(AeronArchiveErrorCode::from_native_code);
+    assert_eq!(code, Some(AeronArchiveErrorCode::ActiveListing), "{error}");
 }

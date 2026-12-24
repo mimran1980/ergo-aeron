@@ -14,12 +14,7 @@ pub const BUILD: &str = env!("ERGO_AERON_SYS_BUILD");
 /// The whole Aeron C API: client, archive client and media driver, each type and extern defined
 /// once. Which libraries link is still chosen by the `client`, `archive` and `media-driver`
 /// features; an extern no code calls needs no symbol.
-#[allow(
-    non_camel_case_types,
-    non_upper_case_globals,
-    non_snake_case,
-    improper_ctypes_definitions
-)]
+#[allow(non_camel_case_types, non_upper_case_globals, non_snake_case)]
 #[allow(unpredictable_function_pointer_comparisons, clippy::all)]
 #[allow(rustdoc::broken_intra_doc_links, rustdoc::invalid_html_tags, rustdoc::bare_urls)]
 pub mod aeron {

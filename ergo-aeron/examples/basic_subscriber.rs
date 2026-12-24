@@ -62,7 +62,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("received {received} fragments, {bytes} bytes; shutting down");
-    drop(subscription);
-    drop(aeron);
     Ok(())
 }

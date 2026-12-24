@@ -7,19 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 fn driver() -> EmbeddedDriver {
-    // Parallel tests can read the same nano clock value, so the counter keeps directories apart
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    EmbeddedDriver::launch_with(move |context| {
-        let directory = std::env::temp_dir().join(format!(
-            "ergo-aeron-lifecycle-{}-{}-{id}",
-            std::process::id(),
-            Aeron::nano_clock()
-        ));
-        context.set_dir(&directory.to_string_lossy().into_c_string())?;
-        Ok(())
-    })
-    .unwrap()
+    EmbeddedDriver::launch().unwrap()
 }
 
 #[test]
@@ -33,8 +21,11 @@ fn deleting_proxy_does_not_close_its_separately_owned_publication() {
     context.set_aeron(&client).unwrap();
     let proxy = AeronArchiveProxy::new(&context, &publication, 1).unwrap();
     proxy.delete().unwrap();
-    // Allow the conductor to reclaim a publication wrongly closed by the proxy.
-    std::thread::sleep(Duration::from_millis(100));
+    // The conductor takes commands in order, so after this one it has reclaimed a publication
+    // that the proxy wrongly closed
+    client
+        .add_publication(c"aeron:ipc", 87204, Duration::from_secs(10))
+        .unwrap();
     assert!(!publication.is_closed());
     assert!(publication.position() >= 0);
     assert_eq!(publication.get_constants().unwrap().stream_id(), 87201);
