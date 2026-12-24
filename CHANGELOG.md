@@ -7,6 +7,13 @@
 - **A listing that the Archive refuses gives the Archive's error code,** such as `ActiveListing`.
   - It was `Unknown`, and only the message said what had happened.
   - This also holds for the `poll` of a descriptor poller.
+- **The docs left out what these do.**
+  - Each start of a media driver deletes its whole directory: keep nothing else in `AERON_DIR`.
+  - `Aeron::main_idle_strategy` sleeps for 16 ms by default: do not call it in a trading loop.
+  - `tether=false` drops a slow reader only after 10 to 12 seconds.
+    It comes back 10 seconds later, unless you add `rejoin=false`.
+  - The driver never takes back a claim on an `AeronExclusivePublication`.
+  - A client that runs as another user than its driver fails with `CnC file not created`.
 
 ## 0.1.1+aeron.1.54.4 - 2026-12-24
 

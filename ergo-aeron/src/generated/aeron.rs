@@ -8157,6 +8157,8 @@ impl AeronContext {
 }
 impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
     #[inline]
+    #[doc = ""]
+    #[doc = "The directory of the media driver to connect to. Keep nothing else in it, because each start of that driver deletes everything there."]
     pub fn set_dir(&self, value: &std::ffi::CStr) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
@@ -21804,6 +21806,8 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     #[doc = "Call the Conductor Idle Strategy."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `work_count` to pass to idle strategy."]
+    #[doc = ""]
+    #[doc = "Blocks the thread for 16 ms, by default, when `work_count` is 0. In a loop that must not wait, use an idle strategy of your own, such as [`BusySpinIdleStrategy`], and give it the work of `main_do_work` and of your polls together."]
     #[doc = ""]
     #[doc = "Call this only in agent-invoker mode, from the thread that calls `main_do_work`. In the default mode the background conductor uses the same idle strategy, so your call can make it wait for the wrong time."]
     pub fn main_idle_strategy(&self, work_count: ::std::os::raw::c_int) -> () {
@@ -42357,6 +42361,8 @@ impl AeronDriverContext {
 #[cfg(feature = "media-driver")]
 impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
     #[inline]
+    #[doc = ""]
+    #[doc = "Give the driver a directory that holds nothing else. Each start of a driver deletes the directory with everything in it, unless another driver is running there."]
     pub fn set_dir(&self, value: &std::ffi::CStr) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]

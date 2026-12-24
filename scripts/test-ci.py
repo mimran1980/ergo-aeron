@@ -197,6 +197,13 @@ pub fn wait_for_recording(archive: &AeronArchive) {}
                           ("- One\n  goes on\n  and on", "three lines")]:
             self.rules("changelog", {"CHANGELOG.md": text}, bad)
 
+    def test_blocking_rule_knows_the_conductors_idle_strategy(self):
+        # The rule reads the real docs of the method, which the generator writes
+        library = "ergo-aeron/src/generated/aeron.rs"
+        loop = "fn main() {\n    loop {\n        client.main_idle_strategy(client.main_do_work()?);\n    }\n}\n"
+        self.rules("blocking", {library: (SCRIPTS.parent / library).read_text(), "ergo-aeron/examples/new.rs": loop},
+                   "ergo-aeron/examples/new.rs:3")
+
     def test_docs_rule(self):
         def git(*args):
             subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@localhost", *args], check=True,

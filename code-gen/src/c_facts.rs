@@ -352,6 +352,12 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
     // On `Aeron` the name would read as a call of the client
     ("aeron_connect", &[MisleadingName("socket_connect")]),
     (
+        "aeron_context_set_dir",
+        &[Undocumented(
+            "The directory of the media driver to connect to. Keep nothing else in it, because each start of that driver deletes everything there.",
+        )],
+    ),
+    (
         "aeron_context_set_pre_touch_mapped_memory",
         &[Undocumented(
             "Touch a new log buffer's memory when the stream is added, so that the first messages do not pay for it. Cost: adding a stream then takes longer.",
@@ -403,6 +409,13 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
         "aeron_driver_context_run_storage_checks",
         &[Trusts(
             "Call this only with the context of a driver that is initialised. C writes a warning to its error log without a check.",
+        )],
+    ),
+    // aeron_driver_ensure_dir_is_recreated in aeron_driver.c, also without `dirs_delete_on_start`
+    (
+        "aeron_driver_context_set_dir",
+        &[Undocumented(
+            "Give the driver a directory that holds nothing else. Each start of a driver deletes the directory with everything in it, unless another driver is running there.",
         )],
     ),
     // aeron_retransmit_handler.c allocates `max_resend` entries for a stream with several receivers
@@ -571,9 +584,14 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
     ),
     (
         "aeron_main_idle_strategy",
-        &[Undocumented(
-            "Call this only in agent-invoker mode, from the thread that calls `main_do_work`. In the default mode the background conductor uses the same idle strategy, so your call can make it wait for the wrong time.",
-        )],
+        &[
+            Undocumented(
+                "Blocks the thread for 16 ms, by default, when `work_count` is 0. In a loop that must not wait, use an idle strategy of your own, such as [`BusySpinIdleStrategy`], and give it the work of `main_do_work` and of your polls together.",
+            ),
+            Undocumented(
+                "Call this only in agent-invoker mode, from the thread that calls `main_do_work`. In the default mode the background conductor uses the same idle strategy, so your call can make it wait for the wrong time.",
+            ),
+        ],
     ),
     ("aeron_map_existing_file", &[SetsAddresses]),
     ("aeron_map_new_file", &[SetsAddresses]),

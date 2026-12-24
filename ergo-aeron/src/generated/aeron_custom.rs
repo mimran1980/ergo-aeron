@@ -2637,8 +2637,7 @@ impl<S: ResourceStorage<aeron_buffer_claim_t>> AeronBufferClaim<S> {
 /// lifecycle.
 ///
 /// A `AeronClaim` that is dropped without being explicitly committed or aborted
-/// is **aborted** in [`Drop`], releasing the term-buffer slot immediately
-/// instead of waiting for the driver's `AERON_PUBLICATION_UNBLOCK_TIMEOUT` (default 15 s).
+/// is **aborted** in [`Drop`], releasing the term-buffer slot immediately.
 /// [`AeronClaim::commit`] / [`AeronClaim::abort`] consume `self`, encoding
 /// Aeron's one-shot claim contract in the type system.
 ///
@@ -2655,7 +2654,11 @@ impl<S: ResourceStorage<aeron_buffer_claim_t>> AeronBufferClaim<S> {
 /// A claim cannot set the frame's flags. To set them, publish with
 /// [`AeronPublication::offer_with_supplier`], whose closure gets the whole frame with its header.
 ///
-/// The media driver's publication unblock timeout (`publication_unblock_timeout_ns`, 15 s
+/// On an [`AeronExclusivePublication`] the media driver never takes a claim back. The stream
+/// stands still until you finish the claim or the publication closes.
+///
+/// On an [`AeronPublication`], the media driver's publication unblock timeout
+/// (`AERON_PUBLICATION_UNBLOCK_TIMEOUT` or `publication_unblock_timeout_ns`, 15 s
 /// by default) is not enforced. A claim held across a pause longer than that, such as a
 /// stopped thread or a debugger, can be reclaimed by the driver as abandoned: it rewrites
 /// the frame header as padding, racing any header write, such as
