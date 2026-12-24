@@ -17,8 +17,13 @@ This release contains Aeron 1.54.4.
 - **Safe Rust** for everyday calls, and errors that you can match on.
 - **Linux, macOS (Apple silicon) and Windows.**
 
-For production, [build Aeron from source](https://mimran1980.github.io/ergo-aeron/BUILD.html#building-from-source) for
-the CPU you deploy on. That needs CMake and a C and C++ compiler, but no Java.
+For production:
+
+- **[Build Aeron from source](https://mimran1980.github.io/ergo-aeron/BUILD.html#building-from-source)** for the CPU you
+  deploy on. You need CMake and a C and C++ compiler.
+- **[Turn on cross-language LTO](https://mimran1980.github.io/ergo-aeron/docs/cross-language-lto.html)** on Linux. It puts
+  Aeron's C functions inside your Rust code, so each message costs fewer instructions. You need Clang and lld.
+- **Install Java 17 or later if you use the Archive**, because Aeron's Archive is a Java program.
 
 **[Read the book](https://mimran1980.github.io/ergo-aeron/)** for guides, examples and tuning · [API reference](https://docs.rs/ergo-aeron/) · [Examples](https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/README.md)
 
