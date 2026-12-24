@@ -485,36 +485,10 @@ mod tests {
 
         info!("Setup {} streams with recordings", num_streams);
 
-        sleep(Duration::from_millis(100));
-
-        let mut count = 0;
-        let max_attempts = 10;
-        for attempt in 0..max_attempts {
-            count = archive.list_recordings_fn(0, i32::MAX, |desc| {
-                info!(
-                    "Found recording: stream_id={}, recording_id={}",
-                    desc.stream_id(),
-                    desc.recording_id()
-                );
-            })?;
-
-            if count >= num_streams {
-                info!("Found {} recordings after {} attempts", count, attempt + 1);
-                break;
-            }
-
-            if attempt < max_attempts - 1 {
-                info!("Only found {}/{} recordings, retrying in 100ms...", count, num_streams);
-                sleep(Duration::from_millis(100));
-            }
-        }
-
-        assert!(
-            count >= num_streams,
-            "Should have at least as many recordings as streams (found: {}, expected: {})",
-            count,
-            num_streams
-        );
+        let mut listed = Vec::new();
+        archive.list_recordings_fn(0, i32::MAX, |desc| listed.push((desc.stream_id(), desc.recording_id())))?;
+        listed.sort_unstable();
+        assert_eq!(listed, recording_ids, "each stream should have its own recording");
 
         for pub_item in publications {}
 
@@ -545,10 +519,10 @@ mod tests {
         let fake_recording_id = 999999;
         let replay_params = AeronArchiveReplayParams::new(-1, i32::MAX, 0, 100, 0, 0)?;
 
-        let result = archive.start_replay(fake_recording_id, c"aeron:ipc", 4001, &replay_params);
-
-        assert!(result.is_err(), "Should fail to replay non-existent recording");
-        info!("Correctly handled non-existent recording error");
+        let error = archive
+            .start_replay(fake_recording_id, c"aeron:ipc", 4001, &replay_params)
+            .expect_err("replay of a recording that does not exist should fail");
+        assert_eq!(error.code, AeronArchiveErrorCode::UnknownRecording, "{error}");
 
         let invalid_counter_id = 9999;
         let result = RecordingPos::get_recording_id(&aeron_archive.counters_reader(), invalid_counter_id);
@@ -575,8 +549,9 @@ mod tests {
             let message = format!("Recovery-Test-{}", i);
             offer_until_sent(|| publication.offer(message.as_bytes()));
         }
-
-        info!("System recovered and functioning normally after errors");
+        // The same Archive connection still records after the refused requests
+        let recording_id = recording_of(&aeron_archive, &archive, publication.session_id())?;
+        wait_recorded(&archive, recording_id, publication.position());
 
         Ok(())
     }
@@ -654,111 +629,24 @@ mod tests {
         drop(publication);
         info!("Stop recording request sent, publication dropped, waiting for stop to take effect");
 
-        let deadline = Instant::now() + valgrind_timeout(10);
-        let mut stopped = false;
-        let mut attempts = 0;
-        while !stopped && Instant::now() < deadline {
-            attempts += 1;
-            match archive.list_recordings_fn(recording_id, 1, |desc| {
-                if desc.recording_id() == recording_id && desc.stop_position() > 0 {
-                    stopped = true;
-                }
-            }) {
-                Ok(_) => {
-                    if stopped {
-                        info!("Recording {recording_id} stopped after {attempts} attempts (stop_position > 0)");
-                    } else {
-                        sleep(Duration::from_millis(10));
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Warning: list_recordings failed at attempt {attempts}: {e:?}, retrying...");
-                    sleep(Duration::from_millis(50));
-                }
-            }
-        }
-        assert!(stopped, "recording {recording_id} never stopped within 10s deadline");
-
-        info!("Verifying recording {recording_id} exists and is stopped before truncate");
-        let mut verified_stopped = false;
-        let verify_deadline = Instant::now() + Duration::from_secs(5);
-        while !verified_stopped && Instant::now() < verify_deadline {
-            match archive.list_recordings_fn(recording_id, 1, |desc| {
-                if desc.recording_id() == recording_id {
-                    info!(
-                        "Recording state: id={}, start_position={}, stop_position={}",
-                        desc.recording_id(),
-                        desc.start_position(),
-                        desc.stop_position()
-                    );
-                    if desc.stop_position() > 0 {
-                        verified_stopped = true;
-                    }
-                }
-            }) {
-                Ok(_) => {
-                    if !verified_stopped {
-                        sleep(Duration::from_millis(20));
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Warning: recording verification query failed: {e:?}, retrying...");
-                    sleep(Duration::from_millis(50));
-                }
-            }
-        }
-        assert!(
-            verified_stopped,
-            "Recording {recording_id} verification failed - not in stopped state"
-        );
-        info!("Recording {recording_id} verified as stopped, proceeding with truncate");
+        wait_stopped(&archive, recording_id, published_position);
 
         let halfway = published_position / 2;
         info!("Truncating recording {recording_id} from {published_position} to {halfway}");
-
-        let mut final_verified = false;
-        let final_verify_deadline = Instant::now() + Duration::from_secs(3);
-        while !final_verified && Instant::now() < final_verify_deadline {
-            match archive.list_recordings_fn(recording_id, 1, |desc| {
-                if desc.recording_id() == recording_id && desc.stop_position() > 0 {
-                    final_verified = true;
-                }
-            }) {
-                Ok(_) => {
-                    if !final_verified {
-                        sleep(Duration::from_millis(10));
-                    }
-                }
-                Err(_) => {
-                    sleep(Duration::from_millis(10));
-                }
-            }
-        }
-
-        if !final_verified {
-            eprintln!("WARNING: Recording {recording_id} not found in final verification, retrying lookup...");
-            let mut found_recording_id = None;
-            let _ = archive.list_recordings_fn(0, 100, |desc| {
-                if desc.stream_id() == stream_id && desc.stop_position() > 0 {
-                    found_recording_id = Some(desc.recording_id());
-                }
-            });
-            if let Some(new_id) = found_recording_id {
-                eprintln!("Found recording by stream: {new_id} (was looking for {recording_id})");
-            }
-        }
-
         retry_archive_op(Instant::now() + Duration::from_secs(20), || {
             archive.truncate_recording(recording_id, halfway)
         })?;
-        info!("Successfully truncated {recording_id} to {halfway}");
+        assert_eq!(archive.get_stop_position(recording_id)?, Some(halfway));
 
         // Purge deletes the recording entirely.
         info!("Purging recording {recording_id}");
         retry_archive_op(Instant::now() + Duration::from_secs(20), || {
             archive.purge_recording(recording_id)
         })?;
-        info!("Successfully purged recording {recording_id}");
+        let error = archive
+            .get_stop_position(recording_id)
+            .expect_err("a purged recording should be unknown");
+        assert_eq!(error.code, AeronArchiveErrorCode::UnknownRecording, "{error}");
 
         Ok(())
     }

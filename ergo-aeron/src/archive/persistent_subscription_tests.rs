@@ -330,28 +330,7 @@ mod tests {
 
         info!("Archive closed, simulating connection failure");
 
-        let archive_context_reconnect = {
-            let mut retry_delay = Duration::from_millis(50);
-            let max_attempts = 60; // 60 attempts with exponential backoff = up to ~12s max
-            let mut attempts = 0;
-
-            loop {
-                attempts += 1;
-                let result = AeronArchiveContext::new();
-
-                match result {
-                    Ok(ctx) => break ctx,
-                    Err(_) if attempts < max_attempts => {
-                        sleep(retry_delay);
-                        retry_delay = retry_delay.saturating_mul(2).min(Duration::from_secs(2));
-                    }
-                    Err(e) => {
-                        return Err(format!("archive cleanup timeout after {} attempts: {}", attempts, e).into());
-                    }
-                }
-            }
-        };
-
+        let archive_context_reconnect = AeronArchiveContext::new()?;
         archive_context_reconnect.set_aeron(&aeron_archive)?;
         archive_context_reconnect
             .set_control_request_channel(&archive_context.get_control_request_channel_owned().into_c_string())?;
@@ -497,18 +476,14 @@ mod tests {
 
         assert!(found_recording.get(), "Should find recording for our stream");
 
+        let recording_id = recording_of(&aeron_archive, &archive, publication.session_id())?;
+        let published_position = publication.position();
+        wait_recorded(&archive, recording_id, published_position);
+
         retry_archive_op(Instant::now() + Duration::from_secs(15), || {
             archive.stop_recording_channel_and_stream(&channel.into_c_string(), stream_id)
         })?;
-        info!("Stopped recording");
-
-        archive.list_recordings_fn(0, i32::MAX, |desc| {
-            info!(
-                "Recording after stop: id={}, stop_position={}",
-                desc.recording_id(),
-                desc.stop_position()
-            );
-        })?;
+        wait_stopped(&archive, recording_id, published_position);
 
         Ok(())
     }
@@ -669,16 +644,17 @@ mod tests {
         info!("Correctly rejected invalid channel format");
 
         let nonexistent_channel = c"aeron:udp?endpoint=localhost:99999";
-        let result = archive.stop_recording_channel_and_stream(&nonexistent_channel, 1010);
-
-        info!("Stop recording on non-existent channel result: {:?}", result);
+        let error = archive
+            .stop_recording_channel_and_stream(&nonexistent_channel, 1010)
+            .expect_err("stopping a recording that was never started should fail");
+        assert_eq!(error.code, AeronArchiveErrorCode::UnknownSubscription, "{error}");
 
         let invalid_recording_id = 999999;
         let replay_params = AeronArchiveReplayParams::new(-1, i32::MAX, 0, 100, 0, 0)?;
-        let result = archive.start_replay(invalid_recording_id, c"aeron:ipc", 1011, &replay_params);
-
-        assert!(result.is_err(), "Should fail to start replay with invalid recording ID");
-        info!("Correctly rejected invalid recording ID");
+        let error = archive
+            .start_replay(invalid_recording_id, c"aeron:ipc", 1011, &replay_params)
+            .expect_err("replay of an unknown recording ID should fail");
+        assert_eq!(error.code, AeronArchiveErrorCode::UnknownRecording, "{error}");
 
         Ok(())
     }
@@ -783,19 +759,20 @@ mod tests {
         let recording_id =
             crate::testing::get_recording_id_blocking(&counters_reader, counter_id, Duration::from_secs(5))?;
 
-        let invalid_position = recording_position + 10000;
-        let replay_params = AeronArchiveReplayParams::new(-1, i32::MAX, invalid_position, 100, 0, 0)?;
+        // A position past the end that is a whole number of frames, so only the range check can refuse it
+        let beyond_end = recording_position + 320 * 32;
+        let replay_params = AeronArchiveReplayParams::new(-1, i32::MAX, beyond_end, 100, 0, 0)?;
+        let error = archive
+            .start_replay(recording_id, &channel.into_c_string(), 1013, &replay_params)
+            .expect_err("replay from beyond the recorded position should fail");
+        assert_eq!(error.code, AeronArchiveErrorCode::InvalidPosition, "{error}");
 
-        let result = archive.start_replay(recording_id, &channel.into_c_string(), 1013, &replay_params);
-
-        if let Ok(replay_id) = result {
-            info!(
-                "Started replay from beyond current position (replay_id={}) - will deliver no data",
-                replay_id
-            );
-        } else {
-            info!("Correctly rejected replay from beyond current position");
-        }
+        // A position inside a frame is refused too
+        let replay_params = AeronArchiveReplayParams::new(-1, i32::MAX, 16, 100, 0, 0)?;
+        let error = archive
+            .start_replay(recording_id, &channel.into_c_string(), 1013, &replay_params)
+            .expect_err("replay from inside a frame should fail");
+        assert!(error.to_string().contains("FRAME_ALIGNMENT"), "{error}");
 
         Ok(())
     }
@@ -1210,11 +1187,9 @@ mod tests {
                 .replay_stream_id(3502)
                 .build()?
         };
-        // polling connects the subscription's archive client through the context
-        for _ in 0..100 {
-            let _ = ps.poll_messages(|_, _| {}, 10);
-            sleep(Duration::from_millis(1));
-        }
+        // Polling connects the subscription's archive client through the context. The Archive's
+        // answer, that it has no recording 0, shows that the connection works
+        wait_for_unknown_recording(&ps)?;
         ps.close()?;
         Ok(())
     }
@@ -1241,7 +1216,21 @@ mod tests {
             .replay_stream_id(3402)
             .build()?;
         drop(aeron);
+        // The subscription can only reach the Archive if its client is still open
+        wait_for_unknown_recording(&ps)?;
         ps.close()?;
+        Ok(())
+    }
+
+    /// Polls a subscription that names a recording the Archive does not have until it says so.
+    fn wait_for_unknown_recording(ps: &AeronArchivePersistentSubscription) -> Result<(), Box<dyn Error>> {
+        wait_for("the subscription to fail", || {
+            ps.poll_messages(|_, _| panic!("a message from a missing recording"), 10)
+                .unwrap();
+            ps.has_failed().then_some(())
+        });
+        let (code, reason) = ps.get_failure_reason_owned().ok_or("missing terminal failure")?;
+        assert!(reason.contains("unknown recording id: 0"), "{code} {reason}");
         Ok(())
     }
 
