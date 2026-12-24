@@ -137,7 +137,7 @@ pub mod testing;
 /// archive.list_recordings_fn(0, 10, |d| kept = Some(AeronArchiveRecordingDescriptor::from(**d)))?;
 /// # Ok(()) }
 /// ```
-#[allow(dead_code)]
+#[cfg(doctest)]
 mod callback_args_cannot_escape {}
 
 #[cfg(test)]
@@ -437,8 +437,9 @@ impl RecordingProgress {
 /// shared control response stream. Until it has merged or failed, poll only the merge and use
 /// that archive client for nothing else: `do_work`, `poll_for_error`, signal polls, blocking
 /// calls such as `get_max_recorded_position` or `start_replay` all read the same stream and
-/// skip responses that are not theirs, stalling the merge until its progress timeout. Archive errors reach the caller as `Err` from the merge's
-/// own poll, and [`Self::has_failed`] reports a failed merge.
+/// skip responses that are not theirs, stalling the merge until its progress timeout. Archive
+/// errors reach the caller as `Err` from the merge's own poll, and [`Self::has_failed`] reports a
+/// failed merge.
 ///
 /// The merge also reads this connection's recording signals and drops them. If you use a recording
 /// signal consumer, start recordings on one [`AeronArchive`] and give the merge another.
@@ -828,15 +829,15 @@ macro_rules! impl_archive_position_methods {
             ///   [`AeronArchive::poll_for_recording_id`].
             ///
             /// Cost: every call takes a mutex, clones the client handle and scans every counter on
-            /// the driver. For a UDP publication it also allocates a string. To read the position more than once, use [`RecordingProgress`]: it
-            /// keeps the counter id and also reports a recording that stopped.
+            /// the driver. For a UDP publication it also allocates a string. To read the position more
+            /// than once, use [`RecordingProgress`]: it keeps the counter id and also reports a
+            /// recording that stopped.
             pub fn get_archive_position(&self) -> Result<i64, AeronCError> {
-                if let Some(aeron) = self.inner.get_handle_dependency::<Aeron>() {
-                    let counter_reader = &aeron.counters_reader();
-                    self.get_archive_position_with(counter_reader)
-                } else {
-                    Err(AeronCError::with_message(-1, "the publication has no client"))
-                }
+                let aeron = self
+                    .inner
+                    .get_handle_dependency::<Aeron>()
+                    .ok_or_else(|| AeronCError::with_message(-1, "the publication has no client"))?;
+                self.get_archive_position_with(&aeron.counters_reader())
             }
 
             /// [`Self::get_archive_position`] with a counters reader that you already have.
@@ -934,7 +935,6 @@ unsafe extern "C" fn persistent_subscription_on_error(
     catch_panic((), || holder.listener.on_error(error_code, &msg));
 }
 
-/// Safe creation method for AeronArchivePersistentSubscription
 impl AeronArchivePersistentSubscription {
     /// Create a persistent subscription from a context.
     ///
@@ -1001,10 +1001,10 @@ impl AeronArchivePersistentSubscription {
 
         let mut raw_ptr: *mut aeron_archive_persistent_subscription_t = std::ptr::null_mut();
         unsafe {
-            let result = aeron_archive_persistent_subscription_create(&mut raw_ptr, ctx.get_inner());
-            if result < 0 {
-                return Err(AeronCError::from_status(result));
-            }
+            AeronCError::check_status(aeron_archive_persistent_subscription_create(
+                &mut raw_ptr,
+                ctx.get_inner(),
+            ))?;
             // Keep ownership in Rust so context aliases remain valid after closing the
             // subscription. Its dependency keeps the context alive during native close.
             aeron_archive_persistent_subscription_get_and_own_persistent_subscription_context(raw_ptr);
@@ -1110,8 +1110,7 @@ impl From<StartPosition> for i64 {
     }
 }
 
-/// Trait for persistent subscription event listeners.
-/// This provides a safe Rust alternative to using raw C function pointers.
+/// Callbacks for the events of a persistent subscription. Each does nothing by default.
 ///
 /// In the poll loop, prefer the state queries `is_live()` / `is_replaying()` /
 /// `has_failed()` for control flow and treat this listener as observational
@@ -1145,9 +1144,7 @@ pub trait PersistentSubscriptionListener: 'static {
     fn on_error(&self, error_code: i32, error_message: &str) {}
 }
 
-/// Builder for configuring and creating a persistent subscription.
-/// This provides a fluent interface for setting up a persistent subscription
-/// with proper CString handling.
+/// Configures and creates a persistent subscription.
 ///
 /// The subscription keeps the Aeron client and archive context given here open until it
 /// closes. Use [`Self::new_with_aeron`] to set the same Rust-owned client on both
@@ -1396,12 +1393,10 @@ impl PersistentSubscriptionBuilder {
     /// Each time the subscription connects to the Archive, its poll waits for an answer of the driver too,
     /// some 30 ms. It does not if the Archive context has the response channel
     /// `aeron:ipc?control-mode=response`, for an Archive on your host.
-    pub fn build(mut self) -> Result<AeronArchivePersistentSubscription, AeronCError> {
-        let subscription = AeronArchivePersistentSubscription::create(self.ctx, self.listener.take())?;
-        if let Some(inner) = subscription.inner.as_owned() {
-            if let Some(aeron) = self.aeron.take() {
-                inner.add_handle_dependency(&aeron);
-            }
+    pub fn build(self) -> Result<AeronArchivePersistentSubscription, AeronCError> {
+        let subscription = AeronArchivePersistentSubscription::create(self.ctx, self.listener)?;
+        if let (Some(inner), Some(aeron)) = (subscription.inner.as_owned(), &self.aeron) {
+            inner.add_handle_dependency(aeron);
         }
         Ok(subscription)
     }
