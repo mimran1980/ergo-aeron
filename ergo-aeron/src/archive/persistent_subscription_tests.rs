@@ -685,10 +685,10 @@ mod tests {
 
         // A subscription to a stream with no publisher is valid in Aeron. It
         // never receives an image. poll_blocking resolves the async connector once
-        // the subscription is registered (not on image availability), so verify the
-        // no-image condition directly after giving the driver a moment.
+        // the subscription is registered (not on image availability). The driver answers in
+        // order, so an image for the stream would be here once a later request is answered
         let subscription = async_sub.poll_blocking(Duration::from_secs(2))?;
-        sleep(Duration::from_secs(1));
+        aeron_archive.add_publication(&invalid_channel, 9998, Duration::from_secs(5))?;
         assert_eq!(
             subscription.image_count()?,
             0,
