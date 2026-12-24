@@ -3799,6 +3799,12 @@ mod tests {
         stop_without_errors(driver, error_handler);
     }
 
+    /// The driver takes requests in order, so once it has added this counter, one that an earlier
+    /// request leaked is there to see
+    fn later_counter(aeron: &Aeron) -> AeronCounter {
+        aeron.add_counter(987_000, &[], "later request", TIMEOUT).unwrap()
+    }
+
     /// Waits until a publication's limit counter is gone. Freeing an already-materialised
     /// publication's counter goes through the same driver-side unlink+linger machinery as a normal
     /// close, so (unlike the subscription-position counter, which never appears at all here because
@@ -3806,6 +3812,7 @@ mod tests {
     /// instantaneous.
     #[track_caller]
     fn wait_for_no_publisher_limit(aeron: &Aeron, registration_id: i64, problem: &str) {
+        let _later = later_counter(aeron);
         let counters = aeron.counters_reader();
         wait_for(problem, || {
             counters
@@ -3879,6 +3886,7 @@ mod tests {
     /// cancel reaches it, so give it time to go
     #[track_caller]
     fn wait_for_no_counter(aeron: &Aeron, type_id: i32, key: &[u8], problem: &str) {
+        let _later = later_counter(aeron);
         let counters = aeron.counters_reader();
         wait_for(problem, || {
             // the reader passes the whole 112-byte key region, so match the prefix
