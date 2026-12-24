@@ -6,7 +6,6 @@ use ergo_aeron::{AeronCError, AeronDriverContext, extensions::*};
 use std::sync::atomic::{AtomicU64, Ordering};
 pub static IDLE_CALLS: AtomicU64 = AtomicU64::new(0);
 
-/// Spin for a bounded number of empty cycles, then yield. Work resets the count.
 #[derive(Default)]
 struct SpinThenYield {
     empty_cycles: u32,

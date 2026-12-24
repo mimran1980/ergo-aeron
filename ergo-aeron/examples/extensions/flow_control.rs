@@ -5,7 +5,6 @@ use ergo_aeron::{AeronCError, AeronDriverContext, extensions::*};
 use std::sync::atomic::{AtomicU64, Ordering};
 pub static FLOW_MESSAGES: AtomicU64 = AtomicU64::new(0);
 
-/// Aeron's max policy with a status-message count.
 struct ObservedFlow;
 impl FlowControl for ObservedFlow {
     type Shared = ();

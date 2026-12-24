@@ -162,8 +162,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     assert!(live_received >= 1_000, "expected live traffic after the merge");
     println!("received {live_received} further messages live; replay-merge complete");
-
-    drop(subscription);
     Ok(())
 }
 

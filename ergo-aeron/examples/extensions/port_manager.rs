@@ -9,7 +9,6 @@ use std::{
 pub static PORT_REQUESTS: AtomicU64 = AtomicU64::new(0);
 pub static PORT_RELEASES: AtomicU64 = AtomicU64::new(0);
 
-/// Preserve explicit ports and let the kernel allocate wildcard ports.
 struct KernelPorts;
 impl PortManager for KernelPorts {
     fn get_managed_port(&mut self, _: ChannelRef<'_>, requested: SocketAddr) -> Result<u16, AeronCError> {

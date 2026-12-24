@@ -104,10 +104,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "expected both feeds through the MDS subscription, got {seen:?}"
     );
     println!("both destinations delivered through one subscription: {seen:?}");
-
-    drop(publication_a);
-    drop(publication_b);
-    drop(subscription);
-    drop(aeron);
     Ok(())
 }

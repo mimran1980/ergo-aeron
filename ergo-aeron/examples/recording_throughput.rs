@@ -116,7 +116,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert!(count >= 1, "expected at least our recording to be listed");
     assert_eq!(recording.recording_id(), 0, "first recording in a fresh archive");
     println!("({count} recording(s))");
-
-    drop(publication);
     Ok(())
 }

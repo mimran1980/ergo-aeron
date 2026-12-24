@@ -273,7 +273,6 @@ impl<const WAIT_NS: i64, const CAPACITY: usize> FlowControl for BoundedTaggedFlo
 }
 
 // Omit fc= in channel URIs so Aeron uses the installed supplier.
-
 pub fn configure(context: &AeronDriverContext) -> Result<(), AeronCError> {
     context.set_flow_control_group_tag(555)?;
     context.set_flow_control_group_min_size(1)?;

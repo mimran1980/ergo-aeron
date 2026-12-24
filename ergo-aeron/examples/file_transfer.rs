@@ -143,9 +143,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         FILE_SIZE,
         FILE_SIZE as f64 / (1024.0 * 1024.0) / elapsed.as_secs_f64()
     );
-
-    drop(publication);
-    drop(subscription);
-    drop(aeron);
     Ok(())
 }

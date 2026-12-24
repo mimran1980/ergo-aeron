@@ -45,10 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let request_channel = request_channel.clone();
         let aeron_dir = driver.dir().to_string();
         std::thread::spawn(move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            let ctx = AeronContext::new()?;
-            ctx.set_dir(&cformat!("{aeron_dir}"))?;
-            let aeron = Aeron::new(&ctx)?;
-            aeron.start()?;
+            let aeron = Aeron::connect_dir(&aeron_dir)?;
 
             // the image callback runs on the client conductor thread, so it only queues the new client
             let new_clients: Arc<Mutex<Vec<(i32, i64)>>> = Arc::default();

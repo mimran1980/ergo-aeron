@@ -32,7 +32,6 @@ struct ArchiveInstance {
     stopped: Arc<Mutex<Option<i64>>>,
     control_request_channel: String,
     _process: EmbeddedArchiveMediaDriverProcess,
-    _contexts: AeronContext,
 }
 
 fn start_archive(name: &str, first_port: u16) -> Result<ArchiveInstance, Box<dyn std::error::Error>> {
@@ -46,10 +45,7 @@ fn start_archive(name: &str, first_port: u16) -> Result<ArchiveInstance, Box<dyn
         &format!("aeron:udp?endpoint=localhost:{events_port}"),
     )?;
 
-    let aeron_context = AeronContext::new()?;
-    aeron_context.set_dir(&cformat!("{}", process.aeron_dir()))?;
-    let aeron = Aeron::new(&aeron_context)?;
-    aeron.start()?;
+    let aeron = Aeron::connect_dir(process.aeron_dir())?;
 
     // `archive.do_work()` passes the Archive's signals to this closure
     let stopped = Arc::new(Mutex::new(None));
@@ -68,7 +64,6 @@ fn start_archive(name: &str, first_port: u16) -> Result<ArchiveInstance, Box<dyn
         stopped,
         control_request_channel,
         _process: process,
-        _contexts: aeron_context,
     })
 }
 
