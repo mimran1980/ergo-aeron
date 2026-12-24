@@ -1,22 +1,12 @@
 //! The URI builder's settings with fixed values, as a real driver understands them.
+mod common;
+
+use common::{TIMEOUT, eventually};
 use ergo_aeron::bindings::{AERON_SPY_PREFIX, aeron_flow_control_tagged_options_t};
 use ergo_aeron::testing::{EmbeddedDriver, find_unused_udp_port};
 use ergo_aeron::*;
 use std::ffi::{c_char, c_int};
-use std::time::{Duration, Instant};
-
-const TIMEOUT: Duration = Duration::from_secs(10);
-
-fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        if let Some(value) = attempt() {
-            return value;
-        }
-        assert!(Instant::now() < deadline, "no result after {TIMEOUT:?}");
-        std::thread::yield_now();
-    }
-}
+use std::time::Duration;
 
 /// A new port each time, because the driver closes a dropped publication's socket a moment later.
 fn endpoint() -> String {

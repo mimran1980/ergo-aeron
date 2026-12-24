@@ -1,5 +1,8 @@
 //! Behaviour at the edges of the client API: range checks, poll limits, fragmentation,
 //! retained images, driver loss and teardown from conductor callbacks
+mod common;
+
+use common::{TIMEOUT, eventually};
 use ergo_aeron::bindings::aeron_controlled_fragment_handler_action_t as Action;
 use ergo_aeron::testing::EmbeddedDriver;
 use ergo_aeron::*;
@@ -7,8 +10,6 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `EmbeddedDriver` gives every launch its own directory, so tests can run in parallel
 fn driver() -> EmbeddedDriver {
@@ -25,18 +26,6 @@ fn client_for(driver: &EmbeddedDriver) -> Aeron {
     let client = Aeron::new(&context_for(driver)).unwrap();
     client.start().unwrap();
     client
-}
-
-/// Repeats `attempt` until it returns a value, and fails the test once `TIMEOUT` has passed
-fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
-    let started = Instant::now();
-    loop {
-        if let Some(value) = attempt() {
-            return value;
-        }
-        assert!(started.elapsed() < TIMEOUT, "no result after {TIMEOUT:?}");
-        std::thread::park_timeout(Duration::from_micros(200));
-    }
 }
 
 /// An IPC publication and a subscription on `stream_id` that sees it
@@ -554,9 +543,7 @@ fn a_read_only_sidecar_sees_a_live_driver() {
 /// the error must not name it. C reports this twice, and the first report has no code.
 #[test]
 fn a_late_invoker_client_names_its_own_timeout_and_not_the_drivers() -> Result<(), AeronCError> {
-    let directory = std::env::temp_dir().join(format!("ergo-aeron-late-invoker-{}", Aeron::nano_clock()));
     let driver = EmbeddedDriver::launch_with(|context| {
-        context.set_dir(&directory.to_string_lossy().into_c_string())?;
         context.set_timer_interval_ns(50_000_000)?;
         context.set_client_liveness_timeout_ns(300_000_000)?;
         Ok(())
@@ -581,9 +568,6 @@ fn a_late_invoker_client_names_its_own_timeout_and_not_the_drivers() -> Result<(
     Ok(())
 }
 
-/// Aeron 880a6afea7: a registration no driver answered fails once the conductor shuts down,
-/// instead of awaiting forever. In invoker mode the add registers at once and the client
-/// notices the lost driver only when the test runs its duty cycle, so nothing races
 #[test]
 fn a_driver_that_shut_down_has_no_heartbeat() -> Result<(), AeronCError> {
     let driver = driver();
@@ -595,6 +579,9 @@ fn a_driver_that_shut_down_has_no_heartbeat() -> Result<(), AeronCError> {
     Ok(())
 }
 
+/// Aeron 880a6afea7: a registration no driver answered fails once the conductor shuts down,
+/// instead of awaiting forever. In invoker mode the add registers at once and the client
+/// notices the lost driver only when the test runs its duty cycle, so nothing races
 #[test]
 fn an_add_the_lost_driver_never_answered_fails() -> Result<(), AeronCError> {
     let driver = driver();
