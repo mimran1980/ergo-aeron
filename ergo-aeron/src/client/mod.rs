@@ -2822,6 +2822,7 @@ mod tests {
         publisher.close()?;
 
         drop(aeron);
+        assert_eq!(error_handler.lock().error_count, 0, "the client reported an error");
         driver.stop_and_join().unwrap();
         Ok(())
     }
@@ -3760,6 +3761,7 @@ mod tests {
         driver: ergo_aeron::testing::EmbeddedDriver,
         error_handler: SharedHandler<TestErrorCount>,
     ) {
+        assert_eq!(error_handler.lock().error_count, 0, "the client reported an error");
         drop(driver); // stops + joins on Drop
     }
 
@@ -3794,11 +3796,12 @@ mod tests {
         drop(aeron);
 
         // The C client is still alive, so these reads touch valid memory
-        let _closed = unsafe { aeron_publication_is_closed(pub_ptr) };
-        let _connected = unsafe { aeron_subscription_is_connected(sub_ptr) };
-        let _counter_closed = unsafe { aeron_counter_is_closed(counter_ptr) };
-        let _excl_closed = unsafe { aeron_exclusive_publication_is_closed(excl_pub_ptr) };
-        let _channel = unsafe { aeron_publication_channel(pub_ptr) };
+        assert!(!unsafe { aeron_publication_is_closed(pub_ptr) });
+        assert!(!unsafe { aeron_subscription_is_closed(sub_ptr) });
+        assert!(!unsafe { aeron_counter_is_closed(counter_ptr) });
+        assert!(!unsafe { aeron_exclusive_publication_is_closed(excl_pub_ptr) });
+        let channel = unsafe { std::ffi::CStr::from_ptr(aeron_publication_channel(pub_ptr)) };
+        assert_eq!(channel, AERON_IPC_STREAM);
 
         // The last child to drop releases Rc<Aeron> and fires aeron_close().
         drop(publisher);
@@ -3935,10 +3938,10 @@ mod tests {
         assert!(!counter.get_inner().is_null());
         assert!(!exclusive_publisher.get_inner().is_null());
 
-        let _ = unsafe { aeron_publication_is_closed(pub_ptr) };
-        let _ = unsafe { aeron_subscription_is_connected(sub_ptr) };
-        let _ = unsafe { aeron_counter_is_closed(counter_ptr) };
-        let _ = unsafe { aeron_exclusive_publication_is_closed(excl_ptr) };
+        assert!(!unsafe { aeron_publication_is_closed(pub_ptr) });
+        assert!(!unsafe { aeron_subscription_is_closed(sub_ptr) });
+        assert!(!unsafe { aeron_counter_is_closed(counter_ptr) });
+        assert!(!unsafe { aeron_exclusive_publication_is_closed(excl_ptr) });
 
         drop(publisher);
         drop(subscription);
@@ -3981,7 +3984,7 @@ mod tests {
 
         assert!(publisher.close().is_ok());
         assert!(!subscription.get_inner().is_null());
-        let _ = unsafe { aeron_subscription_is_connected(subscription.get_inner()) };
+        assert!(!unsafe { aeron_subscription_is_closed(subscription.get_inner()) });
 
         let next_publisher = aeron
             .add_publication(AERON_IPC_STREAM, 1403, Duration::from_secs(5))
@@ -4316,7 +4319,14 @@ mod tests {
             sleep(Duration::from_millis(5));
         }
         assert!(sent, "publication must work after deferred client close");
-        assert!(exclusive.offer(payload).is_ok() || !exclusive.is_connected());
+        let start = Instant::now();
+        while exclusive.offer(payload).is_err() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "exclusive publication must work after deferred client close"
+            );
+            sleep(Duration::from_millis(5));
+        }
         let received = Arc::new(AtomicUsize::new(0));
         let received_copy = received.clone();
         let read_start = Instant::now();
@@ -5048,8 +5058,10 @@ mod tests {
                 alive_subs.iter().map(|_| Default::default()).collect();
             let mut removed_seen = std::collections::HashSet::new();
             let probe_deadline = Instant::now() + Duration::from_millis(300).min(timeout);
+            // End early only when every side received this probe: an older one that the removed
+            // subscription still had queued must not end the wait before this one can arrive
             while Instant::now() < probe_deadline
-                && (!alive_seen.iter().all(|s| s.contains(&msg)) || removed_seen.is_empty())
+                && !(removed_seen.contains(&msg) && alive_seen.iter().all(|s| s.contains(&msg)))
             {
                 let _ = offer(msg.as_bytes());
                 for (i, sub) in alive_subs.iter_mut().enumerate() {
@@ -5094,13 +5106,10 @@ mod tests {
         let dest_a = udp_endpoint_channel(port_a);
         let dest_b = udp_endpoint_channel(port_b);
 
-        // Removing a destination that was never added must not panic/hang. Aeron's C API
-        // doesn't track membership up front for this call.
-        let result = subscription.remove_destination(&dest_a, Duration::from_secs(2));
-        assert!(
-            result.is_ok() || result.is_err(),
-            "removing an unknown destination must resolve cleanly, got {result:?}"
-        );
+        // The driver does not check membership: removing a destination that was never added succeeds
+        subscription
+            .remove_destination(&dest_a, Duration::from_secs(2))
+            .expect("removing an unknown destination should succeed");
 
         subscription
             .add_destination(&dest_a, Duration::from_secs(5))
@@ -5164,7 +5173,8 @@ mod tests {
             let tag_b = format!("removal-probe-B-{attempt}");
             let mut probe_seen = std::collections::HashSet::new();
             let probe_deadline = Instant::now() + Duration::from_millis(300);
-            while Instant::now() < probe_deadline && !probe_seen.contains(&tag_b) {
+            // End early only when both probes arrived, so A gets the whole window to show up
+            while Instant::now() < probe_deadline && !(probe_seen.contains(&tag_a) && probe_seen.contains(&tag_b)) {
                 let _ = publisher_a.offer(tag_a.as_bytes());
                 let _ = publisher_b.offer(tag_b.as_bytes());
                 let _ = subscription.poll_fragments(
@@ -5184,12 +5194,9 @@ mod tests {
             );
         }
 
-        // Removing it again (already gone) must still complete.
-        let result = subscription.remove_destination(&dest_a, Duration::from_secs(2));
-        assert!(
-            result.is_ok() || result.is_err(),
-            "removing an already-removed destination must resolve cleanly, got {result:?}"
-        );
+        subscription
+            .remove_destination(&dest_a, Duration::from_secs(2))
+            .expect("removing an already removed destination should succeed");
 
         drop(publisher_a);
         drop(publisher_b);
@@ -5215,9 +5222,9 @@ mod tests {
         let dest_b = udp_endpoint_channel(port_b); // removed via remove_destination_by_id
         let dest_c = udp_endpoint_channel(port_c); // control: never removed
 
-        // Removing a destination that was never added must not panic/hang.
-        let result = publication.remove_destination(&dest_a, Duration::from_secs(2));
-        assert!(result.is_ok() || result.is_err());
+        publication
+            .remove_destination(&dest_a, Duration::from_secs(2))
+            .expect("removing an unknown destination should succeed");
 
         let mut sub_a = aeron
             .add_subscription(&dest_a, stream_id, Duration::from_secs(5))
@@ -5317,8 +5324,9 @@ mod tests {
         let dest_a = udp_endpoint_channel(port_a); // removed via remove_destination(uri)
         let dest_b = udp_endpoint_channel(port_b); // removed via remove_destination_by_id
 
-        let result = publication.remove_destination(&dest_a, Duration::from_secs(2));
-        assert!(result.is_ok() || result.is_err());
+        publication
+            .remove_destination(&dest_a, Duration::from_secs(2))
+            .expect("removing an unknown destination should succeed");
 
         let mut sub_a = aeron
             .add_subscription(&dest_a, stream_id, Duration::from_secs(5))
@@ -5898,21 +5906,23 @@ mod tests {
             )
             .unwrap();
 
-        let initial_count = Arc::strong_count(&local_avail.inner);
-        assert!(
-            initial_count >= 2,
-            "Handler should be held by at least avail_handler and local_avail"
-        );
+        // Held by avail_handler, local_avail, the subscription and the client. C can call the
+        // handler after the subscription drops, so the client's clone stays until the client drops
+        assert_eq!(Arc::strong_count(&local_avail.inner), 4);
 
         drop(sub);
-
-        let after_sub_drop = Arc::strong_count(&local_avail.inner);
-        assert!(
-            after_sub_drop >= 1,
-            "Handler must survive subscription drop - still tracked"
+        assert_eq!(
+            Arc::strong_count(&local_avail.inner),
+            3,
+            "the client must keep the handler after the subscription drops"
         );
 
         drop(aeron);
+        assert_eq!(
+            Arc::strong_count(&local_avail.inner),
+            2,
+            "the client must release the handler when it drops"
+        );
 
         teardown_aeron_after_uaf_test(driver, _error_handler);
     }
