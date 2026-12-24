@@ -233,7 +233,9 @@ mod tests {
         }
 
         let mut listed = Vec::new();
-        archive.list_recordings_fn(0, i32::MAX, |desc| listed.push((desc.stream_id(), desc.recording_id())))?;
+        let count =
+            archive.list_recordings_fn(0, i32::MAX, |desc| listed.push((desc.stream_id(), desc.recording_id())))?;
+        assert_eq!(count as usize, listed.len());
         listed.sort_unstable();
         assert_eq!(listed, recording_ids, "each stream should have its own recording");
         Ok(())
