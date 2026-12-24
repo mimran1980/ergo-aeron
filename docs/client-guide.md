@@ -424,7 +424,7 @@ A clean stop loses messages as well if the publisher is still sending. Stop in t
 
 ## Driver diagnostics
 
-To look at a running driver, use [`aeron-stat`](media-driver.md#read-driver-statistics) first. To read the same
+To look at a running driver, start with [Debug and monitor](debug-and-monitor.md). To read the same
 data from your own program:
 
 - `Aeron::is_driver_active(dir, timeout)` says whether a driver runs there. It needs no client, and never waits.

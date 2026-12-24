@@ -138,6 +138,7 @@ time with `header.reserved_value()`.
 - Subscribers get nothing after your claim until you finish it. On an `AeronPublication`, the driver can take the
   space back after 15 seconds. On an `AeronExclusivePublication` it never does, so the stream stands still until you
   finish the claim or the publication closes.
+- When the length of your message varies, compute it before you claim. [Send SBE messages](sbe.md) shows how.
 
 ## Receive
 

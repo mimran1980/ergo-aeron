@@ -146,12 +146,24 @@ next to nothing for it.
 | You want to | Read |
 | --- | --- |
 | Send and receive in a real program | [Send and receive](https://mimran1980.github.io/ergo-aeron/docs/client.html) |
+| Send SBE messages without a copy | [Send SBE messages](https://mimran1980.github.io/ergo-aeron/docs/sbe.html) |
 | Record a stream and replay it | [Archive](https://mimran1980.github.io/ergo-aeron/docs/archive.html) |
 | Run the media driver as its own program | [Media driver](https://mimran1980.github.io/ergo-aeron/docs/media-driver.html) |
+| Find out why messages do not arrive | [Debug and monitor](https://mimran1980.github.io/ergo-aeron/docs/debug-and-monitor.html) |
 | Look up a type or method | [API reference](https://mimran1980.github.io/ergo-aeron/api/) |
 | Move from rusteron | [Migration guide](https://mimran1980.github.io/ergo-aeron/docs/migrating_from_rusteron.html) |
 | Run an example program | [List of examples](https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/README.md) |
 | Report a problem or send a change | [Contributing](https://github.com/mimran1980/ergo-aeron/blob/main/CONTRIBUTING.md) |
+
+## Crates that work with ergo-aeron
+
+They have their own repository, [ergon](https://github.com/mimran1980/ergon), and need Rust 1.99 or later:
+
+| Crate | What it does | Read |
+| --- | --- | --- |
+| [ergo-sbe](https://crates.io/crates/ergo-sbe) | Turns an SBE schema into Rust types that read and write messages in place | [Book](https://mimran1980.github.io/ergon/sbe/getting-started.html), [API](https://docs.rs/ergo-sbe) |
+| [ergo-aeron-tools](https://crates.io/crates/ergo-aeron-tools) | Shows what a media driver and an Archive are doing, in a terminal or a script | [Book](https://mimran1980.github.io/ergon/ergo-aeron-tools/overview.html), [API](https://docs.rs/ergo-aeron-tools) |
+| [ergo-aeron-cluster](https://crates.io/crates/ergo-aeron-cluster) | A client of Aeron Cluster | [Book](https://mimran1980.github.io/ergon/cluster/overview.html), [API](https://docs.rs/ergo-aeron-cluster) |
 
 ## Go to production
 
@@ -168,7 +180,8 @@ next to nothing for it.
    with the `vendored` feature. On Linux, add
    [cross-language LTO](https://mimran1980.github.io/ergo-aeron/docs/cross-language-lto.html), which puts Aeron's C functions inside your Rust code.
 6. Watch the driver's counters (such as bytes sent), its errors and its losses with
-   [`aeron-stat`](https://mimran1980.github.io/ergo-aeron/docs/media-driver.html#read-driver-statistics).
+   [`aeron-stat`](https://mimran1980.github.io/ergo-aeron/docs/media-driver.html#read-driver-statistics), or with the
+   terminal view of [`ergo-aeron-tools`](https://mimran1980.github.io/ergo-aeron/docs/debug-and-monitor.html).
 
 ## Features
 

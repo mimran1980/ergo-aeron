@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- **The guide [Send SBE messages][send_sbe]** writes a message straight into Aeron's log.
+  - It uses `try_claim` with codecs from ergo-sbe, and decodes in the poll handler.
+  - Its code is a test in `samples/sbe`. ergo-aeron itself still needs only Rust 1.95.
+- **The guide [Debug and monitor][debug_and_monitor]** finds what goes wrong on a running system.
+  - It goes from the question, such as who holds a publisher back, to the command.
+  - `just monitor` opens the terminal view of `ergo-aeron-tools` in a checkout.
+
 ### Fixed
 
 - **A listing that the Archive refuses gives the Archive's error code,** such as `ActiveListing`.
@@ -97,6 +106,8 @@
   - `AeronCountersReader` names a counter ID that is out of range.
 - **The published crate's tests** compile and run with `cargo test --all-features`.
 
+[send_sbe]: https://mimran1980.github.io/ergo-aeron/docs/sbe.html
+[debug_and_monitor]: https://mimran1980.github.io/ergo-aeron/docs/debug-and-monitor.html
 [when_something_fails]: https://mimran1980.github.io/ergo-aeron/docs/failure-recovery.html
 [failure_recovery]: https://github.com/mimran1980/ergo-aeron/tree/main/ergo-aeron/examples/failure_recovery
 [non_blocking_recording]: https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/non_blocking_recording.rs
