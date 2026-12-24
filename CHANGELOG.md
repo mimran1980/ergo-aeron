@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- A listing that the Archive refuses now gives the Archive's error code, such as `ActiveListing`, also from a
+  descriptor poller's `poll`. Before, the code was `Unknown`, and only the message told what had happened.
+
 ## 0.1.1+aeron.1.54.4 - 2026-12-24
 
 ### Added

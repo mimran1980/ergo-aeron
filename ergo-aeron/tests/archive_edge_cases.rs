@@ -638,3 +638,36 @@ fn a_lost_archive_process_turns_requests_into_errors_within_the_message_timeout(
     assert!(archive.do_work().is_err());
     Ok(())
 }
+
+#[test]
+#[serial]
+fn a_refused_listing_reports_the_archive_error_code() {
+    let running = start_archive();
+    let archive = &running.archive;
+    // A listing whose reply nobody waits for, so the next one can reach the Archive during it
+    let list_and_leave = || {
+        let id = archive.next_correlation_id();
+        assert!(archive.proxy().list_recordings(id, 0, i32::MAX));
+    };
+    let error = eventually(|| {
+        list_and_leave();
+        archive.list_recordings_fn(0, i32::MAX, |_| {}).err()
+    });
+    assert_eq!(error.code, AeronArchiveErrorCode::ActiveListing, "{error}");
+
+    // The same on a poller, which a loop uses
+    let consumer = Handler::new(|_: &AeronArchiveRecordingDescriptor| {});
+    let mut poller = AeronArchiveRecordingDescriptorPoller::new(archive, 10, &consumer).unwrap();
+    let error = eventually(|| {
+        list_and_leave();
+        let id = archive.next_correlation_id();
+        poller.reset(id, i32::MAX, &consumer);
+        assert!(archive.proxy().list_recordings(id, 0, i32::MAX));
+        eventually(|| match poller.poll() {
+            Ok(_) => poller.is_dispatch_complete().then_some(None),
+            Err(error) => Some(Some(error)),
+        })
+    });
+    let code = error.native_code().map(AeronArchiveErrorCode::from_native_code);
+    assert_eq!(code, Some(AeronArchiveErrorCode::ActiveListing), "{error}");
+}

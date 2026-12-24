@@ -37,7 +37,8 @@ pub(crate) enum FnFact {
     /// error, so C's message would be that of an earlier failure
     FailsSilently,
     /// For a refused request its error code is the number in the Archive's answer, 0 to 16, which C
-    /// does not map to its codes from 200. The response poller still holds that answer
+    /// does not map to its codes from 200. A replay merge's response poller still holds that
+    /// answer. A listing has no other failure with a code in that range
     SetsAnswerNumber,
     /// It writes its output whenever it succeeds, so the wrapper need not zero it first. Other calls
     /// can succeed without an output, such as the lookup of a parameter that a URI does not have
@@ -283,6 +284,12 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
             Undocumented("`None` while the recording is running. `get_recording_position` then has its progress."),
         ],
     ),
+    // A listing's descriptor poller keeps the Archive's number as the error code
+    // (aeron_archive_recording_descriptor_poller.c and its subscription twin)
+    ("aeron_archive_list_recording", &[SetsAnswerNumber]),
+    ("aeron_archive_list_recording_subscriptions", &[SetsAnswerNumber]),
+    ("aeron_archive_list_recordings", &[SetsAnswerNumber]),
+    ("aeron_archive_list_recordings_for_uri", &[SetsAnswerNumber]),
     (
         "aeron_archive_persistent_subscription_*poll",
         &[Undocumented(

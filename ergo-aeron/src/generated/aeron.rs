@@ -34664,7 +34664,13 @@ impl AeronArchiveRecordingDescriptorPoller {
     #[inline]
     pub fn poll(&mut self) -> Result<i32, AeronCError> {
         let result = unsafe { aeron_archive_recording_descriptor_poller_poll(self.get_inner()) };
-        let outcome = AeronCError::check_status(result);
+        let outcome = AeronCError::check_status(result).map_err(|error| {
+            if unsafe { (*self.get_inner()).error_on_fragment } {
+                AeronArchiveError::from_answer_number().into()
+            } else {
+                error
+            }
+        });
         #[cfg(feature = "log-c-bindings")]
         log::info!(
             "{}() -> {result}",
@@ -35585,7 +35591,13 @@ impl AeronArchiveRecordingSubscriptionDescriptorPoller {
     #[inline]
     pub fn poll(&mut self) -> Result<i32, AeronCError> {
         let result = unsafe { aeron_archive_recording_subscription_descriptor_poller_poll(self.get_inner()) };
-        let outcome = AeronCError::check_status(result);
+        let outcome = AeronCError::check_status(result).map_err(|error| {
+            if unsafe { (*self.get_inner()).error_on_fragment } {
+                AeronArchiveError::from_answer_number().into()
+            } else {
+                error
+            }
+        });
         #[cfg(feature = "log-c-bindings")]
         log::info!(
             "{}() -> {result}",
@@ -37732,7 +37744,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
                     .unwrap_or_else(|| std::ptr::null_mut()),
             );
             let __outcome = if result < 0 {
-                Err(AeronArchiveError::from_code(result as i32))
+                Err(AeronArchiveError::from_answer_number())
             } else {
                 Ok(result)
             };
@@ -37803,7 +37815,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
             );
             resume_caught_panic();
             let __outcome = if result < 0 {
-                Err(AeronArchiveError::from_code(result as i32))
+                Err(AeronArchiveError::from_answer_number())
             } else {
                 Ok(result)
             };
@@ -37880,7 +37892,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
                     .unwrap_or_else(|| std::ptr::null_mut()),
             );
             let __outcome = if result < 0 {
-                Err(AeronArchiveError::from_code(result as i32))
+                Err(AeronArchiveError::from_answer_number())
             } else {
                 Ok(result)
             };
@@ -37955,7 +37967,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
             );
             resume_caught_panic();
             let __outcome = if result < 0 {
-                Err(AeronArchiveError::from_code(result as i32))
+                Err(AeronArchiveError::from_answer_number())
             } else {
                 Ok(result)
             };
@@ -38040,7 +38052,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
                     .unwrap_or_else(|| std::ptr::null_mut()),
             );
             let __outcome = if result < 0 {
-                Err(AeronArchiveError::from_code(result as i32))
+                Err(AeronArchiveError::from_answer_number())
             } else {
                 Ok(result)
             };
@@ -38123,7 +38135,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
             );
             resume_caught_panic();
             let __outcome = if result < 0 {
-                Err(AeronArchiveError::from_code(result as i32))
+                Err(AeronArchiveError::from_answer_number())
             } else {
                 Ok(result)
             };
@@ -38379,7 +38391,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
                     .unwrap_or_else(|| std::ptr::null_mut()),
             );
             let __outcome = if result < 0 {
-                Err(AeronArchiveError::from_code(result as i32))
+                Err(AeronArchiveError::from_answer_number())
             } else {
                 Ok(result)
             };
@@ -38469,7 +38481,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
             );
             resume_caught_panic();
             let __outcome = if result < 0 {
-                Err(AeronArchiveError::from_code(result as i32))
+                Err(AeronArchiveError::from_answer_number())
             } else {
                 Ok(result)
             };

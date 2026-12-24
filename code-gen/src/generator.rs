@@ -1464,6 +1464,9 @@ impl CWrapper {
         let error_type = self.error_type();
         let failure = method.failure();
         let error = match failure {
+            _ if method.has(FnFact::SetsAnswerNumber) && self.has(TypeFact::ArchiveRequests) => {
+                quote! { #error_type::from_answer_number() }
+            }
             _ if method.has(FnFact::SetsAnswerNumber) => quote! { self.answer_error(result as i32) },
             Failure::SetsError if self.has(TypeFact::ArchiveRequests) => {
                 quote! { #error_type::from_code(result as i32) }

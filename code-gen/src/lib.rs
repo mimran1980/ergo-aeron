@@ -227,11 +227,13 @@ const TRYBUILD_ARCHIVE_ERROR_STUB: &str = r#"
     #[derive(Debug, Clone)]
     pub struct AeronArchiveError { pub code: i32, pub message: std::borrow::Cow<'static, str> }
     impl AeronArchiveError { pub fn from_code(code: i32) -> Self { Self { code, message: "".into() } }
+        pub fn from_answer_number() -> Self { Self::from_code(-1) }
         pub fn with_message(code: i32, message: &'static str) -> Self { Self { code, message: message.into() } } }
     impl std::fmt::Display for AeronArchiveError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "archive error {}", self.code) }
     }
     impl std::error::Error for AeronArchiveError {}
+    impl From<AeronArchiveError> for AeronCError { fn from(error: AeronArchiveError) -> Self { Self::from_code(error.code) } }
     macro_rules! typed { ($($name:ident($raw:ty)),+) => { $(
         #[derive(Debug, Clone, Copy)]
         pub struct $name($raw);

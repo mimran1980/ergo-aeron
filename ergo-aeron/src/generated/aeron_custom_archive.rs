@@ -550,6 +550,19 @@ impl AeronArchiveError {
         }
     }
 
+    /// The error of a failed listing. When the Archive refused it, C keeps the Archive's own number,
+    /// 0 to 16, as the error code. [`AeronArchiveErrorCode::from_code`] maps that number and leaves
+    /// every other code, such as a timeout, as it is.
+    #[cold]
+    pub(crate) fn from_answer_number() -> Self {
+        // SAFETY: Aeron returns the calling thread's integer error code.
+        let number = unsafe { aeron_errcode() };
+        Self {
+            code: AeronArchiveErrorCode::from_code(number),
+            message: Aeron::errmsg_owned().into(),
+        }
+    }
+
     /// A Rust check rejected the call before C ran, so there is no native error to read.
     /// Generated Archive methods reach this through their `AeronCError` token substitution
     #[cold]

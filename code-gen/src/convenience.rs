@@ -657,7 +657,14 @@ fn descriptor_poller_methods(wrapper: &CWrapper) -> TokenStream {
             #[inline]
             pub fn poll(&mut self) -> Result<i32, AeronCError> {
                 let result = unsafe { #poll(self.get_inner()) };
-                let outcome = AeronCError::check_status(result);
+                let outcome = AeronCError::check_status(result).map_err(|error| {
+                    // SAFETY: the poller is live. C sets this when the answer itself failed.
+                    if unsafe { (*self.get_inner()).error_on_fragment } {
+                        AeronArchiveError::from_answer_number().into()
+                    } else {
+                        error
+                    }
+                });
                 #[cfg(feature = "log-c-bindings")]
                 log::info!("{}() -> {result}", stringify!(#poll));
                 resume_caught_panic();
