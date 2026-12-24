@@ -415,7 +415,7 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
     (
         "aeron_driver_context_set_dir",
         &[Undocumented(
-            "Give the driver a directory that holds nothing else. Each start of a driver deletes the directory with everything in it, unless another driver is running there.",
+            "Give the driver a directory that holds nothing else. Each start of a driver deletes the directory with everything in it, unless another driver is running there. With `aeron.dir.delete.on.start` it does not check for one.",
         )],
     ),
     // aeron_retransmit_handler.c allocates `max_resend` entries for a stream with several receivers
