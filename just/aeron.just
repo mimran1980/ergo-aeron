@@ -54,3 +54,28 @@ aeron-archive-tool dir action:
 [group('aeron')]
 aeron-stat dir=env('AERON_DIR', 'target/aeron'):
   cargo run -p ergo-aeron-driver --bin aeron-stat -- {{quote(dir)}}
+
+# It only reads, and `--safe` refuses the rest. Without DIR it looks where a client does: AERON_DIR, or else Aeron's default.
+
+# Open the terminal view of ergo-aeron-tools on the media driver in DIR
+[group('aeron')]
+monitor dir='':
+  #!/usr/bin/env bash
+  set -euo pipefail
+  dir={{quote(dir)}}
+  if ! command -v ergo-aeron-tools >/dev/null; then
+    echo "ergo-aeron-tools is not installed. To compile it and put it in Cargo's bin directory, run" >&2
+    echo "    just install-monitor" >&2
+    echo "It runs this, which needs Rust 1.99 or later:" >&2
+    echo "    cargo install --locked ergo-aeron-tools" >&2
+    echo "To download it instead: https://github.com/mimran1980/ergon/releases" >&2
+    exit 1
+  fi
+  exec ergo-aeron-tools --safe ${dir:+--aeron-dir "$dir"}
+
+# Outside this checkout, whose rust-toolchain.toml pins an older Rust. Unset, so that it links the prebuilt Aeron.
+
+# Install ergo-aeron-tools with your default Rust, for `just monitor`
+[group('aeron')]
+install-monitor:
+  cd "$HOME" && env -u ERGO_AERON_SYS_FROM_SOURCE cargo install --locked ergo-aeron-tools
