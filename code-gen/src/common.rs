@@ -5,17 +5,11 @@
 // The generator has no native library. Its lib.rs supplies the status conversion
 // for resource tests. Wrapper code for every component belongs in `aeron_custom.rs`,
 // archive-only code in `aeron_custom_archive.rs`.
-//
 
 use crate::AeronErrorType::Unknown;
 #[cfg(feature = "backtrace")]
 use std::backtrace::Backtrace;
 use std::fmt::Formatter;
-// unused here, but the generated code that includes this file uses it
-#[allow(unused_imports)]
-use std::mem::MaybeUninit;
-#[allow(unused_imports)]
-use std::ops::DerefMut;
 use std::time::Duration;
 
 /// Shared ownership of a native resource. Cloning a handle never copies the C object.
@@ -663,7 +657,6 @@ impl<Owner: Clone, T> Clone for OwnedWithReference<Owner, T> {
 // `CResource` handles, such as contexts, pay one Acquire load per `get()`, a
 // plain load on x86-64 and `ldapur` on aarch64
 // The mutexes and flags only run on client creation, close and dependency changes
-#[allow(dead_code)]
 #[doc(hidden)]
 pub struct ManagedCResource<T: NativeResource> {
     resource: std::sync::atomic::AtomicPtr<T>,
@@ -956,7 +949,6 @@ impl<T: NativeResource> ManagedCResource<T> {
 }
 
 /// Lets another client use the context if native initialization fails.
-#[allow(dead_code)]
 pub(crate) struct ContextReservation<'a, T: NativeResource> {
     owner: &'a ManagedCResource<T>,
     committed: bool,

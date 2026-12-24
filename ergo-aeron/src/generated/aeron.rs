@@ -6,10 +6,6 @@ use crate::AeronErrorType::Unknown;
 #[cfg(feature = "backtrace")]
 use std::backtrace::Backtrace;
 use std::fmt::Formatter;
-#[allow(unused_imports)]
-use std::mem::MaybeUninit;
-#[allow(unused_imports)]
-use std::ops::DerefMut;
 use std::time::Duration;
 #[doc = " Shared ownership of a native resource. Cloning a handle never copies the C object."]
 pub type ResourceRef<T> = std::sync::Arc<T>;
@@ -602,7 +598,6 @@ impl<Owner: Clone, T> Clone for OwnedWithReference<Owner, T> {
 #[doc = ""]
 #[doc = " The closure calls the C close function, such as `aeron_close`. Reference-counted"]
 #[doc = " dependencies keep parent resources open until their children drop."]
-#[allow(dead_code)]
 #[doc(hidden)]
 pub struct ManagedCResource<T: NativeResource> {
     resource: std::sync::atomic::AtomicPtr<T>,
@@ -865,7 +860,6 @@ impl<T: NativeResource> ManagedCResource<T> {
     }
 }
 #[doc = " Lets another client use the context if native initialization fails."]
-#[allow(dead_code)]
 pub(crate) struct ContextReservation<'a, T: NativeResource> {
     owner: &'a ManagedCResource<T>,
     committed: bool,

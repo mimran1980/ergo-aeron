@@ -373,7 +373,6 @@ fn optional_pair(arguments: &[Arg]) -> Option<(&Arg, &Arg)> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn classify_arg(
     arg: &Arg,
     own_type_name: &str,
@@ -554,7 +553,6 @@ pub(crate) fn prefix_limit(fn_name: &str, arg_name: &str) -> Option<usize> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn classify_handler_arg(
     arg: &Arg,
     handler_client: &[Arg],

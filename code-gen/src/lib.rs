@@ -1,10 +1,4 @@
-#![allow(improper_ctypes_definitions)]
-#![allow(non_upper_case_globals)]
-#![allow(non_camel_case_types)]
-#![allow(non_snake_case)]
 #![allow(clippy::all)]
-#![allow(unused_unsafe)]
-#![allow(unused_variables)]
 #![doc = include_str!("../README.md")]
 
 mod arg_classifier;
@@ -39,7 +33,6 @@ impl AeronCError {
 }
 
 /// Stands in for a client in resource tests: whether it has closed.
-#[allow(dead_code)]
 struct TestClient(bool);
 
 impl<T: NativeResource> ManagedCResource<T> {

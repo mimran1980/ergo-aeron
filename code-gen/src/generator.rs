@@ -1,11 +1,9 @@
 use crate::c_facts::{Failure, FnFact, Need, TypeFact, can_be_null, family, type_has};
-use crate::get_possible_wrappers;
-#[allow(unused_imports)]
-use crate::snake_to_pascal_case;
 use crate::thread_safety::{
     handle_has_stable_pointer, handle_is_archive_context, handle_is_consumed_by_poll, handle_is_send_only,
     handle_is_shared, handle_is_single_owner, owner_is_shared,
 };
+use crate::{get_possible_wrappers, snake_to_pascal_case};
 use itertools::Itertools;
 use proc_macro2::{Ident, TokenStream};
 use quote::{ToTokens, format_ident, quote};
@@ -2968,16 +2966,13 @@ impl CWrapper {
             })
             .collect_vec();
 
-        let class_name = format_ident!("{}", self.class_name);
         let no_constructor = constructors.iter().all(TokenStream::is_empty);
         if no_constructor && handle_has_stable_pointer(&self.type_name) {
             return constructors;
         }
         if no_constructor {
-            let type_name = format_ident!("{}", self.type_name);
             let zeroed_impl = self.zeroed_constructors(wrappers, false);
             if self.has_default_method() {
-                let type_name = format_ident!("{}", self.type_name);
                 let new_args: Vec<TokenStream> = self
                     .fields
                     .iter()
@@ -3076,7 +3071,7 @@ impl CWrapper {
                     #constructor_safety_docs
                     pub #constructor_unsafety fn new #where_clause(#(#new_args),*) -> Result<Self, AeronCError> {
                         #(#keep_before)*
-                        let value = #type_name { #(#init_args),* };
+                        let value = #native_type { #(#init_args),* };
                         let result = Self {
                             inner: CResource::owned_value(value).into(),
                         };

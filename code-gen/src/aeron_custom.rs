@@ -596,7 +596,6 @@ impl<F: AeronErrorHandlerCallback> ClientErrorHandler<F> {
 /// The error handler to be called when an error occurs.
 ///
 /// Shared client error recorder retained by the context.
-#[allow(dead_code)]
 unsafe extern "C" fn aeron_error_handler_t_callback_shared<F: AeronErrorHandlerCallback>(
     clientd: *mut std::ffi::c_void,
     errcode: std::ffi::c_int,

@@ -768,7 +768,6 @@ impl<'a> AeronArchiveReplayMerge<ReplayMergeStorage<'a>> {
 
     /// [`Self::new`] with the clock reading and timeout that Aeron takes, in milliseconds.
     #[doc(alias = "aeron_archive_replay_merge_init")]
-    #[allow(clippy::too_many_arguments)]
     pub fn new_at(
         subscription: &'a mut AeronSubscription,
         archive: AeronArchive,
