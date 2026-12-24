@@ -931,13 +931,29 @@ fn controlled_closure_assembler_abort_and_panic_redeliver() {
 #[test]
 #[cfg(debug_assertions)]
 fn null_clientd_is_logged_instead_of_aborting() {
-    // A panic that escapes an `extern "C"` trampoline aborts the whole process
-    // SAFETY: the trampoline checks `clientd` before reading it
-    unsafe {
-        aeron_error_handler_t_callback::<AeronErrorHandlerLogger, LocalCallback>(
-            std::ptr::null_mut(),
-            1,
-            c"null clientd".as_ptr(),
-        )
-    };
+    // The log goes to stderr, so a child process runs the callback and this one reads what it wrote
+    if std::env::var_os("ERGO_AERON_TEST_NULL_CLIENTD").is_some() {
+        // A panic that escapes an `extern "C"` trampoline aborts the whole process
+        // SAFETY: the trampoline checks `clientd` before reading it
+        unsafe {
+            aeron_error_handler_t_callback::<AeronErrorHandlerLogger, LocalCallback>(
+                std::ptr::null_mut(),
+                1,
+                c"null clientd".as_ptr(),
+            )
+        };
+        return;
+    }
+    let (_crate, module) = module_path!().split_once("::").unwrap();
+    let test = format!("{module}::null_clientd_is_logged_instead_of_aborting");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([&test, "--exact", "--nocapture"])
+        .env("ERGO_AERON_TEST_NULL_CLIENTD", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    assert!(child.status.success(), "{}: {stderr}", child.status);
+    let logged =
+        "aeron_error_handler_t_callback panicked inside an Aeron callback, continuing: closure should not be null";
+    assert!(stderr.contains(logged), "{stderr}");
 }
