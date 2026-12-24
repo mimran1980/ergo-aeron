@@ -37,7 +37,6 @@ struct Harness {
     publisher: AeronPublication,
     subscription: AeronSubscription,
     _aeron: Aeron,
-    _ctx: AeronContext,
     // last, so the client closes before the driver stops
     _driver: EmbeddedDriver,
 }
@@ -54,24 +53,13 @@ fn harness() -> Harness {
         Ok(())
     })
     .unwrap();
-    let ctx = AeronContext::new().unwrap();
-    ctx.set_dir(&driver.dir().into_c_string()).unwrap();
-    let aeron = Aeron::new(&ctx).unwrap();
-    aeron.start().unwrap();
+    let aeron = Aeron::connect_dir(driver.dir()).unwrap();
 
-    let publisher = aeron
-        .async_add_publication(CHANNEL, STREAM_ID)
-        .unwrap()
-        .poll_blocking(Duration::from_secs(5))
-        .unwrap();
-    let subscription = aeron
-        .async_add_subscription(CHANNEL, STREAM_ID)
-        .unwrap()
-        .poll_blocking(Duration::from_secs(5))
-        .unwrap();
+    let publisher = aeron.add_publication(CHANNEL, STREAM_ID, TIMEOUT).unwrap();
+    let subscription = aeron.add_subscription(CHANNEL, STREAM_ID, TIMEOUT).unwrap();
 
     // Wait until the publication sees the subscriber image.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + TIMEOUT;
     while !publisher.is_connected() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -81,7 +69,6 @@ fn harness() -> Harness {
         publisher,
         subscription,
         _aeron: aeron,
-        _ctx: ctx,
         _driver: driver,
     }
 }
@@ -118,7 +105,7 @@ fn timed(
         }
         elapsed += start.elapsed();
         let mut received = 0;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + TIMEOUT;
         while received < batch {
             received += subscription
                 .poll_fragments(
