@@ -7,19 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 fn driver() -> EmbeddedDriver {
-    // Parallel tests can read the same nano clock value, so the counter keeps directories apart
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    EmbeddedDriver::launch_with(move |context| {
-        let directory = std::env::temp_dir().join(format!(
-            "ergo-aeron-lifecycle-{}-{}-{id}",
-            std::process::id(),
-            Aeron::nano_clock()
-        ));
-        context.set_dir(&directory.to_string_lossy().into_c_string())?;
-        Ok(())
-    })
-    .unwrap()
+    EmbeddedDriver::launch().unwrap()
 }
 
 #[test]

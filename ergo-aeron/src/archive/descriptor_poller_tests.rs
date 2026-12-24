@@ -8,14 +8,7 @@ macro_rules! descriptor_poller_contract {
     ($test:ident, $wrapper:ident, $native:ident, $create:ident, $close:ident, $descriptor:ident) => {
         #[test]
         fn $test() {
-            let directory =
-                std::env::temp_dir().join(format!("ergo-aeron-{}-{}", stringify!($test), std::process::id()));
-            let driver = EmbeddedDriver::launch_with(|context| {
-                context
-                    .set_dir(&directory.to_string_lossy().into_c_string())
-                    .map(|_| ())
-            })
-            .unwrap();
+            let driver = EmbeddedDriver::launch().unwrap();
             let client = Aeron::connect_dir(driver.dir()).unwrap();
             let subscription = client
                 .add_subscription(c"aeron:ipc", 87220, Duration::from_secs(5))

@@ -7,20 +7,7 @@ use std::time::{Duration, Instant};
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn driver() -> EmbeddedDriver {
-    // Tests run in parallel, so each driver gets its own directory
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let directory = std::env::temp_dir().join(format!(
-        "ergo-aeron-api-surface-{}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        Aeron::nano_clock()
-    ));
-    EmbeddedDriver::launch_with(|context| {
-        context
-            .set_dir(&directory.to_string_lossy().into_c_string())
-            .map(|_| ())
-    })
-    .unwrap()
+    EmbeddedDriver::launch().unwrap()
 }
 
 /// Waits until `ready`, failing the test after [`TIMEOUT`]
@@ -356,15 +343,12 @@ fn resolved_endpoint_is_none_until_the_socket_is_bound() {
     let udp = client
         .add_subscription(c"aeron:udp?endpoint=127.0.0.1:0", 9103, TIMEOUT)
         .unwrap();
-    let deadline = Instant::now() + TIMEOUT;
-    let endpoint = loop {
-        if let Some(endpoint) = udp.resolved_endpoint_owned().unwrap() {
-            break endpoint;
-        }
-        assert!(Instant::now() < deadline, "the endpoint never resolved");
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    let address: std::net::SocketAddr = endpoint.parse().unwrap();
+    let mut endpoint = None;
+    wait_for("the endpoint did not resolve", || {
+        endpoint = udp.resolved_endpoint_owned().unwrap();
+        endpoint.is_some()
+    });
+    let address: std::net::SocketAddr = endpoint.unwrap().parse().unwrap();
     assert_eq!(address.ip(), std::net::Ipv4Addr::LOCALHOST);
     assert_ne!(address.port(), 0);
 }
@@ -490,14 +474,12 @@ fn resolved_channel_grows_past_its_first_buffer() {
     let udp = client
         .add_subscription(&channel.into_c_string(), 9104, TIMEOUT)
         .unwrap();
-    let deadline = Instant::now() + TIMEOUT;
-    let resolved = loop {
-        if let Some(resolved) = udp.resolved_channel_owned().unwrap() {
-            break resolved;
-        }
-        assert!(Instant::now() < deadline, "the port never resolved");
-        std::thread::sleep(Duration::from_millis(5));
-    };
+    let mut resolved = None;
+    wait_for("the port did not resolve", || {
+        resolved = udp.resolved_channel_owned().unwrap();
+        resolved.is_some()
+    });
+    let resolved = resolved.unwrap();
     assert!(resolved.len() > 600, "cut at {} bytes", resolved.len());
     assert!(resolved.ends_with(&alias), "{resolved}");
     assert!(
