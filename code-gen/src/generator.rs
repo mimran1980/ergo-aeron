@@ -1270,7 +1270,6 @@ impl CWrapper {
             .ok()
     }
 
-    /// Generate logging expressions for method arguments
     fn generate_arg_logging(arguments: &[Arg], arg_names: &[TokenStream]) -> TokenStream {
         let mut arg_names_idx = 0;
         let mut arg_names_for_logging = vec![];
@@ -1407,7 +1406,6 @@ impl CWrapper {
         }
     }
 
-    /// Generate methods for the struct
     fn generate_methods(
         &self,
         wrappers: &BTreeMap<String, CWrapper>,
@@ -2318,7 +2316,6 @@ impl CWrapper {
         });
     }
 
-    /// Generate the fields / getters
     fn generate_fields(
         &self,
         cwrappers: &BTreeMap<String, CWrapper>,
@@ -2603,7 +2600,6 @@ impl CWrapper {
         }
     }
 
-    /// Generate the constructor for the struct
     fn generate_constructor(&self, wrappers: &BTreeMap<String, CWrapper>) -> Vec<TokenStream> {
         let native_type = format_ident!("{}", self.type_name);
         let methods = self

@@ -1977,8 +1977,6 @@ impl Aeron {
 
     /// Return the current aeron error message for calling thread.
     ///
-    /// # Return
-    /// aeron error message for calling thread.
     /// Copies native text into a String. Nonempty text allocates.
     // The message can name a path, which Windows does not write as UTF-8
     #[doc(alias = "aeron_errmsg")]
