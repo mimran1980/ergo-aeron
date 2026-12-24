@@ -46,7 +46,7 @@ The steps and who runs them are in [RELEASING.md](../RELEASING.md).
 
 | Script | What it does |
 | --- | --- |
-| `check-rules.py` | Fails on mistakes that must not come back: an example or page that blocks the loop of a service, a check that only catches misuse, a C name in the generator, a download without a pinned version, a fact that the docs lost. `just check-scripts` and `just check-docs-kept` run it. |
+| `check-rules.py` | Fails on mistakes that must not come back: an example or page that blocks the loop of a service, a check that only catches misuse, a C name in the generator, a download without a pinned version, a fact that the docs lost, a long changelog entry. `just check-scripts` and `just check-docs-kept` run it. |
 | `docs-dropped.txt` | The facts that the docs dropped on purpose, with the reason. `check-rules.py docs` reads it. |
 | `instructions/` | Counts the instructions of the hot calls next to those of Aeron's C API. `just check-instructions` runs it. |
 | `lto-probe/` | The program in which `just test-lto` looks for inlined C calls. |

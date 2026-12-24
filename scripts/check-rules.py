@@ -6,6 +6,7 @@ Usage: check-rules.py guards            no new state that catches a caller's mis
        check-rules.py ci                CI and the Docker images fetch only what is pinned
        check-rules.py blocking          no example or page shows a service how to block its loop
        check-rules.py docs [BASE]       a change drops no fact from the docs (default BASE: origin/main)
+       check-rules.py changelog         the changelog stays easy to read: short lines, short nested bullets
 Every command takes --root DIR to check another checkout.
 """
 import argparse
@@ -276,13 +277,27 @@ def docs(root, base):
             for fact in sorted(before - now - agreed)]
 
 
+def changelog(root):
+    problems, bullet = [], 0
+    for number, line in enumerate((root / "CHANGELOG.md").read_text().splitlines(), 1):
+        if re.match(r"\[[^\]]+\]: ", line):  # the address of a link
+            continue
+        if len(line) > 100:
+            problems.append(f"CHANGELOG.md:{number}: over 100 characters. Say it shorter")
+        # A bullet starts with "-". Its other lines are indented
+        bullet = 1 if re.match(r"\s*- ", line) else bullet + 1 if bullet and line.startswith(" ") else 0
+        if bullet == 3:
+            problems.append(f"CHANGELOG.md:{number}: a bullet of three lines. Split it into nested bullets")
+    return problems
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("rule", choices=["guards", "names", "ci", "blocking", "docs"])
+    parser.add_argument("rule", choices=["guards", "names", "ci", "blocking", "docs", "changelog"])
     parser.add_argument("base", nargs="?", default="origin/main")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = parser.parse_args()
-    rules = {"guards": guards, "names": names, "ci": ci, "blocking": blocking}
+    rules = {"guards": guards, "names": names, "ci": ci, "blocking": blocking, "changelog": changelog}
     problems = docs(args.root, args.base) if args.rule == "docs" else rules[args.rule](args.root)
     for problem in problems:
         print(problem, file=sys.stderr)

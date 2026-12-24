@@ -192,6 +192,11 @@ pub fn wait_for_recording(archive: &AeronArchive) {}
         self.rules("blocking", {example: "", page: "```rust\nloop {\n    adding.poll_blocking(T)?;\n}\n```\n"}, "docs/new.md:3")
         self.rules("blocking", {page: "Call `wait_for_recording`.\n"}, "docs/new.md:1")
 
+    def test_changelog_rule(self):
+        for text, bad in [("- One\n  - Two\n    goes on\n\n[a]: https://" + "x" * 100, None), ("- " + "x" * 100, "over 100"),
+                          ("- One\n  goes on\n  and on", "three lines")]:
+            self.rules("changelog", {"CHANGELOG.md": text}, bad)
+
     def test_docs_rule(self):
         def git(*args):
             subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@localhost", *args], check=True,
