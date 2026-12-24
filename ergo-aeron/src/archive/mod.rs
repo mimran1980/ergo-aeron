@@ -1474,83 +1474,77 @@ mod tests {
         let (driver, root) = start_archive_driver()?;
         let (ready_archive, aeron) = driver.archive_connect()?;
 
-        for use_helper in [true, false] {
-            let context = driver.archive_context(&aeron)?;
-            let old_calls = Arc::new(AtomicUsize::new(0));
-            let new_calls = Arc::new(AtomicUsize::new(0));
-            let old_lifetime = Arc::downgrade(&old_calls);
-            let new_lifetime = Arc::downgrade(&new_calls);
+        let context = driver.archive_context(&aeron)?;
+        let old_calls = Arc::new(AtomicUsize::new(0));
+        let new_calls = Arc::new(AtomicUsize::new(0));
+        let old_lifetime = Arc::downgrade(&old_calls);
+        let new_lifetime = Arc::downgrade(&new_calls);
 
-            let old_capture = old_calls.clone();
-            // Ignore the returned Handler. The context must retain the closure itself.
-            context.set_error_handler(Some(move |_, _: &str| {
-                old_capture.fetch_add(1, Ordering::SeqCst);
-            }))?;
+        let old_capture = old_calls.clone();
+        // Ignore the returned Handler. The context must retain the closure itself.
+        context.set_error_handler(Some(move |_, _: &str| {
+            old_capture.fetch_add(1, Ordering::SeqCst);
+        }))?;
 
-            // C copies the context and its old callback pointer here, before polling.
-            let connecting = if use_helper {
-                context.async_connect()?
-            } else {
-                context.async_connect()?
-            };
-            let unused = Arc::new(());
-            let unused_lifetime = Arc::downgrade(&unused);
-            context.set_error_handler(Some(move |_, _: &str| {
-                std::hint::black_box(&unused);
-            }))?;
-            let new_capture = new_calls.clone();
-            context.set_error_handler(Some(move |_, _: &str| {
-                new_capture.fetch_add(1, Ordering::SeqCst);
-            }))?;
+        // C copies the context and its old callback pointer here, before polling.
+        let connecting = context.async_connect()?;
+        let unused = Arc::new(());
+        let unused_lifetime = Arc::downgrade(&unused);
+        context.set_error_handler(Some(move |_, _: &str| {
+            std::hint::black_box(&unused);
+        }))?;
+        let new_capture = new_calls.clone();
+        context.set_error_handler(Some(move |_, _: &str| {
+            new_capture.fetch_add(1, Ordering::SeqCst);
+        }))?;
 
-            assert!(unused_lifetime.upgrade().is_none());
-            let archive = connecting.poll_blocking(valgrind_timeout(5))?;
-            let borrowed = archive.get_archive_context();
-            let same_borrow = borrowed.as_ref();
-            assert_eq!(borrowed.get_inner(), same_borrow.get_inner());
-            let retained = archive.retain_archive_context()?;
-            let retained_clone = retained.clone();
-            assert_eq!(borrowed.get_inner(), retained.as_ref().get_inner());
-            assert_eq!(retained.as_ref().get_inner(), retained_clone.as_ref().get_inner());
-            drop(same_borrow);
-            drop(borrowed);
-            assert!(archive.get_archive_id() > 0);
-            assert_eq!(old_calls.load(Ordering::SeqCst), 0);
-            assert_eq!(new_calls.load(Ordering::SeqCst), 0);
+        assert!(unused_lifetime.upgrade().is_none());
+        let archive = connecting.poll_blocking(valgrind_timeout(5))?;
+        let borrowed = archive.get_archive_context();
+        let same_borrow = borrowed.as_ref();
+        assert_eq!(borrowed.get_inner(), same_borrow.get_inner());
+        let retained = archive.retain_archive_context()?;
+        let retained_clone = retained.clone();
+        assert_eq!(borrowed.get_inner(), retained.as_ref().get_inner());
+        assert_eq!(retained.as_ref().get_inner(), retained_clone.as_ref().get_inner());
+        drop(same_borrow);
+        drop(borrowed);
+        assert!(archive.get_archive_id() > 0);
+        assert_eq!(old_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(new_calls.load(Ordering::SeqCst), 0);
 
-            // Invoke directly to check which callback each context stored.
-            use super::replaceable_error_handler_tests::run_error_handler;
-            run_error_handler(&*archive.get_archive_context());
-            assert_eq!(old_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(new_calls.load(Ordering::SeqCst), 0);
-            run_error_handler(&context);
-            assert_eq!(old_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(new_calls.load(Ordering::SeqCst), 1);
+        // Invoke directly to check which callback each context stored.
+        use super::replaceable_error_handler_tests::run_error_handler;
+        run_error_handler(&*archive.get_archive_context());
+        assert_eq!(old_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(new_calls.load(Ordering::SeqCst), 0);
+        run_error_handler(&context);
+        assert_eq!(old_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(new_calls.load(Ordering::SeqCst), 1);
 
-            drop(old_calls);
-            drop(new_calls);
-            assert!(old_lifetime.upgrade().is_some());
-            archive.close()?;
-            // The retained context keeps the archive's native allocation and
-            // callback snapshot alive after the original archive is closed.
-            assert!(old_lifetime.upgrade().is_some());
-            run_error_handler(&*retained.as_ref());
-            assert_eq!(old_lifetime.upgrade().unwrap().load(Ordering::SeqCst), 2);
-            drop(retained);
-            assert!(old_lifetime.upgrade().is_some());
-            assert_eq!(
-                retained_clone.as_ref().get_control_request_stream_id(),
-                context.get_control_request_stream_id()
-            );
-            drop(retained_clone);
-            assert!(old_lifetime.upgrade().is_none());
-            drop(connecting);
-            // Keeping the original context alive must not keep the old snapshot alive.
-            assert!(old_lifetime.upgrade().is_none());
-            assert!(new_lifetime.upgrade().is_some());
-            drop(context);
-            assert!(new_lifetime.upgrade().is_none());
-        }
+        drop(old_calls);
+        drop(new_calls);
+        assert!(old_lifetime.upgrade().is_some());
+        archive.close()?;
+        // The retained context keeps the archive's native allocation and
+        // callback snapshot alive after the original archive is closed.
+        assert!(old_lifetime.upgrade().is_some());
+        run_error_handler(&*retained.as_ref());
+        assert_eq!(old_lifetime.upgrade().unwrap().load(Ordering::SeqCst), 2);
+        drop(retained);
+        assert!(old_lifetime.upgrade().is_some());
+        assert_eq!(
+            retained_clone.as_ref().get_control_request_stream_id(),
+            context.get_control_request_stream_id()
+        );
+        drop(retained_clone);
+        assert!(old_lifetime.upgrade().is_none());
+        drop(connecting);
+        // Keeping the original context alive must not keep the old snapshot alive.
+        assert!(old_lifetime.upgrade().is_none());
+        assert!(new_lifetime.upgrade().is_some());
+        drop(context);
+        assert!(new_lifetime.upgrade().is_none());
         drop(ready_archive);
         drop(aeron);
         drop(driver);
@@ -3528,18 +3522,13 @@ mod tests {
             // `aeron_archive_async_connect_delete`, whether or not it was polled; nothing
             // listens on the request port, so it stays pending. With a clone kept, `close`
             // leaves the connect to that clone, which frees it on drop.
-            for (use_helper, explicit_close, poll_first, keep_clone) in [
-                (true, false, false, false),
-                (false, false, false, false),
-                (true, true, false, false),
-                (true, false, true, false),
-                (true, true, true, true),
+            for (explicit_close, poll_first, keep_clone) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (true, true, true),
             ] {
-                let connect = if use_helper {
-                    context.async_connect()?
-                } else {
-                    context.async_connect()?
-                };
+                let connect = context.async_connect()?;
                 let start = Instant::now();
                 while receivers() == 0 {
                     assert!(start.elapsed() < valgrind_timeout(60), "the subscription never arrived");
