@@ -30,6 +30,7 @@ cargo install --locked ergo-aeron-tools
 | What do I attach to a bug report? | `ergo-aeron-tools snapshot > driver.json` |
 
 Each command prints a table on a terminal and JSON in a pipe. `--format table` or `--format json` chooses.
+`snapshot` always prints JSON.
 
 The output on this page comes from a driver with three clients, `gateway`, `strategy` and `logger`. The names come from
 `context.set_client_name(c"gateway")?`, which you call before you create the client. Name yours, because otherwise you
@@ -51,15 +52,16 @@ WARN
 | --- | --- | --- |
 | `OK` | 0 | Nothing to report |
 | `WARN` | 0 | The driver runs. Read the reasons |
-| `ALARM` | 1 | The driver has gone, or a counter that should stand still, such as errors, rose just now |
-| None | 2 | No driver has used this directory, or you may not read it |
+| `ALARM` | 1 | The driver has gone or has shown no sign of life for its timeout, 10 seconds by default. Or a counter that should stand still, such as errors, rose just now |
+| None | 2 | There is nothing to read: the wrong directory, no permission, or a driver that deleted its directory when it stopped |
 
 After a crash, the driver still looks alive for up to 10 seconds, by default. [When something fails](failure-recovery.md)
 says what your program does then.
 
 ## Find the reader that holds a publisher back
 
-`offer` returns `BackPressured` when a reader is too far behind. `streams` names that reader. This leaves out some columns:
+`offer` returns `BackPressured` when a reader is too far behind. For IPC, `streams` names that reader. This leaves out some
+columns:
 
 ```text
 $ ergo-aeron-tools streams
@@ -72,15 +74,17 @@ stream  pub pos  pub limit  subscribers (id@pos)  slowest  behind  headroom %  w
 - **`headroom %` is 0 on stream 1002,** so its publisher is held back. It has reached `pub limit`.
 - **`slowest` is subscriber 6,** which is still at position 0. The readers are in the same order as the subscribers, so 6
   is `logger`. It never polls.
-- **A stream that is not in the list** has no publisher and receives nothing here. Compare the channel and the stream ID on
-  both sides.
+- **For UDP, the slow reader can be on another host.** If `snd pos` has reached `snd limit` on the publisher's host, a
+  receiver holds it back. Run `streams` on the receivers' hosts, and look at `behind` there.
+- **A stream that is not in the list** has no publisher and receives nothing here, unless the tool also printed
+  `partial data`. Compare the channel and the stream ID on both sides.
 
 What to do about a slow reader is in [Back pressure](media_driver_configuration_and_backpressure_guide.md#back-pressure).
 
 ## Losses and errors
 
 `loss` has one row for each UDP stream that lost data on its way to this driver. Look here on the receiver's host. No row
-means no loss. This leaves out some columns:
+means that no loss is recorded. This leaves out some columns:
 
 ```text
 $ ergo-aeron-tools loss
@@ -88,7 +92,8 @@ gaps  bytes lost  first (UTC)              last (UTC)               stream  chan
    1         640  2026-12-24 09:19:45.571  2026-12-24 09:19:45.571    1003  aeron:udp?endpoint=127.0.0.1:40461|term-length=64k
 ```
 
-By default Aeron sends lost data again, so a loss costs time, not messages. Larger
+By default Aeron sends lost data again, so a loss costs time, not messages. It can do so only while the data is less than
+about half a [term](media_driver_configuration_and_backpressure_guide.md#choose-the-buffers) behind the sender. Larger
 [socket buffers](tuning_x86_64_linux.md#udp) often help.
 
 `errors` has one row for each different error, with how often and when it happened. For example, a channel with a host name
@@ -105,6 +110,7 @@ Exact NewOrder { orderId: 833, quantity: 5, symbol: "1000PEPEUSDT" }
 ```
 
 - It prints what the log still holds, and ends. Add `--follow` to go on.
+- If the stream has several publishers, the tool lists their session IDs. Choose one with `--session=ID`.
 - It is not a subscriber, so nobody waits for it. The driver clears a log behind its readers, so you can miss messages. For
   all of them, [record the stream](archive.md).
 - Without `--schema`, it shows the bytes. [Live messages](https://mimran1980.github.io/ergon/ergo-aeron-tools/messages.html)
@@ -118,7 +124,8 @@ ergo-aeron-tools messages --stream 1001 --format raw | sbe-inspect orders.xml --
 
 ## Look at an Archive
 
-`recording-lag` compares each running recording with its stream. If `lag` grows, the Archive writes too slowly:
+`recording-lag` compares each running recording with its stream. If `lag` grows, the Archive is behind. For a
+stream from another host, lost data can be the cause too. Look at `loss` and `health` before you blame the disk:
 
 ```text
 $ ergo-aeron-tools recording-lag
@@ -174,12 +181,13 @@ The top line of the view always says which of these the tool is:
 | --- | --- | --- |
 | `PASSIVE` | Nothing. It reads files, and is neither a client nor a subscriber | Always, unless you ask for more |
 | `CLIENT` | Adds a client to the driver and a session to the Archive | `--control`, or `c` in the view |
-| `EMBEDDED` | Starts a driver of its own that receives a stream. If it is the only receiver, the publisher waits for it | `--embedded` |
+| `EMBEDDED` | Starts a driver of its own that receives a stream. The publisher waits for it if it is the only receiver, or if the publisher waits for every receiver (`fc=min`) | `--embedded` |
 
 - **`--safe` refuses everything but `PASSIVE`,** and also the one command that writes, `driver terminate`. Set
   `ERGO_AERON_SAFE=1` in production, so that nobody forgets it.
 - **`messages` shows production data.** So does the detail of a stream. Be careful where you paste it.
-- **The tool remembers** directories, streams and schema paths in `~/.local/state/ergo-aeron`. `--no-history` turns that off.
+- **The tool remembers** directories, streams and schema paths in `~/.local/state/ergo-aeron`, or below
+  `XDG_STATE_HOME` if you set it. `--no-history` turns that off.
 - In a pod with CPUs of its own, run it on the shared CPUs, not on the driver's.
   [In Kubernetes](https://mimran1980.github.io/ergon/ergo-aeron-tools/kubernetes.html) has the ways to reach a driver there.
 

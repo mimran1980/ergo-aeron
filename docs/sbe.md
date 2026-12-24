@@ -49,7 +49,7 @@ length of the symbol. An order for `BTCUSDT` takes 29 bytes, and one for `1000PE
 {{#include ../samples/sbe/tests/try_claim.rs:send}}
 ```
 
-- **A refused claim** has written nothing. After `BackPressured`, `AdminAction` or `NotConnected`, go on with your loop and
+- **A refused claim** has published nothing. After `BackPressured`, `AdminAction` or `NotConnected`, go on with your loop and
   try again on the next turn. [The table of errors](client.md#errors-and-offer-results) says when not to try again.
 - **Finish each claim at once.** Readers get nothing after it until you commit it or drop it.
   [Write a message without a copy](client.md#write-a-message-without-a-copy) says what else holds for claims, such as the
