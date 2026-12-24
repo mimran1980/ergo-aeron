@@ -188,7 +188,7 @@ impl EmbeddedMediaDriver {
 
 impl Drop for EmbeddedMediaDriver {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.request_stop();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -565,32 +565,19 @@ impl AeronDriver {
     /// If existing shm files are still within the driver timeout, a new driver tries to reuse them and fails.
     /// This waits in that case and otherwise proceeds
     pub fn wait_for_previous_media_driver_to_timeout(aeron_context: &AeronDriverContext) {
-        if !aeron_context.get_dir_delete_on_start() {
-            let cnc_file = Path::new(&aeron_context.get_dir_owned()).join("cnc.dat");
-
-            if cnc_file.exists() {
-                let timeout = Duration::from_millis(aeron_context.get_driver_timeout_ms() * 2).as_nanos() as i64;
-
-                let mut duration = timeout;
-
-                if let Ok(md) = cnc_file.metadata() {
-                    if let Ok(modified_time) = md.modified() {
-                        if let Ok(took) = modified_time.elapsed() {
-                            duration = took.as_nanos() as i64;
-                        }
-                    }
-                }
-
-                let delay = timeout - duration;
-
-                if delay > 0 {
-                    let sleep_duration = Duration::from_nanos((delay + 1_000_000) as u64);
-                    info!(
-                        "cnc file already exists, will need to wait {sleep_duration:?} for timeout [file={cnc_file:?}]"
-                    );
-                    sleep(sleep_duration);
-                }
-            }
+        if aeron_context.get_dir_delete_on_start() {
+            return;
+        }
+        let cnc_file = Path::new(&aeron_context.get_dir_owned()).join("cnc.dat");
+        let modified = cnc_file.metadata().and_then(|metadata| metadata.modified());
+        let Some(age) = modified.ok().and_then(|time| time.elapsed().ok()) else {
+            return;
+        };
+        let timeout = Duration::from_millis(aeron_context.get_driver_timeout_ms() * 2);
+        if age < timeout {
+            let sleep_duration = timeout - age + Duration::from_millis(1);
+            info!("cnc file already exists, will need to wait {sleep_duration:?} for timeout [file={cnc_file:?}]");
+            sleep(sleep_duration);
         }
     }
 }

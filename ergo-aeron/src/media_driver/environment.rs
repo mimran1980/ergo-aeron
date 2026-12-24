@@ -58,39 +58,33 @@ pub fn inspect_environment(context: &AeronDriverContext) -> EnvironmentReport {
     };
     #[cfg(target_os = "linux")]
     {
-        report.allowed_cpus =
-            read("/proc/self/status").and_then(|text| status_field(&text, "Cpus_allowed_list").map(str::to_owned));
-        let cgroup = read("/proc/self/mountinfo")
-            .zip(read("/proc/self/cgroup"))
-            .and_then(|(mounts, groups)| cgroup_directory(&mounts, &groups));
-        report.cpu_quota = cgroup.as_ref().and_then(|directory| read(directory.join("cpu.max")));
-        report.mount = read("/proc/self/mountinfo").and_then(|text| mount_for(&report.directory, &text));
+        let allowed_cpus = |status: PathBuf| status_field(&read(status)?, "Cpus_allowed_list").map(str::to_owned);
+        report.allowed_cpus = allowed_cpus("/proc/self/status".into());
+        let mounts = read("/proc/self/mountinfo").unwrap_or_default();
+        let cgroup = read("/proc/self/cgroup").and_then(|groups| cgroup_directory(&mounts, &groups));
+        let read_cgroup = |file: &str| read(cgroup.as_ref()?.join(file));
+        report.cpu_quota = read_cgroup("cpu.max");
+        report.mount = mount_for(&report.directory, &mounts);
         for (size_kib, size_label) in [(2048, "2MB"), (1048576, "1GB")] {
             report.hugepages.push(HugepageReport {
                 size_kib,
-                free_pages: read(&format!(
+                free_pages: read(format!(
                     "/sys/kernel/mm/hugepages/hugepages-{size_kib}kB/free_hugepages"
                 ))
                 .and_then(|value| value.parse().ok()),
-                cgroup_limit: cgroup
-                    .as_ref()
-                    .and_then(|directory| read(directory.join(format!("hugetlb.{size_label}.max")))),
-                cgroup_usage: cgroup
-                    .as_ref()
-                    .and_then(|directory| read(directory.join(format!("hugetlb.{size_label}.current")))),
+                cgroup_limit: read_cgroup(&format!("hugetlb.{size_label}.max")),
+                cgroup_usage: read_cgroup(&format!("hugetlb.{size_label}.current")),
             });
         }
         if let Ok(threads) = std::fs::read_dir("/proc/self/task") {
             for thread in threads.flatten() {
-                let name = read(thread.path().join("comm"));
-                let status = read(thread.path().join("status"));
-                if let Some(name) = name {
-                    report.threads.push(ThreadPlacement {
-                        name,
-                        allowed_cpus: status
-                            .and_then(|text| status_field(&text, "Cpus_allowed_list").map(str::to_owned)),
-                    });
-                }
+                let Some(name) = read(thread.path().join("comm")) else {
+                    continue;
+                };
+                report.threads.push(ThreadPlacement {
+                    name,
+                    allowed_cpus: allowed_cpus(thread.path().join("status")),
+                });
             }
             report.threads.sort_by(|a, b| a.name.cmp(&b.name));
         }

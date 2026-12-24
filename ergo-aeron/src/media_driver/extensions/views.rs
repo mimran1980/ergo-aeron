@@ -131,7 +131,7 @@ impl StatusMessage<'_> {
     }
     /// Compute a position with wrapping term-id arithmetic, as the wire protocol requires.
     pub fn position(self, initial_term_id: i32, shift: usize) -> i64 {
-        (i64::from(self.consumption_term_id().wrapping_sub(initial_term_id)))
+        i64::from(self.consumption_term_id().wrapping_sub(initial_term_id))
             .wrapping_shl(shift as u32)
             .wrapping_add(i64::from(self.consumption_term_offset()))
     }

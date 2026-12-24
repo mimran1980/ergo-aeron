@@ -45,6 +45,11 @@ fn from_code_page(text: &[u8]) -> String {
     decode(code_page(), text)
 }
 
+/// [`from_code_page`] for text that goes back to C.
+fn c_text_from_code_page(text: &std::ffi::CStr) -> std::ffi::CString {
+    std::ffi::CString::new(from_code_page(text.to_bytes())).unwrap_or_default()
+}
+
 fn decode(page: u32, text: &[u8]) -> String {
     let mut wide = vec![0_u16; text.len()];
     let length = text.len() as i32;
@@ -258,10 +263,7 @@ convert_path_argument! {
 /// `dir` is NUL-terminated.
 unsafe fn can_use_dir(dir: *const std::ffi::c_char) -> bool {
     // SAFETY: the caller's contract, and a `CString` is NUL-terminated.
-    unsafe {
-        let text = from_code_page(std::ffi::CStr::from_ptr(dir).to_bytes());
-        to_code_page(std::ffi::CString::new(text).unwrap_or_default().as_ptr()).is_some()
-    }
+    unsafe { to_code_page(c_text_from_code_page(std::ffi::CStr::from_ptr(dir)).as_ptr()).is_some() }
 }
 
 /// # Safety
@@ -325,7 +327,7 @@ unsafe fn aeron_realpath(
         if std::ffi::CStr::from_ptr(native).to_bytes().is_ascii() {
             return native;
         }
-        let text = std::ffi::CString::new(from_code_page(std::ffi::CStr::from_ptr(native).to_bytes())).unwrap_or_default();
+        let text = c_text_from_code_page(std::ffi::CStr::from_ptr(native));
         let bytes = text.as_bytes_with_nul();
         if bytes.len() > length {
             const ERANGE: i32 = 34;
@@ -349,11 +351,11 @@ unsafe fn lend_path(path: *const std::ffi::c_char) -> *const std::ffi::c_char {
         return path;
     }
     // SAFETY: the caller's contract.
-    let native = unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes();
-    if native.is_ascii() {
+    let native = unsafe { std::ffi::CStr::from_ptr(path) };
+    if native.to_bytes().is_ascii() {
         return path;
     }
-    let text = std::ffi::CString::new(from_code_page(native)).unwrap_or_default();
+    let text = c_text_from_code_page(native);
     let mut paths = PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(kept) = paths.get(&text) {
         return kept.as_ptr();
@@ -402,7 +404,7 @@ unsafe fn aeron_temp_dir(template: *const std::ffi::c_char) -> *const std::ffi::
         if native.is_null() || std::ffi::CStr::from_ptr(native).to_bytes().is_ascii() {
             return native;
         }
-        let text = std::ffi::CString::new(from_code_page(std::ffi::CStr::from_ptr(native).to_bytes())).unwrap_or_default();
+        let text = c_text_from_code_page(std::ffi::CStr::from_ptr(native));
         let bytes = text.as_bytes_with_nul();
         let mut copy = std::ptr::null_mut();
         if aeron_alloc(&mut copy, bytes.len()) >= 0 {

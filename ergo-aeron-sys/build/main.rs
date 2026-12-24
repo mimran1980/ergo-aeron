@@ -52,9 +52,10 @@ fn run() -> Result<(), String> {
             .find_map(|full| env::var(full).ok().filter(|v| !v.is_empty()))
     };
 
-    let bindings = manifest_dir.join("src/bindings").join(&target);
+    let all_bindings = manifest_dir.join("src/bindings");
+    let bindings = all_bindings.join(&target);
     if !bindings.is_dir() {
-        let supported = fs::read_dir(manifest_dir.join("src/bindings"))
+        let supported = fs::read_dir(&all_bindings)
             .map_err(|e| format!("reading src/bindings: {e}"))?
             .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
             .collect::<Vec<_>>();
@@ -366,8 +367,8 @@ fn cmake_build(
     config
         .profile(if flags.debug { "Debug" } else { "Release" })
         // Aeron's build runs `git log` in its tree for the version SHA: a tree with no `.git` of its
-        // own (a packaged crate) must not report the commit of a repository that encloses it
-        // Git compares the ceiling with real paths, so a symlinked tree is resolved first
+        // own (a packaged crate) must not report the commit of a repository that encloses it.
+        // Git compares the ceiling with real paths, so a symlinked tree is resolved first.
         .env("GIT_CEILING_DIRECTORIES", ceiling.parent().unwrap_or(&ceiling))
         .define("CMAKE_C_FLAGS", &c_flags)
         .define("CMAKE_C_FLAGS_RELEASE", &release_flags)

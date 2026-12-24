@@ -377,29 +377,23 @@ impl EmbeddedArchiveMediaDriverProcess {
             Some((aeron_dir, _)) => aeron_dir.to_string(),
             None => text(own_dirs.0[1].join("driver"))?,
         };
-        let mut args = vec![];
-
-        args.push("--add-opens".to_string());
-        args.push("java.base/jdk.internal.misc=ALL-UNNAMED".to_string());
-        args.push("-cp".to_string());
-        // The fat jar holds the archive classes, so it is the whole class path
-        args.push(jar.to_string_lossy().into_owned());
-        args.push(format!("-Daeron.dir={}", aeron_dir));
-        args.push(format!("-Daeron.archive.dir={}", archive_dir));
-        args.push("-Dagrona.disable.bounds.checks=true".to_string());
-        args.push(format!("-Daeron.archive.control.channel={}", control_request_channel));
-        args.push(format!(
-            "-Daeron.archive.control.response.channel={}",
-            control_response_channel
-        ));
-        args.push(format!(
-            "-Daeron.archive.recording.events.channel={}",
-            recording_events_channel
-        ));
-        args.push("-Daeron.archive.replication.channel=aeron:udp?endpoint=localhost:0".to_string());
-        args.push("-Daeron.client.liveness.timeout=60000000000".to_string());
-        args.push("-Daeron.image.liveness.timeout=60000000000".to_string());
-        args.push("-Daeron.publication.unblock.timeout=65000000000".to_string());
+        let mut args = vec![
+            "--add-opens".to_string(),
+            "java.base/jdk.internal.misc=ALL-UNNAMED".to_string(),
+            "-cp".to_string(),
+            // The fat jar holds the archive classes, so it is the whole class path
+            jar.to_string_lossy().into_owned(),
+            format!("-Daeron.dir={aeron_dir}"),
+            format!("-Daeron.archive.dir={archive_dir}"),
+            "-Dagrona.disable.bounds.checks=true".to_string(),
+            format!("-Daeron.archive.control.channel={control_request_channel}"),
+            format!("-Daeron.archive.control.response.channel={control_response_channel}"),
+            format!("-Daeron.archive.recording.events.channel={recording_events_channel}"),
+            "-Daeron.archive.replication.channel=aeron:udp?endpoint=localhost:0".to_string(),
+            "-Daeron.client.liveness.timeout=60000000000".to_string(),
+            "-Daeron.image.liveness.timeout=60000000000".to_string(),
+            "-Daeron.publication.unblock.timeout=65000000000".to_string(),
+        ];
         args.extend_from_slice(extra_properties);
         if let Some((_, archive_id)) = existing_driver {
             args.push(format!("-Daeron.archive.id={archive_id}"));
