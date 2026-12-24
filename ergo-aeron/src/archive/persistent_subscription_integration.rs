@@ -61,9 +61,6 @@ mod tests {
             .expect("failed to connect to archive");
 
         info!("=== End-to-End: record -> replay -> live consume ===");
-        // NOTE: the replay-merge-to-live transition is exercised by
-        // `test_simple_replay_merge` in lib.rs. This test covers the two phases
-        // (historical replay, then live consumption) on a recorded IPC stream.
 
         let channel = "aeron:ipc";
         let stream_id = 2001;
@@ -81,7 +78,6 @@ mod tests {
             .async_add_publication(&channel.into_c_string(), stream_id)?
             .poll_blocking(Duration::from_secs(5))?;
 
-        // Phase 1: publish historical messages (will be replayed)
         let historical_count = 100;
         for i in 0..historical_count {
             let message = format!("Historical-{}", i);
@@ -95,7 +91,6 @@ mod tests {
         }
         info!("Published {} historical messages", historical_count);
 
-        // Resolve the recording and wait for it to flush everything we published.
         let session_id = publication.get_constants()?.session_id();
         let counters_reader = aeron_archive.counters_reader();
         let counter_id = crate::testing::find_counter_id_by_session_blocking(
@@ -114,7 +109,6 @@ mod tests {
             sleep(Duration::from_millis(10));
         }
 
-        // Phase 2: replay the historical batch and verify it.
         let replay_stream_id = 2002;
         let replay_params = AeronArchiveReplayParams::new(-1, i32::MAX, 0, i64::MAX, 0, 0)?;
         let replay_session_id = retry_archive_op(Instant::now() + Duration::from_secs(15), || {
@@ -156,8 +150,7 @@ mod tests {
         replay_sub.close()?;
         info!("Replayed {} historical messages", handler.borrow().historical);
 
-        // Phase 3: live consumption. Subscribe first and wait for an image so the
-        // live subscription sees the messages that follow.
+        // Wait for an image, so the live subscription sees the messages that follow.
         let live_sub = aeron_archive
             .async_add_subscription(&channel.into_c_string(), stream_id)?
             .poll_blocking(Duration::from_secs(5))?;
@@ -205,7 +198,6 @@ mod tests {
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
-        // Start Archive/Publisher Driver
         let (aeron_archive, archive_context, _media_driver_archive, archive_error_handler) =
             start_aeron_archive_with_config("throughput_test", 9200)?;
 
@@ -216,7 +208,6 @@ mod tests {
 
         info!("=== Testing High Throughput ===");
 
-        // Create publication and start recording
         let channel = "aeron:ipc";
         let stream_id = 2005;
 
@@ -233,7 +224,6 @@ mod tests {
             .async_add_publication(&channel.into_c_string(), stream_id)?
             .poll_blocking(Duration::from_secs(5))?;
 
-        // Publish high volume of messages
         let message_count = 1000;
         let start_publish = Instant::now();
 
@@ -258,7 +248,6 @@ mod tests {
             message_count as f64 / publish_duration.as_secs_f64()
         );
 
-        // Get recording ID
         let session_id = publication.get_constants()?.session_id();
         let counters_reader = aeron_archive.counters_reader();
         let counter_id = crate::testing::find_counter_id_by_session_blocking(
@@ -270,7 +259,6 @@ mod tests {
         let recording_id =
             crate::testing::get_recording_id_blocking(&counters_reader, counter_id, Duration::from_secs(5))?;
 
-        // Replay
         let replay_stream_id = 2006;
         let replay_params = AeronArchiveReplayParams::new(-1, i32::MAX, 0, i64::MAX, 0, 0)?;
 
@@ -297,7 +285,6 @@ mod tests {
 
         let handler = Handler::new(ThroughputHandler::default());
 
-        // Measure replay throughput
         let start_replay = Instant::now();
 
         while handler.borrow().count < message_count && start_replay.elapsed() < Duration::from_secs(20) {
@@ -379,7 +366,6 @@ mod tests {
         archive.start_recording(channel, stream_id, SourceLocation::Local, AutoStop::Enabled)?;
         let publication = aeron.add_publication(channel, stream_id, valgrind_timeout(30))?;
 
-        // Phase 1: Record initial messages
         let phase1_count = 20;
         for i in 0..phase1_count {
             publish(&publication, format!("Phase1-{i}").as_bytes());
@@ -388,23 +374,19 @@ mod tests {
         let first_end = publication.position();
         wait_recorded(&archive, first_id, first_end);
 
-        // Stop recording
         archive.stop_recording_channel_and_stream(channel, stream_id)?;
         wait_stopped(&archive, first_id, first_end);
         wait_for("the publication to lose its recorder", || {
             (!publication.is_connected()).then_some(())
         });
 
-        // Restart recording
         archive.start_recording(channel, stream_id, SourceLocation::Local, AutoStop::Enabled)?;
 
-        // Phase 2: Record more messages
         let phase2_count = 20;
         for i in 0..phase2_count {
             publish(&publication, format!("Phase2-{i}").as_bytes());
         }
 
-        // List recordings to verify state
         let recording_found = Cell::new(false);
         archive.list_recordings_fn(0, i32::MAX, |desc| {
             if desc.stream_id() == stream_id {
@@ -451,7 +433,6 @@ mod tests {
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
-        // Start Archive/Publisher Driver
         let (aeron_archive, archive_context, _media_driver_archive, archive_error_handler) =
             start_aeron_archive_with_config("multi_stream_test", 9500)?;
 
@@ -467,7 +448,6 @@ mod tests {
         let mut publications = Vec::new();
         let mut recording_ids = Vec::new();
 
-        // Setup multiple streams
         for stream_id in &stream_ids {
             let subscription_id = retry_archive_op(Instant::now() + Duration::from_secs(15), || {
                 archive.start_recording(c"aeron:ipc", *stream_id, SourceLocation::Local, AutoStop::Enabled)
@@ -477,7 +457,6 @@ mod tests {
                 .async_add_publication(c"aeron:ipc", *stream_id)?
                 .poll_blocking(Duration::from_secs(5))?;
 
-            // Publish some messages with timeout protection
             for i in 0..10 {
                 let message = format!("Stream-{}-Message-{}", stream_id, i);
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -489,7 +468,6 @@ mod tests {
                 }
             }
 
-            // Get recording ID
             let session_id = publication.get_constants()?.session_id();
             let counters_reader = aeron_archive.counters_reader();
             let counter_id = crate::testing::find_counter_id_by_session_blocking(
@@ -507,10 +485,8 @@ mod tests {
 
         info!("Setup {} streams with recordings", num_streams);
 
-        // Wait for recording registration.
         sleep(Duration::from_millis(100));
 
-        // Verify we have multiple recordings with retry logic
         let mut count = 0;
         let max_attempts = 10;
         for attempt in 0..max_attempts {
@@ -540,7 +516,6 @@ mod tests {
             num_streams
         );
 
-        // Cleanup
         for pub_item in publications {}
 
         Ok(())
@@ -557,7 +532,6 @@ mod tests {
 
         EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
 
-        // Start Archive/Publisher Driver
         let (aeron_archive, archive_context, _media_driver_archive, archive_error_handler) =
             start_aeron_archive_with_config("error_recovery_test", 9600)?;
 
@@ -568,7 +542,6 @@ mod tests {
 
         info!("=== Testing Error Recovery ===");
 
-        // Test 1: Attempt to replay non-existent recording
         let fake_recording_id = 999999;
         let replay_params = AeronArchiveReplayParams::new(-1, i32::MAX, 0, 100, 0, 0)?;
 
@@ -577,13 +550,11 @@ mod tests {
         assert!(result.is_err(), "Should fail to replay non-existent recording");
         info!("Correctly handled non-existent recording error");
 
-        // Test 2: Attempt to get recording position for invalid counter
         let invalid_counter_id = 9999;
         let result = RecordingPos::get_recording_id(&aeron_archive.counters_reader(), invalid_counter_id);
         assert!(result.is_err(), "Should fail to get recording ID for invalid counter");
         info!("Correctly handled invalid counter ID");
 
-        // Test 3: Valid operation after errors
         let channel = "aeron:ipc";
         let stream_id = 4002;
 
@@ -600,7 +571,6 @@ mod tests {
             .async_add_publication(&channel.into_c_string(), stream_id)?
             .poll_blocking(Duration::from_secs(5))?;
 
-        // Publish messages
         for i in 0..5 {
             let message = format!("Recovery-Test-{}", i);
             offer_until_sent(|| publication.offer(message.as_bytes()));
@@ -654,7 +624,6 @@ mod tests {
         }
         info!("Published {msg_count} messages successfully");
 
-        // Resolve the recording id and wait for the recorder to flush what we published.
         let session_id = publication.get_constants()?.session_id();
         info!("Resolved session_id={session_id}");
         let counters = aeron_archive.counters_reader();
@@ -685,7 +654,6 @@ mod tests {
         drop(publication);
         info!("Stop recording request sent, publication dropped, waiting for stop to take effect");
 
-        // Valgrind-aware timeout; 10s normally, 30s under Valgrind
         let deadline = Instant::now() + valgrind_timeout(10);
         let mut stopped = false;
         let mut attempts = 0;
@@ -704,7 +672,6 @@ mod tests {
                     }
                 }
                 Err(e) => {
-                    // Log the failure and retry
                     eprintln!("Warning: list_recordings failed at attempt {attempts}: {e:?}, retrying...");
                     sleep(Duration::from_millis(50));
                 }
@@ -712,7 +679,6 @@ mod tests {
         }
         assert!(stopped, "recording {recording_id} never stopped within 10s deadline");
 
-        // Verify the recording exists and is stopped before operating on it
         info!("Verifying recording {recording_id} exists and is stopped before truncate");
         let mut verified_stopped = false;
         let verify_deadline = Instant::now() + Duration::from_secs(5);
@@ -750,7 +716,6 @@ mod tests {
         let halfway = published_position / 2;
         info!("Truncating recording {recording_id} from {published_position} to {halfway}");
 
-        // Check again before truncation to catch a concurrent change.
         let mut final_verified = false;
         let final_verify_deadline = Instant::now() + Duration::from_secs(3);
         while !final_verified && Instant::now() < final_verify_deadline {
@@ -772,7 +737,6 @@ mod tests {
 
         if !final_verified {
             eprintln!("WARNING: Recording {recording_id} not found in final verification, retrying lookup...");
-            // Try to find the recording by stream as fallback
             let mut found_recording_id = None;
             let _ = archive.list_recordings_fn(0, 100, |desc| {
                 if desc.stream_id() == stream_id && desc.stop_position() > 0 {
@@ -851,7 +815,6 @@ mod tests {
             }
         }
 
-        // Wait for the recording to flush the offers
         let session_id = publication.get_constants()?.session_id();
         let counters = aeron_archive.counters_reader();
         let counter_id =

@@ -1472,7 +1472,6 @@ mod tests {
     #[serial_test::serial]
     fn connected_archive_keeps_its_handler_snapshot_until_it_closes() -> Result<(), Box<dyn std::error::Error>> {
         let (driver, root) = start_archive_driver()?;
-        // Wait for archive startup.
         let (ready_archive, aeron) = driver.archive_connect()?;
 
         for use_helper in [true, false] {
@@ -3877,7 +3876,6 @@ mod tests {
         let archive_id = archive.get_archive_id();
         assert!(archive_id > 0);
 
-        // Ordering 1: close clone first, original stays alive
         let clone = archive.clone();
         clone.close()?;
         assert_eq!(
@@ -3886,7 +3884,6 @@ mod tests {
             "clone close defers while original alive"
         );
 
-        // Ordering 2: close original first, clone stays alive
         let clone2 = archive.clone();
         archive.close()?;
         assert_eq!(
@@ -3926,7 +3923,6 @@ mod tests {
         crate::test_logger::init(log::LevelFilter::Info);
         let (aeron, archive_context, media_driver, _pub_error_frame_handler, error_handler) = start_aeron_archive()?;
 
-        // Build a complex object graph: Aeron subscriptions, archive recording
         let publication = aeron
             .add_publication(AERON_IPC_STREAM, 30, valgrind_timeout(60))
             .expect("add publication");
@@ -3949,12 +3945,9 @@ mod tests {
             let _ = publication.offer(b"test data");
         }
 
-        // Drop all Aeron and archive children before close_now
         drop(subscription);
         drop(publication);
-        // recording_id is a u64, not a resource handle
 
-        // Call close_now on the archive. It must not segfault or double-free
         unsafe {
             assert!(
                 archive.close_now().is_ok(),
@@ -3962,7 +3955,6 @@ mod tests {
             );
         }
 
-        // Aeron client should still be usable (archive close doesn't close aeron)
         let pub2 = aeron
             .add_publication(AERON_IPC_STREAM, 31, valgrind_timeout(60))
             .expect("aeron still usable after archive close_now");
@@ -3977,7 +3969,3 @@ mod tests {
 
 #[cfg(test)]
 mod slow_consumer_test;
-
-///////////////////////////////////////////////////////////////////////////////
-// Backtest Tests
-///////////////////////////////////////////////////////////////////////////////

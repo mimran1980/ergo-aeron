@@ -687,7 +687,6 @@ impl<'a> ReturnType<'a> {
             if self.owned_strings {
                 return quote! { String };
             }
-            // if incoming argument use &CString
             if use_ref_for_cwrapper {
                 return quote! { &std::ffi::CStr };
             } else {
@@ -1372,10 +1371,8 @@ impl CWrapper {
             let arg_type = arg.as_type();
             let arg_ident = arg.as_ident();
 
-            // Determine how to log this argument
             match &arg.processing {
                 ArgProcessing::Handler(_) if !arg.is_mut_pointer() => {
-                    // Show the type for handlers.
                     arg_names_for_logging.push(quote! {
                         concat!(#arg_name_str, ": ", stringify!(#arg_type)).to_string()
                     });
@@ -1386,7 +1383,6 @@ impl CWrapper {
                     if arg_idx > 0 && arguments[arg_idx - 1].processing == arg.processing {
                         continue;
                     }
-                    // This is the string argument - show the actual string value
                     arg_names_for_logging.push(quote! {
                         format!("{} = {:?}", #arg_name_str, #arg_ident)
                     });
@@ -1397,14 +1393,12 @@ impl CWrapper {
                     if arg_idx > 0 && arguments[arg_idx - 1].processing == arg.processing {
                         continue;
                     }
-                    // This is the byte array argument - show name, type, and length
                     arg_names_for_logging.push(quote! {
                         format!("{}: {} (len={})", #arg_name_str, stringify!(#arg_type), #arg_ident.len())
                     });
                     arg_names_idx += 2;
                 }
                 _ => {
-                    // For primitive types, show value. For pointers and structs, show name:type
                     if arg.is_primitive() && !arg.is_any_pointer() {
                         arg_names_for_logging.push(quote! {
                             format!("{} = {:?}", #arg_name_str, #arg_ident)
@@ -1821,7 +1815,6 @@ impl CWrapper {
                 } else { quote! {} };
                 self.add_mut_string_methods_if_applicable(method, &fn_name, uses_self, &unsafety, &method_docs, &mut additional_methods);
 
-                // getter methods
                 self.add_getter_instead_of_mut_arg_if_applicable(wrappers, method, &where_clause, &possible_self, &method_docs, &mut additional_methods);
                 self.add_constants_forwarders(wrappers, method, &mut additional_methods);
 
@@ -2910,9 +2903,7 @@ impl CWrapper {
                         })
                         .unzip();
 
-                    // Generate logging expression token stream (will be evaluated in closure)
                     let init_log_expr_tokens = Self::generate_arg_logging(&method.arguments, &init_args);
-                    // Generate logging for close method arguments
                     let close_log_expr_tokens = if let Some(close_m) = close_method {
                         Self::generate_arg_logging(&close_m.arguments, &close_args)
                     } else {
@@ -3399,7 +3390,6 @@ mod arg_classification_tests {
         assert!(arg("* const :: std :: os :: raw :: c_char").is_c_string_any());
         assert!(arg("* mut :: std :: os :: raw :: c_char").is_mut_c_string());
         assert!(arg("* mut :: std :: os :: raw :: c_char").is_c_string_any());
-        // Not a C string:
         assert!(!arg("* const u8").is_c_string());
         assert!(!arg("i32").is_c_string_any());
     }
@@ -3427,15 +3417,12 @@ mod arg_classification_tests {
 
     #[test]
     fn classifies_mut_pointers_single_vs_double() {
-        // Single `*mut`:
         assert!(arg("* mut i32").is_mut_pointer());
         assert!(arg("* mut i32").is_single_mut_pointer());
         assert!(!arg("* mut i32").is_double_mut_pointer());
-        // Double `*mut *mut` (output param / handle out):
         assert!(arg("* mut * mut aeron_foo_t").is_mut_pointer());
         assert!(arg("* mut * mut aeron_foo_t").is_double_mut_pointer());
         assert!(!arg("* mut * mut aeron_foo_t").is_single_mut_pointer());
-        // `*const` is not a mut pointer:
         assert!(!arg("* const i32").is_mut_pointer());
     }
 
@@ -4749,7 +4736,6 @@ pub(crate) fn generate_wrapper(
                 }
             };
 
-            // Generate logging for poll method arguments (as token stream)
             let poll_log_expr_tokens = CWrapper::generate_arg_logging(&poll_method.arguments, &init_args);
 
             let close_cleanup = if let Some(close_method) = main.get_close_method() {
@@ -4981,7 +4967,6 @@ pub(crate) fn generate_wrapper(
                         /// reference (child or clone) is released.
                         pub fn close(self) -> Result<(), AeronCError> {
                             let result = #close_resource_call;
-                            // Drop this handle (decrements Rc, releases deps).
                             drop(self);
                             result
                         }
@@ -5006,7 +4991,6 @@ pub(crate) fn generate_wrapper(
                         /// when the resource can be retained by another handle.
                         pub fn close(self) -> Result<(), AeronCError> {
                             let result = #close_resource_call;
-                            // Drop this handle (decrements Rc, releases deps).
                             drop(self);
                             result
                         }

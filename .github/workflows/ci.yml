@@ -580,12 +580,9 @@ jobs:
       - name: Find ASan runtime path
         id: asan-path
         run: |
-          # Get clang's resource directory
           RESOURCE_DIR=$(clang -print-resource-dir)
           echo "Clang resource dir: $RESOURCE_DIR"
 
-          # Search for the x86_64 ASan runtime library specifically
-          # We need the 64-bit version, not i386 (32-bit)
           ASAN_PATH=$(find "$RESOURCE_DIR" -name "libclang_rt.asan-x86_64.so" -o -name "libclang_rt.asan-x86_64.so.*" | head -1)
 
           if [ -z "$ASAN_PATH" ] || [ ! -f "$ASAN_PATH" ]; then

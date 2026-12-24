@@ -244,7 +244,6 @@ fn process_c_method(
     fm: &ItemForeignMod,
     handler_names: &BTreeSet<String>,
 ) {
-    // Extract functions inside extern "C" and extern "C-unwind" blocks
     if fm
         .abi
         .name
@@ -306,7 +305,6 @@ fn process_c_method(
 }
 
 pub fn get_possible_wrappers(fn_name: &str) -> Vec<String> {
-    // Try all possible wrapper names by splitting at underscores
     fn_name
         .char_indices()
         .filter(|(_, c)| *c == '_')
@@ -316,7 +314,6 @@ pub fn get_possible_wrappers(fn_name: &str) -> Vec<String> {
 }
 
 fn process_type(wrappers: &mut BTreeMap<String, CWrapper>, handlers: &mut Vec<CHandler>, ty: &ItemType) {
-    // Handle type definitions and get docs
     let docs = get_doc_comments(&ty.attrs);
 
     let type_name = ty.ident.to_string();
@@ -335,7 +332,6 @@ fn process_type(wrappers: &mut BTreeMap<String, CWrapper>, handlers: &mut Vec<CH
             .docs
             .extend(docs);
     } else {
-        // Parse the function pointer type -> it is typically used for handlers/callbacks
         if let syn::Type::Path(type_path) = &*ty.ty {
             if let Some(segment) = type_path.path.segments.last() {
                 if segment.ident.to_string() == "Option" {
@@ -417,7 +413,6 @@ fn process_struct(wrappers: &mut BTreeMap<String, CWrapper>, s: &ItemStruct, han
         return;
     }
 
-    // Print the struct name and its doc comments
     let docs = get_doc_comments(&s.attrs);
     let class_name = snake_to_pascal_case(&type_name);
 
@@ -450,7 +445,6 @@ fn process_struct(wrappers: &mut BTreeMap<String, CWrapper>, s: &ItemStruct, han
 }
 
 fn process_types(mut name_and_type: Vec<Arg>, handler_names: Option<&BTreeSet<String>>) -> Vec<Arg> {
-    // now mark arguments which can be reduced
     for i in 1..name_and_type.len() {
         let param1 = &name_and_type[i - 1];
         let param2 = &name_and_type[i];
@@ -500,8 +494,6 @@ fn process_types(mut name_and_type: Vec<Arg>, handler_names: Option<&BTreeSet<St
             name_and_type[i - 1].processing = processing.clone();
             name_and_type[i].processing = processing.clone();
         }
-
-        //
     }
 
     name_and_type
@@ -530,21 +522,17 @@ const CORRECTED_DOCS: &[(&str, &str)] = &[
     ("@return 1 for ACTIVE, -1 for ERRORED", "@return the status"),
 ];
 
-// Helper function to extract doc comments
 fn get_doc_comments(attrs: &[Attribute]) -> BTreeSet<String> {
     attrs
         .iter()
         .filter_map(|attr| {
-            // Parse the attribute meta to check if it is a `Meta::NameValue`
             if let Meta::NameValue(MetaNameValue {
                 path,
                 value: syn::Expr::Lit(expr_lit),
                 ..
             }) = &attr.meta
             {
-                // Check if the path is "doc"
                 if path.is_ident("doc") {
-                    // Check if the literal is a string and return its value
                     if let Lit::Str(lit_str) = &expr_lit.lit {
                         let text = lit_str.value().trim().to_string();
                         return Some(
@@ -569,7 +557,6 @@ pub fn snake_to_pascal_case(mut snake: &str) -> String {
         .filter(|x| *x != "on") // Split the string by underscores
         .map(|word| {
             let mut chars = word.chars();
-            // Capitalize the first letter and collect the rest of the letters
             match chars.next() {
                 Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
                 None => String::new(),
@@ -578,7 +565,6 @@ pub fn snake_to_pascal_case(mut snake: &str) -> String {
         .collect()
 }
 
-// Helper function to extract function arguments as Rust code
 fn extract_function_arguments(inputs: &syn::punctuated::Punctuated<syn::FnArg, syn::token::Comma>) -> Vec<Arg> {
     inputs
         .iter()
@@ -594,7 +580,6 @@ fn extract_function_arguments(inputs: &syn::punctuated::Punctuated<syn::FnArg, s
         .collect_vec()
 }
 
-// Helper function to extract return type as Rust code
 fn extract_return_type(output: &syn::ReturnType) -> String {
     match output {
         syn::ReturnType::Default => "()".to_string(), // No return type, equivalent to ()

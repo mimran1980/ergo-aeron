@@ -802,7 +802,6 @@ mod test {
 
         let cleanup = Some(Box::new(move |res: *mut *mut i32| -> i32 {
             flag_clone.store(true, Ordering::SeqCst);
-            // Set the resource to null to simulate cleanup.
             unsafe {
                 reclaim_resource(*res);
                 *res = std::ptr::null_mut();

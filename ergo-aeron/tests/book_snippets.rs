@@ -9,8 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-// Client
-
 // ANCHOR: closure_assembler
 /// Receives `expected` whole messages and returns their bytes. Pass the same assembler each time: it can
 /// hold the first half of a message.
@@ -359,8 +357,6 @@ fn read_counters(dir: &CStr) -> Result<(), AeronCError> {
 }
 // ANCHOR_END: read_counters
 
-// Archive
-
 #[test]
 fn update_callback() -> Result<(), Box<dyn std::error::Error>> {
     let context = AeronArchiveContext::new()?;
@@ -453,8 +449,6 @@ fn subscribe(
 }
 // ANCHOR_END: persistent_subscription
 
-// Multi-destination subscriptions
-
 #[allow(dead_code)]
 // ANCHOR: remove_destination
 fn remove_destination(subscription: &AeronSubscription, destination_a: &str) -> Result<(), AeronCError> {
@@ -462,8 +456,6 @@ fn remove_destination(subscription: &AeronSubscription, destination_a: &str) -> 
     Ok(())
 }
 // ANCHOR_END: remove_destination
-
-// Media driver
 
 #[allow(dead_code)]
 // ANCHOR: pin_driver_threads
@@ -568,8 +560,6 @@ fn embedded_driver() -> Result<EmbeddedMediaDriver, AeronCError> {
     AeronDriver::launch_embedded(context)
 }
 // ANCHOR_END: embedded_driver
-
-// Migration from rusteron
 
 #[test]
 fn owned_text() -> Result<(), AeronCError> {

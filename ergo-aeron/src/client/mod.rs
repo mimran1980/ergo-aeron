@@ -1387,8 +1387,6 @@ mod tests {
 
         let channel = String::from("aeron:udp?endpoint=203.0.113.1:54321");
 
-        // Create async publication and subscription pollers on the same invalid channel and
-        // attempt to resolve them. If both are created, try a small send/receive cycle and then exit.
         let pub_poller = aeron.async_add_publication(&channel.clone().into_c_string(), 4321)?;
         let sub_poller = aeron.async_add_subscription(&channel.into_c_string(), 4321)?;
 
@@ -1454,7 +1452,6 @@ mod tests {
             }
         }
 
-        // Shutdown
         driver.stop_and_join().unwrap();
         Ok(())
     }
@@ -1511,7 +1508,6 @@ mod tests {
             _ => panic!("publication/subscription did not come up"),
         };
 
-        // Wait for the IPC images to connect before asserting status.
         let conn_start = Instant::now();
         while !publisher.is_connected() && conn_start.elapsed() < Duration::from_secs(2) {
             #[cfg(debug_assertions)]
@@ -1519,7 +1515,6 @@ mod tests {
         }
         assert_eq!(publisher.status(), AeronStatus::Connected);
 
-        // 1) Publish via the Result-returning offer variant.
         let payload = b"hello-result";
         let offer_start = Instant::now();
         let mut offered = false;
@@ -1535,7 +1530,6 @@ mod tests {
         }
         assert!(offered, "offer_result_simple never succeeded");
 
-        // 2) Publish via the RAII claim: write into the claimed buffer and commit.
         let claim_payload = b"hello-claim";
         let claim_start = Instant::now();
         let mut committed = false;
@@ -1551,8 +1545,6 @@ mod tests {
         }
         assert!(committed, "try_claim + commit never succeeded");
 
-        // 3) Publish via the zero-alloc gathering offer: header + payload parts must
-        // arrive as ONE contiguous message.
         let parts_header = b"hdr:";
         let parts_payload = b"gathered-body";
         let parts_expected: Vec<u8> = [parts_header.as_slice(), parts_payload.as_slice()].concat();
@@ -1574,7 +1566,6 @@ mod tests {
             "over-capacity offer_parts must fail"
         );
 
-        // 4) Receive all three and assert the header accessors.
         let received_offer = std::cell::Cell::new(false);
         let received_claim = std::cell::Cell::new(false);
         let received_parts = std::cell::Cell::new(false);
@@ -1613,7 +1604,6 @@ mod tests {
 
         assert_eq!(subscription.status(), AeronStatus::Connected);
 
-        // Shutdown
         driver.stop_and_join().unwrap();
         Ok(())
     }
@@ -1667,7 +1657,6 @@ mod tests {
             _ => panic!("publication/subscription did not come up"),
         };
 
-        // Wait for the IPC images to connect before asserting status.
         let conn_start = Instant::now();
         while !publisher.is_connected() && conn_start.elapsed() < Duration::from_secs(2) {
             #[cfg(debug_assertions)]
@@ -1675,7 +1664,6 @@ mod tests {
         }
         assert_eq!(publisher.status(), AeronStatus::Connected);
 
-        // Claim a buffer, write into it, stamp it, and commit.
         let claim_payload = b"claim-commit-test";
         let stamp = 0x0123_4567_89ab_cdef_i64;
         let claim_start = Instant::now();
@@ -1695,7 +1683,6 @@ mod tests {
         let (commit_pos, claim_pos) = committed_pos.expect("try_claim + commit never succeeded");
         assert_eq!(commit_pos, claim_pos, "commit() return should match claim.position()");
 
-        // Receive the committed message and assert the exact bytes and stamp.
         let received = std::cell::Cell::new(None);
         let read_start = Instant::now();
         while read_start.elapsed() < Duration::from_secs(2) && received.get().is_none() {
@@ -1722,7 +1709,6 @@ mod tests {
 
         assert_eq!(subscription.status(), AeronStatus::Connected);
 
-        // Shutdown
         driver.stop_and_join().unwrap();
         Ok(())
     }
@@ -1777,7 +1763,6 @@ mod tests {
             _ => panic!("publication/subscription did not come up"),
         };
 
-        // Wait for the IPC images to connect.
         let conn_start = Instant::now();
         while !publisher.is_connected() && conn_start.elapsed() < Duration::from_secs(2) {
             #[cfg(debug_assertions)]
@@ -1785,14 +1770,12 @@ mod tests {
         }
         assert_eq!(publisher.status(), AeronStatus::Connected);
 
-        // Claim a buffer, write into it, then DROP without commit/abort.
         let dropped_payload = b"dropped-claim-payload";
         let claim_start = Instant::now();
         let mut claimed = false;
         while claim_start.elapsed() < Duration::from_secs(2) && !claimed {
             if let Ok(mut claim) = publisher.try_claim(dropped_payload.len()) {
                 claim.data()[..dropped_payload.len()].copy_from_slice(dropped_payload);
-                // Explicitly drop the claim here. It should be aborted, not committed
                 drop(claim);
                 claimed = true;
             }
@@ -1801,7 +1784,6 @@ mod tests {
         }
         assert!(claimed, "try_claim never succeeded");
 
-        // Publish a second, different message via the standard offer path.
         let marker_payload = b"marker-after-dropped-claim";
         let offer_start = Instant::now();
         let mut offered = false;
@@ -1816,7 +1798,6 @@ mod tests {
         }
         assert!(offered, "offer_result_simple never succeeded after dropped claim");
 
-        // Receive only the marker, since the dropped claim should have been aborted
         let received_dropped = std::cell::Cell::new(false);
         let received_marker = std::cell::Cell::new(false);
         let read_start = Instant::now();
@@ -1841,7 +1822,6 @@ mod tests {
             "marker message was not received after dropped claim"
         );
 
-        // Confirm the publication is still usable by offering one more message.
         let final_payload = b"final-after-all";
         let final_start = Instant::now();
         let mut final_offered = false;
@@ -1858,7 +1838,6 @@ mod tests {
 
         assert_eq!(subscription.status(), AeronStatus::Connected);
 
-        // Shutdown
         driver.stop_and_join().unwrap();
         Ok(())
     }
@@ -1913,7 +1892,6 @@ mod tests {
             _ => panic!("publication/subscription did not come up"),
         };
 
-        // Wait for the IPC images to connect.
         let conn_start = Instant::now();
         while !publisher.is_connected() && conn_start.elapsed() < Duration::from_secs(2) {
             #[cfg(debug_assertions)]
@@ -1921,20 +1899,16 @@ mod tests {
         }
         assert_eq!(publisher.status(), AeronStatus::Connected);
 
-        // Get the max_message_length and attempt to claim more than that.
         let constants = publisher.get_constants().expect("publication constants");
         let max_len = constants.max_message_length();
         assert!(max_len > 0, "max_message_length should be positive");
 
-        // Try to claim an absurdly large length. It should return Err without panicking
         let oversized_claim = publisher.try_claim(usize::MAX);
         assert!(oversized_claim.is_err(), "try_claim(usize::MAX) should return Err");
 
-        // Try to claim exactly one byte over the limit. It should also return Err
         let over_limit_claim = publisher.try_claim(max_len as usize + 1);
         assert!(over_limit_claim.is_err(), "try_claim(max_len + 1) should return Err");
 
-        // Verify the publication is still usable after the failed claims.
         let valid_payload = b"valid-after-failed-claim";
         let offer_start = Instant::now();
         let mut offered = false;
@@ -1949,7 +1923,6 @@ mod tests {
         }
         assert!(offered, "publication became unusable after failed try_claim");
 
-        // Shutdown
         driver.stop_and_join().unwrap();
         Ok(())
     }
@@ -2210,8 +2183,6 @@ mod tests {
         assert_eq!(media_driver_ctx.get_dir_owned(), ctx.get_dir_owned());
         // Keep client-side keepalive threshold aligned with the slow Valgrind environment.
         ctx.set_driver_timeout_ms(driver_timeout_ms)?;
-        // Handlers are reference-counted: the context/resources keep clones alive,
-        // and the values are freed automatically when the last reference drops.
         let error_handler = SharedHandler::new_shared(ErrorCount::default());
         let new_pub_handler = SharedHandler::new_shared(AeronNewPublicationLogger);
         let avail_counter_handler1 = SharedHandler::new_shared(AeronAvailableCounterLogger);
@@ -2353,7 +2324,6 @@ mod tests {
 
         let mut assembler = AeronFragmentClosureAssembler::new()?;
 
-        // Start the timer
         let start_time = Instant::now();
 
         // Use break-with-value so cleanup (handler release, driver stop) always runs.
@@ -2389,7 +2359,6 @@ mod tests {
 
         driver.stop_and_join().unwrap();
 
-        // Release all context handlers now that Aeron and the driver are stopped.
         let cnc = AeronCnc::open(&ctx.get_dir_owned().into_c_string())?;
         cnc.counters_reader()
             .foreach_counter_fn(|value: i64, id: i32, type_id: i32, key: &[u8], label: &str| {
@@ -2457,7 +2426,6 @@ mod tests {
         let mut subscription = aeron.add_subscription(AERON_IPC_STREAM, STREAM_ID, Duration::from_secs(5))?;
         info!("created subscription");
 
-        // pick a large enough size to confirm fragement assembler is working
         let string_len = 156;
         info!("string length: {}", string_len);
 
@@ -2742,20 +2710,17 @@ mod tests {
         aeron.start()?;
         let publisher = aeron.add_publication(AERON_IPC_STREAM, 123, Duration::from_secs(5))?;
 
-        // Create two subscriptions on the same channel.
         let subscription1 = aeron.add_subscription(AERON_IPC_STREAM, 123, Duration::from_secs(5))?;
         let subscription2 = aeron.add_subscription(AERON_IPC_STREAM, 123, Duration::from_secs(5))?;
 
         let count1 = Arc::new(AtomicUsize::new(0));
         let count2 = Arc::new(AtomicUsize::new(0));
 
-        // Publish a single message.
         let msg = b"hello multi-subscription";
         let result = publisher.offer_raw(msg);
         assert!(result >= msg.len() as i64, "Message should be sent successfully");
 
         let start_time = Instant::now();
-        // Poll both subscriptions with inline closures until each has received at least one message.
         while (count1.load(Ordering::SeqCst) < 1 || count2.load(Ordering::SeqCst) < 1)
             && start_time.elapsed() < Duration::from_secs(5)
         {
@@ -2854,10 +2819,6 @@ mod tests {
         aeron.start()?;
         let publisher = aeron.add_publication(AERON_IPC_STREAM, 123, Duration::from_secs(5))?;
 
-        // Consume the publication handle. close(self) drops it, and the cleanup
-        // closure registered at construction calls aeron_publication_close on Drop
-        // of the last Rc. No further use of `publisher` is possible at compile
-        // time (the binding is moved into close()).
         publisher.close()?;
 
         drop(aeron);
@@ -3259,7 +3220,6 @@ mod tests {
         }
         assert_eq!(exclusive.status(), AeronStatus::Connected);
 
-        // 1) offer_result_simple (typed Result variant on the exclusive pub).
         let payload = b"exclusive-result";
         let mut offered_pos = None;
         let offer_start = Instant::now();
@@ -3273,7 +3233,6 @@ mod tests {
         let pos = offered_pos.expect("exclusive offer_result_simple never succeeded");
         assert!(pos >= payload.len() as i64);
 
-        // 2) RAII zero-copy claim on the exclusive pub.
         let claim_payload = b"exclusive-claim";
         let mut committed = false;
         let claim_start = Instant::now();
@@ -3288,7 +3247,6 @@ mod tests {
         }
         assert!(committed, "exclusive try_claim + commit never succeeded");
 
-        // 3) Generated constants accessors return sane, consistent values.
         let constants = exclusive.get_constants().expect("publication constants");
         assert_eq!(constants.stream_id(), stream_id);
         assert_eq!(constants.channel(), "aeron:ipc");
@@ -3296,7 +3254,6 @@ mod tests {
         assert!(constants.term_buffer_length() > 0);
         assert!(constants.max_message_length() > 0);
         assert!(constants.max_payload_length() > 0);
-        // position() advances with the offers.
         assert!(exclusive.position() >= pos);
         Ok(())
     }
@@ -3513,14 +3470,12 @@ mod tests {
                 _ => panic!("publication/subscription did not come up"),
             };
 
-            // Wait for IPC images to connect
             let conn_start = Instant::now();
             while !publisher.is_connected() && conn_start.elapsed() < Duration::from_secs(2) {
                 #[cfg(debug_assertions)]
                 sleep(Duration::from_millis(10));
             }
 
-            // Publish N distinct messages
             const NUM_MESSAGES: usize = 10;
             let payloads: Vec<Vec<u8>> = (0..NUM_MESSAGES)
                 .map(|i| format!("message-{}", i).into_bytes())
@@ -3545,7 +3500,6 @@ mod tests {
             };
             offer_all();
 
-            // Use poll_fragments to receive all messages (spin-poll pattern)
             let mut received_count = 0;
             let max_iterations = 1000;
 
@@ -3559,7 +3513,6 @@ mod tests {
                 )?;
 
                 if fragments > 0 {
-                    // Got some messages, exit spin
                     break;
                 }
 
@@ -3596,22 +3549,11 @@ mod tests {
                 "the allocation window did not deliver every message"
             );
 
-            // Cleanup
             driver.stop_and_join().unwrap();
 
             Ok(())
         }
     }
-
-    // Use-after-free tests: aeron dropped before children
-    //
-    // `aeron_close()` frees every registered resource (publications, subscriptions,
-    // counters, exclusive publications) via `aeron_client_conductor_on_close()`.
-    // The Rust wrappers do not see this, and `close_already_called` stays `false`,
-    // so a later method call through `get_inner()` dereferences a dangling pointer.
-    //
-    // These tests save the raw C pointer before `drop(aeron)` and call C functions on
-    // it directly, which avoids Drop machinery that could re-allocate.
 
     // Channels from Aeron's SessionSpecificPublicationTest and ResponseChannelsTest.
     fn session_test_channels() -> [std::ffi::CString; 2] {
@@ -3829,7 +3771,6 @@ mod tests {
     fn drop_client_before_children_is_safe_test() {
         let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
 
-        // Create all resource types.
         let publisher = aeron
             .add_publication(AERON_IPC_STREAM, 1001, Duration::from_secs(5))
             .unwrap();
@@ -3843,7 +3784,6 @@ mod tests {
             .add_exclusive_publication(AERON_IPC_STREAM, 1004, Duration::from_secs(5))
             .unwrap();
 
-        // Save raw C pointers while still valid.
         let pub_ptr: *mut aeron_publication_t = publisher.get_inner();
         let sub_ptr: *mut aeron_subscription_t = subscription.get_inner();
         let counter_ptr: *mut aeron_counter_t = counter.get_inner();
@@ -3866,7 +3806,6 @@ mod tests {
         drop(counter);
         drop(excl_pub);
 
-        // Teardown.
         teardown_aeron_after_uaf_test(driver, error_handler);
     }
 
@@ -4920,7 +4859,6 @@ mod tests {
     fn async_add_publication_exclusive_publication_and_counter_cancel_is_explicit_idempotent_and_inert_after_resolve() {
         let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
 
-        // publication: explicit cancel before resolve is idempotent and releases the counter
         {
             let stream_id = 1912;
             let poller = aeron.async_add_publication(AERON_IPC_STREAM, stream_id).unwrap();
@@ -4946,7 +4884,6 @@ mod tests {
             drop(poller); // must not re-cancel / panic after two explicit cancels
         }
 
-        // exclusive publication: cancel after a resolved poll() must be inert
         {
             let stream_id = 1913;
             let poller = aeron
@@ -4973,7 +4910,6 @@ mod tests {
             drop(publication);
         }
 
-        // counter: explicit cancel before resolve is idempotent
         {
             let type_id = 987_655;
             let key_buffer = [1u8, 2, 3, 4, 5, 6, 7, 8];
@@ -5422,7 +5358,6 @@ mod tests {
             Duration::from_secs(5),
         );
 
-        // Remove A by URI: only B should keep receiving.
         publication
             .remove_destination(&dest_a, Duration::from_secs(5))
             .expect("remove_destination(A) should succeed");
@@ -5700,7 +5635,6 @@ mod tests {
         crate::test_logger::init(log::LevelFilter::Info);
         let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
 
-        // Build a complex object graph: publications, subscriptions, exclusive publications
         let pub1 = aeron
             .add_publication(AERON_IPC_STREAM, 1001, Duration::from_secs(5))
             .expect("add publication 1");
@@ -5719,14 +5653,12 @@ mod tests {
             .add_exclusive_publication(AERON_IPC_STREAM, 1003, Duration::from_secs(5))
             .expect("add exclusive publication");
 
-        // All children must be dropped before close_now - their C resources are freed
         drop(pub1);
         drop(pub2);
         drop(sub1);
         drop(sub2);
         drop(excl_pub);
 
-        // Call close_now on the parent. It must not segfault or double-free
         unsafe {
             assert!(
                 aeron.close_now().is_ok(),
@@ -5735,7 +5667,6 @@ mod tests {
         }
 
         teardown_aeron_after_uaf_test(driver, error_handler);
-        // Valgrind will catch any double-frees or use-after-free from this test
     }
 
     /// Documents the UB when a child survives `close_now()`. It is commented out
@@ -5757,16 +5688,12 @@ mod tests {
             .add_publication(AERON_IPC_STREAM, 1001, Duration::from_secs(5))
             .expect("add publication");
 
-        // Call close_now while pub2 is still alive. This is UNSAFE
         unsafe {
             let _ = aeron.close_now();
         }
 
-        // pub2 now holds a dangling pointer. Dropping it calls
-        // aeron_publication_close() on freed memory → SEGFAULT
         drop(pub2); // <-- BOOM: use-after-free
 
-        // Never reached
         teardown_aeron_after_uaf_test(driver, error_handler);
     }
 
@@ -5872,18 +5799,15 @@ mod tests {
             .add_subscription(AERON_IPC_STREAM, 1701, Duration::from_secs(5))
             .unwrap();
 
-        // sanity roundtrip while the driver is up
         let send_start = Instant::now();
         while publisher.offer(b"pre-shutdown").is_err() && send_start.elapsed() < Duration::from_secs(5) {
             sleep(Duration::from_millis(10));
         }
 
-        // kill the driver
         driver.stop_and_join().unwrap();
 
         let pending = aeron.async_add_publication(AERON_IPC_STREAM, 1702);
 
-        // the conductor must notice the driver is gone and invoke the error handler
         let start = Instant::now();
         while errors.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(15) {
             // keep exercising the handles: must return errors, never crash
@@ -5917,16 +5841,6 @@ mod tests {
             Err(e) => assert!(e.is_retryable() || e.is_fatal()), // typed, not UB
         }
     }
-
-    // Handler dependency tracking tests
-    //
-    // These tests verify that handlers registered via add_dependency()
-    // are kept alive correctly. Handlers must survive aeron.close() and
-    // only be released when the Aeron client itself is dropped.
-    //
-    // NOTE: Handler<T> wraps Arc<UnsafeCell<T>>, and UnsafeCell deliberately
-    // doesn't implement Drop (C code mutates handlers through raw pointers).
-    // We track handler lifetime via Arc::strong_count instead of drop counters.
 
     /// Test that a single error handler survives handler clone drops
     /// and persists via dependency tracking.
@@ -5974,7 +5888,6 @@ mod tests {
 
         let local_avail = avail_handler.clone();
 
-        // Create subscription with handlers
         let sub = aeron
             .add_subscription_with_handlers(
                 AERON_IPC_STREAM,
@@ -5985,24 +5898,20 @@ mod tests {
             )
             .unwrap();
 
-        // Handler is held by avail_handler, local_avail, and stored in subscription
         let initial_count = Arc::strong_count(&local_avail.inner);
         assert!(
             initial_count >= 2,
             "Handler should be held by at least avail_handler and local_avail"
         );
 
-        // Close the subscription
         drop(sub);
 
-        // Handler should STILL be alive - tracked by dependencies
         let after_sub_drop = Arc::strong_count(&local_avail.inner);
         assert!(
             after_sub_drop >= 1,
             "Handler must survive subscription drop - still tracked"
         );
 
-        // Drop the Aeron wrapper
         drop(aeron);
 
         teardown_aeron_after_uaf_test(driver, _error_handler);
@@ -6321,7 +6230,6 @@ mod tests {
                     // Page is PROT_NONE, so accessing raw_ptr triggers SIGBUS →
                     // signal handler → "teardown confirmed" → abort() (SIGABRT).
                     let _closed = aeron_publication_is_closed(raw_ptr);
-                    // If we reach here, mprotect worked but nothing crashed.
                     uaf_write_msg(b"*** FAIL: mprotect succeeded but freed access did not crash\n");
                     std::process::abort();
                 }
@@ -6332,7 +6240,6 @@ mod tests {
                 _exit(0);
             }
 
-            // PARENT: wait for child's result
             let mut status: i32 = 0;
             let waited = waitpid(pid, &mut status as *mut i32, 0);
             assert!(waited != -1, "waitpid failed");
@@ -6354,7 +6261,6 @@ mod tests {
             // Child was signalled (WIFSIGNALED).
             let sig = status & 0x7f;
             if sig == 6 {
-                // SIGABRT from uaf_sigbus_handler → teardown PROVEN.
                 eprintln!(
                     "*** PASS: Rc graph teardown proven — child confirmed freed \
                      memory after aeron_close() via mprotect"
