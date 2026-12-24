@@ -1,14 +1,5 @@
 //! # Persistent Subscription Tests
 //!
-//! This module contains unit tests for Aeron persistent subscriptions covering:
-//! 1) Live source subscriptions
-//! 2) Replay to live transitions
-//! 3) Persistent connection recovery
-//! 4) Media driver lifecycle
-//! 5) Archiver integration
-//! 6) Data write/read verification
-//! 7) Error scenarios
-//!
 //! ## Running Tests
 //!
 //! These tests need a running Aeron Archive, which is a **Java** process.
@@ -28,17 +19,11 @@
 mod tests {
     use super::super::test_support::*;
     use super::super::*;
-    use crate::testing::{EmbeddedArchiveMediaDriverProcess, offer_until_sent, valgrind_timeout};
-    use log::info;
+    use crate::testing::{EmbeddedArchiveMediaDriverProcess, valgrind_timeout};
     use serial_test::serial;
-    use std::cell::Cell;
     use std::error::Error;
     use std::ffi::CString;
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::thread::sleep;
-    use std::time::{Duration, Instant};
 
     /// Test that a persistent subscription can join a live stream and consume messages
     #[test]
@@ -46,89 +31,34 @@ mod tests {
     fn test_live_source_subscription() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron_archive, archive_context, _media_driver_archive, archive_error_handler) =
             start_aeron_archive_with_config("archive_live_source", 8000)?;
+        let archive = archive_context.connect(valgrind_timeout(20))?;
 
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(20))
-            .expect("failed to connect to archive");
-
-        let channel = "aeron:ipc";
+        let channel = c"aeron:ipc";
         let stream_id = 1001;
-
-        let subscription_id = retry_archive_op(Instant::now() + Duration::from_secs(15), || {
-            archive.start_recording(
-                &channel.into_c_string(),
-                stream_id,
-                SourceLocation::Local,
-                AutoStop::Enabled,
-            )
-        })?;
-        info!("Started recording subscription_id={}", subscription_id);
-
-        let publication = aeron_archive
-            .async_add_publication(&channel.into_c_string(), stream_id)?
-            .poll_blocking(Duration::from_secs(5))?;
-
-        let start = Instant::now();
-        while !publication.is_connected() && start.elapsed() < Duration::from_secs(5) {
-            sleep(Duration::from_millis(10));
-        }
-        assert!(publication.is_connected());
-
-        let message_count = 10;
+        let (publication, _) = recorded_publication(&aeron_archive, &archive, channel, stream_id)?;
+        wait_for("the recorder to connect", || publication.is_connected().then_some(()));
 
         // Create the subscription BEFORE publishing and wait for its image, so the
         // live IPC subscription actually sees the messages that follow. A live
         // subscription never receives messages published before its image existed.
-        let subscription = aeron_archive
-            .async_add_subscription(&channel.into_c_string(), stream_id)?
-            .poll_blocking(Duration::from_secs(5))?;
+        let subscription = aeron_archive.add_subscription(channel, stream_id, valgrind_timeout(5))?;
+        wait_for("an image before publishing", || {
+            (subscription.image_count().unwrap() > 0).then_some(())
+        });
 
-        #[derive(Default)]
-        struct MessageHandler {
-            count: Cell<usize>,
-        }
-
-        impl AeronFragmentHandlerCallback for MessageHandler {
-            fn handle_aeron_fragment_handler(&mut self, buffer: &[u8], _header: &AeronHeader) {
-                self.count.set(self.count.get() + 1);
-            }
-        }
-
-        let handler = Handler::new(MessageHandler::default());
-
-        let start = Instant::now();
-        while subscription.image_count()? == 0 && start.elapsed() < Duration::from_secs(5) {
-            subscription.poll(&mut *handler.lock(), 10)?;
-            sleep(Duration::from_millis(10));
-        }
-        assert!(
-            subscription.image_count()? > 0,
-            "subscription should have an image before publishing"
-        );
-
+        let message_count = 10;
         for i in 0..message_count {
-            let message = format!("Live Message {}", i);
-            offer_until_sent(|| publication.offer(message.as_bytes()));
-        }
-        info!("Published {} messages", message_count);
-
-        let start = Instant::now();
-        while handler.borrow().count.get() < message_count && start.elapsed() < Duration::from_secs(10) {
-            subscription.poll(&mut *handler.lock(), 10)?;
-            sleep(Duration::from_millis(10));
+            publish(&publication, format!("Live Message {i}").as_bytes());
         }
 
-        assert_eq!(
-            handler.borrow().count.get(),
-            message_count,
-            "Should receive all messages from live stream"
-        );
+        let mut received = 0;
+        wait_for("all messages from the live stream", || {
+            subscription.poll_fragments(|_, _| received += 1, 10).unwrap();
+            (received >= message_count).then_some(())
+        });
+        assert_eq!(received, message_count, "Should receive all messages from live stream");
 
         Ok(())
     }
@@ -139,76 +69,23 @@ mod tests {
     fn test_replay_to_live_transition() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron_archive, archive_context, _media_driver_archive, archive_error_handler) =
             start_aeron_archive_with_config("archive_replay_live", 8100)?;
-
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(20))
-            .expect("failed to connect to archive");
-
-        info!("=== Replay then live consumption ===");
-
-        let channel = "aeron:ipc";
+        let archive = archive_context.connect(valgrind_timeout(20))?;
+        let channel = c"aeron:ipc";
         let stream_id = 1002;
-
-        retry_archive_op(Instant::now() + Duration::from_secs(15), || {
-            archive.start_recording(
-                &channel.into_c_string(),
-                stream_id,
-                SourceLocation::Local,
-                AutoStop::Enabled,
-            )
-        })?;
-
-        let publication = aeron_archive
-            .async_add_publication(&channel.into_c_string(), stream_id)?
-            .poll_blocking(Duration::from_secs(5))?;
-
+        let (publication, recording_id) = recorded_publication(&aeron_archive, &archive, channel, stream_id)?;
         let initial_message_count = 50;
         for i in 0..initial_message_count {
-            let message = format!("Replay Message {}", i);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while publication.offer_raw(message.as_bytes()) <= 0 {
-                if Instant::now() > deadline {
-                    return Err("timed out offering replay message".into());
-                }
-                sleep(Duration::from_millis(10));
-            }
+            publish(&publication, format!("Replay Message {i}").as_bytes());
         }
-        info!("Published {} initial messages for replay", initial_message_count);
-
-        let session_id = publication.get_constants()?.session_id();
-        let counters_reader = aeron_archive.counters_reader();
-        let counter_id = crate::testing::find_counter_id_by_session_blocking(
-            &counters_reader,
-            session_id,
-            None,
-            Duration::from_secs(5),
-        )?;
-
-        let recording_id = RecordingPos::get_recording_id(&counters_reader, counter_id)?;
-        let published_position = publication.position();
-        let start = Instant::now();
-        while counters_reader.get_counter_value(counter_id)? < published_position
-            && start.elapsed() < Duration::from_secs(10)
-        {
-            sleep(Duration::from_millis(10));
-        }
-        info!("Recording ID: {}", recording_id);
+        wait_recorded(&archive, recording_id, publication.position());
 
         let replay_stream_id = 1003;
         let replay_params = AeronArchiveReplayParams::new(-1, i32::MAX, 0, i64::MAX, 0, 0)?;
-        let replay_session_id = retry_archive_op(Instant::now() + Duration::from_secs(15), || {
-            archive.start_replay(recording_id, &channel.into_c_string(), replay_stream_id, &replay_params)
-        })?;
-        let replay_channel = format!("{}?session-id={}", channel, replay_session_id.image_session_id()).into_c_string();
-        let replay_sub = aeron_archive
-            .async_add_subscription(&replay_channel, replay_stream_id)?
-            .poll_blocking(Duration::from_secs(10))?;
+        let replay_session_id = archive.start_replay(recording_id, channel, replay_stream_id, &replay_params)?;
+        let replay_channel = format!("aeron:ipc?session-id={}", replay_session_id.image_session_id()).into_c_string();
+        let replay_sub = aeron_archive.add_subscription(&replay_channel, replay_stream_id, valgrind_timeout(10))?;
 
         #[derive(Default)]
         struct PhaseHandler {
@@ -227,51 +104,24 @@ mod tests {
             }
         }
         let handler = Handler::new(PhaseHandler::default());
-
-        let start = Instant::now();
-        while handler.borrow().replay_count < initial_message_count && start.elapsed() < Duration::from_secs(20) {
-            replay_sub.poll(&mut *handler.lock(), 100)?;
-            sleep(Duration::from_millis(10));
-        }
-        assert!(
-            handler.borrow().replay_count >= initial_message_count,
-            "Should have received all replay messages (got {})",
-            handler.borrow().replay_count
-        );
+        wait_for("all replay messages", || {
+            replay_sub.poll(&mut *handler.lock(), 100).unwrap();
+            (handler.borrow().replay_count >= initial_message_count).then_some(())
+        });
         replay_sub.close()?;
-        info!("Replayed {} messages", handler.borrow().replay_count);
 
-        let subscription = aeron_archive
-            .async_add_subscription(&channel.into_c_string(), stream_id)?
-            .poll_blocking(Duration::from_secs(5))?;
-        let start = Instant::now();
-        while subscription.image_count()? == 0 && start.elapsed() < Duration::from_secs(5) {
-            subscription.poll(&mut *handler.lock(), 10)?;
-            sleep(Duration::from_millis(10));
-        }
-
+        let subscription = aeron_archive.add_subscription(channel, stream_id, valgrind_timeout(5))?;
+        wait_for("the live image", || {
+            (subscription.image_count().unwrap() > 0).then_some(())
+        });
         let live_message_count = 20;
         for i in 0..live_message_count {
-            let message = format!("Live Message {}", i);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while publication.offer_raw(message.as_bytes()) <= 0 {
-                if Instant::now() > deadline {
-                    return Err("timed out offering live message".into());
-                }
-                sleep(Duration::from_millis(10));
-            }
+            publish(&publication, format!("Live Message {i}").as_bytes());
         }
-
-        let start = Instant::now();
-        while handler.borrow().live_count < live_message_count && start.elapsed() < Duration::from_secs(20) {
-            subscription.poll(&mut *handler.lock(), 100)?;
-            sleep(Duration::from_millis(10));
-        }
-        assert!(
-            handler.borrow().live_count >= live_message_count,
-            "Should have received live messages (got {})",
-            handler.borrow().live_count
-        );
+        wait_for("the live messages", || {
+            subscription.poll(&mut *handler.lock(), 100).unwrap();
+            (handler.borrow().live_count >= live_message_count).then_some(())
+        });
 
         Ok(())
     }
@@ -282,53 +132,14 @@ mod tests {
     fn test_a_new_archive_connection_lists_the_earlier_recording() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
-        let (aeron_archive, archive_context, media_driver_archive, archive_error_handler) =
+        let (aeron_archive, archive_context, _media_driver_archive, archive_error_handler) =
             start_aeron_archive_with_config("archive_recovery", 8200)?;
-
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(20))
-            .expect("failed to connect to archive");
-
-        let channel = "aeron:ipc";
-        let stream_id = 1004;
-
-        let subscription_id = retry_archive_op(Instant::now() + Duration::from_secs(15), || {
-            archive.start_recording(
-                &channel.into_c_string(),
-                stream_id,
-                SourceLocation::Local,
-                AutoStop::Enabled,
-            )
-        })?;
-
-        let publication = aeron_archive
-            .async_add_publication(&channel.into_c_string(), stream_id)?
-            .poll_blocking(Duration::from_secs(5))?;
-
-        let message_count = 20;
-        for i in 0..message_count {
-            let message = format!("Message {}", i);
-            offer_until_sent(|| publication.offer(message.as_bytes()));
+        let archive = archive_context.connect(valgrind_timeout(20))?;
+        let (publication, recording_id) = recorded_publication(&aeron_archive, &archive, c"aeron:ipc", 1004)?;
+        for i in 0..20 {
+            publish(&publication, format!("Message {i}").as_bytes());
         }
-
-        let session_id = publication.get_constants()?.session_id();
-        let counters_reader = aeron_archive.counters_reader();
-        let counter_id = crate::testing::find_counter_id_by_session_blocking(
-            &counters_reader,
-            session_id,
-            None,
-            Duration::from_secs(5),
-        )?;
-        let recording_id =
-            crate::testing::get_recording_id_blocking(&counters_reader, counter_id, Duration::from_secs(5))?;
-
         drop(archive);
-
-        info!("Archive closed, simulating connection failure");
 
         let archive_context_reconnect = AeronArchiveContext::new()?;
         archive_context_reconnect.set_aeron(&aeron_archive)?;
@@ -340,21 +151,11 @@ mod tests {
             .set_recording_events_channel(&archive_context.get_recording_events_channel_owned().into_c_string())?;
 
         let archive_reconnected = reconnect(&archive_context_reconnect)?;
-
-        info!("Successfully reconnected to archive");
-
-        let found_recording = Cell::new(false);
+        let mut found_recording = false;
         archive_reconnected.list_recordings_fn(0, i32::MAX, |desc| {
-            if desc.recording_id() == recording_id {
-                found_recording.set(true);
-                info!("Found recording after reconnection: {}", recording_id);
-            }
+            found_recording |= desc.recording_id() == recording_id;
         })?;
-
-        assert!(found_recording.get(), "Should find recording after reconnection");
-
-        drop(media_driver_archive);
-
+        assert!(found_recording, "Should find recording after reconnection");
         Ok(())
     }
 
@@ -364,60 +165,18 @@ mod tests {
     fn test_media_driver_lifecycle() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron_archive, archive_context, media_driver_archive, archive_error_handler) =
             start_aeron_archive_with_config("archive_lifecycle", 8300)?;
-
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(20))
-            .expect("failed to connect to archive");
-
-        info!("Archive connected with ID: {}", archive.get_archive_id());
-
-        let archive_id = archive.get_archive_id();
-        assert!(archive_id > 0, "Archive ID should be positive");
-
-        let channel = "aeron:ipc";
-        let stream_id = 1005;
-
-        let subscription_id = retry_archive_op(Instant::now() + Duration::from_secs(15), || {
-            archive.start_recording(
-                &channel.into_c_string(),
-                stream_id,
-                SourceLocation::Local,
-                AutoStop::Enabled,
-            )
-        })?;
-
-        let publication = aeron_archive
-            .async_add_publication(&channel.into_c_string(), stream_id)?
-            .poll_blocking(Duration::from_secs(5))?;
-
-        let message_count = 5;
-        for i in 0..message_count {
-            let message = format!("Lifecycle Test Message {}", i);
-            offer_until_sent(|| publication.offer(message.as_bytes()));
+        let archive = archive_context.connect(valgrind_timeout(20))?;
+        assert!(archive.get_archive_id() > 0, "Archive ID should be positive");
+        let (publication, _) = recorded_publication(&aeron_archive, &archive, c"aeron:ipc", 1005)?;
+        for i in 0..5 {
+            publish(&publication, format!("Lifecycle Test Message {i}").as_bytes());
         }
-
-        let session_id = publication.get_constants()?.session_id();
-        let counters_reader = aeron_archive.counters_reader();
-        let counter_id = crate::testing::find_counter_id_by_session_blocking(
-            &counters_reader,
-            session_id,
-            None,
-            Duration::from_secs(5),
-        )?;
 
         drop(archive);
         drop(aeron_archive);
-
-        info!("Clean shutdown completed");
-
         drop(media_driver_archive);
-
         Ok(())
     }
 
@@ -427,62 +186,23 @@ mod tests {
     fn test_archiver_integration() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron_archive, archive_context, _media_driver_archive, archive_error_handler) =
             start_aeron_archive_with_config("archive_integration", 8400)?;
-
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(20))
-            .expect("failed to connect to archive");
-
-        let channel = "aeron:ipc";
+        let archive = archive_context.connect(valgrind_timeout(20))?;
+        let channel = c"aeron:ipc";
         let stream_id = 1006;
-
-        let subscription_id = retry_archive_op(Instant::now() + Duration::from_secs(15), || {
-            archive.start_recording(
-                &channel.into_c_string(),
-                stream_id,
-                SourceLocation::Local,
-                AutoStop::Enabled,
-            )
-        })?;
-        info!("Started recording with subscription_id={}", subscription_id);
-
-        let publication = aeron_archive
-            .async_add_publication(&channel.into_c_string(), stream_id)?
-            .poll_blocking(Duration::from_secs(5))?;
-
-        let message_count = 15;
-        for i in 0..message_count {
-            let message = format!("Archive Integration Message {}", i);
-            offer_until_sent(|| publication.offer(message.as_bytes()));
+        let (publication, recording_id) = recorded_publication(&aeron_archive, &archive, channel, stream_id)?;
+        for i in 0..15 {
+            publish(&publication, format!("Archive Integration Message {i}").as_bytes());
         }
 
-        let found_recording = Cell::new(false);
-        archive.list_recordings_fn(0, i32::MAX, |desc| {
-            if desc.stream_id() == stream_id {
-                found_recording.set(true);
-                info!(
-                    "Found recording: id={}, stream_id={}, start_position={}",
-                    desc.recording_id(),
-                    desc.stream_id(),
-                    desc.start_position()
-                );
-            }
-        })?;
+        let mut found_recording = false;
+        archive.list_recordings_fn(0, i32::MAX, |desc| found_recording |= desc.stream_id() == stream_id)?;
+        assert!(found_recording, "Should find recording for our stream");
 
-        assert!(found_recording.get(), "Should find recording for our stream");
-
-        let recording_id = recording_of(&aeron_archive, &archive, publication.session_id())?;
         let published_position = publication.position();
         wait_recorded(&archive, recording_id, published_position);
-
-        retry_archive_op(Instant::now() + Duration::from_secs(15), || {
-            archive.stop_recording_channel_and_stream(&channel.into_c_string(), stream_id)
-        })?;
+        archive.stop_recording_channel_and_stream(channel, stream_id)?;
         wait_stopped(&archive, recording_id, published_position);
 
         Ok(())
@@ -494,126 +214,22 @@ mod tests {
     fn test_data_write_read_verification() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron_archive, archive_context, _media_driver_archive, archive_error_handler) =
             start_aeron_archive_with_config("archive_data_verify", 8500)?;
-
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(20))
-            .expect("failed to connect to archive");
-
-        let channel = "aeron:ipc";
-        let stream_id = 1007;
-
-        let subscription_id = retry_archive_op(Instant::now() + Duration::from_secs(15), || {
-            archive.start_recording(
-                &channel.into_c_string(),
-                stream_id,
-                SourceLocation::Local,
-                AutoStop::Enabled,
-            )
-        })?;
-
-        let publication = aeron_archive
-            .async_add_publication(&channel.into_c_string(), stream_id)?
-            .poll_blocking(Duration::from_secs(5))?;
-
-        struct TestData {
-            sequence: u64,
-            data: String,
-        }
-
-        let test_messages: Vec<TestData> = (0..100)
-            .map(|i| TestData {
-                sequence: i,
-                data: format!("Test Data Message {}", i),
-            })
+        let archive = archive_context.connect(valgrind_timeout(20))?;
+        let (publication, recording_id) = recorded_publication(&aeron_archive, &archive, c"aeron:ipc", 1007)?;
+        let test_messages: Vec<Vec<u8>> = (0..100)
+            .map(|i| format!("{i}:Test Data Message {i}").into_bytes())
             .collect();
-
-        for msg in &test_messages {
-            let serialized = format!("{}:{}", msg.sequence, msg.data);
-            offer_until_sent(|| publication.offer(serialized.as_bytes()));
+        for message in &test_messages {
+            publish(&publication, message);
         }
-        info!("Published {} test messages", test_messages.len());
-
-        let session_id = publication.get_constants()?.session_id();
-        let counters_reader = aeron_archive.counters_reader();
-        let counter_id = crate::testing::find_counter_id_by_session_blocking(
-            &counters_reader,
-            session_id,
-            None,
-            Duration::from_secs(5),
-        )?;
-        let recording_id =
-            crate::testing::get_recording_id_blocking(&counters_reader, counter_id, Duration::from_secs(5))?;
-
         // Wait for the recording to capture everything we published before replaying,
         // otherwise the replay only sees a partial recording.
-        let published_position = publication.position();
-        let start = Instant::now();
-        while counters_reader.get_counter_value(counter_id)? < published_position
-            && start.elapsed() < Duration::from_secs(10)
-        {
-            sleep(Duration::from_millis(10));
-        }
+        wait_recorded(&archive, recording_id, publication.position());
 
-        let replay_stream_id = 1008;
-        let replay_params = AeronArchiveReplayParams::new(-1, i32::MAX, 0, i64::MAX, 0, 0)?;
-
-        let replay_session_id = retry_archive_op(Instant::now() + Duration::from_secs(15), || {
-            archive.start_replay(recording_id, &channel.into_c_string(), replay_stream_id, &replay_params)
-        })?;
-
-        let replay_channel = format!("{}?session-id={}", channel, replay_session_id.image_session_id()).into_c_string();
-
-        let subscription = aeron_archive
-            .async_add_subscription(&replay_channel, replay_stream_id)?
-            .poll_blocking(Duration::from_secs(10))?;
-
-        #[derive(Default)]
-        struct VerificationHandler {
-            received: Vec<(u64, String)>,
-        }
-
-        impl AeronFragmentHandlerCallback for VerificationHandler {
-            fn handle_aeron_fragment_handler(&mut self, buffer: &[u8], _header: &AeronHeader) {
-                if let Ok(s) = std::str::from_utf8(buffer) {
-                    if let Some(colon_pos) = s.find(':') {
-                        if let Ok(seq) = s[..colon_pos].parse::<u64>() {
-                            let data = &s[colon_pos + 1..];
-                            self.received.push((seq, data.to_string()));
-                        }
-                    }
-                }
-            }
-        }
-
-        let handler = Handler::new(VerificationHandler::default());
-
-        let start = Instant::now();
-        while handler.borrow().received.len() < test_messages.len() && start.elapsed() < Duration::from_secs(20) {
-            subscription.poll(&mut *handler.lock(), 100)?;
-            sleep(Duration::from_millis(10));
-        }
-
-        assert_eq!(
-            handler.borrow().received.len(),
-            test_messages.len(),
-            "Should receive all test messages"
-        );
-
-        for (i, (seq, data)) in handler.borrow().received.iter().enumerate() {
-            assert_eq!(*seq, i as u64, "Sequence number should match");
-            assert_eq!(*data, format!("Test Data Message {}", i), "Data content should match");
-        }
-
-        info!("Data verification completed successfully");
-
-        subscription.close()?;
-
+        let received = replay_all(&aeron_archive, &archive, recording_id, publication.position(), 1008)?;
+        assert_eq!(received, test_messages);
         Ok(())
     }
 
@@ -623,16 +239,9 @@ mod tests {
     fn test_invalid_channel_configuration() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron_archive, archive_context, _media_driver_archive, archive_error_handler) =
             start_aeron_archive_with_config("archive_errors", 8600)?;
-
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(20))
-            .expect("failed to connect to archive");
+        let archive = archive_context.connect(valgrind_timeout(20))?;
 
         let invalid_channel = c"invalid:channel:format";
         let result = archive.start_recording(&invalid_channel, 1009, SourceLocation::Local, AutoStop::Enabled);
@@ -641,7 +250,6 @@ mod tests {
             result.is_err(),
             "Should fail to start recording with invalid channel format"
         );
-        info!("Correctly rejected invalid channel format");
 
         let nonexistent_channel = c"aeron:udp?endpoint=localhost:99999";
         let error = archive
@@ -665,36 +273,21 @@ mod tests {
     fn test_subscription_failure_handling() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron_archive, archive_context, _media_driver_archive, archive_error_handler) =
             start_aeron_archive_with_config("archive_sub_errors", 8700)?;
-
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(20))
-            .expect("failed to connect to archive");
-
-        let invalid_channel = c"aeron:ipc";
-        let invalid_stream_id = 9999;
-
-        let subscription_result = aeron_archive.async_add_subscription(&invalid_channel, invalid_stream_id);
-
-        let async_sub = subscription_result?;
+        let archive = archive_context.connect(valgrind_timeout(20))?;
 
         // A subscription to a stream with no publisher is valid in Aeron. It
-        // never receives an image. poll_blocking resolves the async connector once
-        // the subscription is registered (not on image availability). The driver answers in
+        // never receives an image. The call returns once the subscription is
+        // registered (not on image availability). The driver answers in
         // order, so an image for the stream would be here once a later request is answered
-        let subscription = async_sub.poll_blocking(Duration::from_secs(2))?;
-        aeron_archive.add_publication(&invalid_channel, 9998, Duration::from_secs(5))?;
+        let subscription = aeron_archive.add_subscription(c"aeron:ipc", 9999, valgrind_timeout(2))?;
+        aeron_archive.add_publication(c"aeron:ipc", 9998, valgrind_timeout(5))?;
         assert_eq!(
             subscription.image_count()?,
             0,
             "Should have no image on a stream with no publisher"
         );
-        info!("Correctly observed no image on non-existent stream");
 
         Ok(())
     }
@@ -705,72 +298,30 @@ mod tests {
     fn test_recording_position_validation() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron_archive, archive_context, _media_driver_archive, archive_error_handler) =
             start_aeron_archive_with_config("archive_pos_validate", 8800)?;
-
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(20))
-            .expect("failed to connect to archive");
-
-        let channel = "aeron:ipc";
-        let stream_id = 1012;
-
-        let subscription_id = retry_archive_op(Instant::now() + Duration::from_secs(15), || {
-            archive.start_recording(
-                &channel.into_c_string(),
-                stream_id,
-                SourceLocation::Local,
-                AutoStop::Enabled,
-            )
-        })?;
-
-        let publication = aeron_archive
-            .async_add_publication(&channel.into_c_string(), stream_id)?
-            .poll_blocking(Duration::from_secs(5))?;
-
-        let message_count = 10;
-        for i in 0..message_count {
-            let message = format!("Position Test Message {}", i);
-            offer_until_sent(|| publication.offer(message.as_bytes()));
+        let archive = archive_context.connect(valgrind_timeout(20))?;
+        let channel = c"aeron:ipc";
+        let (publication, recording_id) = recorded_publication(&aeron_archive, &archive, channel, 1012)?;
+        for i in 0..10 {
+            publish(&publication, format!("Position Test Message {i}").as_bytes());
         }
-
-        let session_id = publication.get_constants()?.session_id();
-        let counters_reader = aeron_archive.counters_reader();
-        let counter_id = crate::testing::find_counter_id_by_session_blocking(
-            &counters_reader,
-            session_id,
-            None,
-            Duration::from_secs(5),
-        )?;
-        let mut recording_position = counters_reader.get_counter_value(counter_id)?;
-        let start = Instant::now();
-        while recording_position <= 0 && start.elapsed() < Duration::from_secs(5) {
-            sleep(Duration::from_millis(10));
-            recording_position = counters_reader.get_counter_value(counter_id)?;
-        }
-
-        info!("Recording position: {}", recording_position);
+        let recording_position = publication.position();
         assert!(recording_position > 0, "Recording position should be positive");
-
-        let recording_id =
-            crate::testing::get_recording_id_blocking(&counters_reader, counter_id, Duration::from_secs(5))?;
+        wait_recorded(&archive, recording_id, recording_position);
 
         // A position past the end that is a whole number of frames, so only the range check can refuse it
         let beyond_end = recording_position + 320 * 32;
         let replay_params = AeronArchiveReplayParams::new(-1, i32::MAX, beyond_end, 100, 0, 0)?;
         let error = archive
-            .start_replay(recording_id, &channel.into_c_string(), 1013, &replay_params)
+            .start_replay(recording_id, channel, 1013, &replay_params)
             .expect_err("replay from beyond the recorded position should fail");
         assert_eq!(error.code, AeronArchiveErrorCode::InvalidPosition, "{error}");
 
         // A position inside a frame is refused too
         let replay_params = AeronArchiveReplayParams::new(-1, i32::MAX, 16, 100, 0, 0)?;
         let error = archive
-            .start_replay(recording_id, &channel.into_c_string(), 1013, &replay_params)
+            .start_replay(recording_id, channel, 1013, &replay_params)
             .expect_err("replay from inside a frame should fail");
         assert!(error.to_string().contains("FRAME_ALIGNMENT"), "{error}");
 
@@ -783,115 +334,38 @@ mod tests {
     fn test_concurrent_subscriptions() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron_archive, archive_context, _media_driver_archive, archive_error_handler) =
             start_aeron_archive_with_config("archive_concurrent", 8900)?;
-
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(20))
-            .expect("failed to connect to archive");
-
-        let channel = "aeron:ipc";
+        let archive = archive_context.connect(valgrind_timeout(20))?;
+        let channel = c"aeron:ipc";
         let stream_id = 1014;
-
-        let subscription_id = retry_archive_op(Instant::now() + Duration::from_secs(15), || {
-            archive.start_recording(
-                &channel.into_c_string(),
-                stream_id,
-                SourceLocation::Local,
-                AutoStop::Enabled,
-            )
-        })?;
-
-        let publication = aeron_archive
-            .async_add_publication(&channel.into_c_string(), stream_id)?
-            .poll_blocking(Duration::from_secs(5))?;
+        let (publication, _) = recorded_publication(&aeron_archive, &archive, channel, stream_id)?;
 
         // Create multiple concurrent subscriptions BEFORE publishing and wait for
         // each to have an image, so every live IPC subscription sees the messages
         // that follow. A live subscription never receives messages published
         // before its image existed.
-        let num_subscriptions = 3;
         let mut subscriptions = Vec::new();
-        let mut handlers = Vec::new();
-
-        for _ in 0..num_subscriptions {
-            #[derive(Default)]
-            struct ConcurrentHandler {
-                count: Cell<usize>,
-            }
-
-            impl AeronFragmentHandlerCallback for ConcurrentHandler {
-                fn handle_aeron_fragment_handler(&mut self, buffer: &[u8], _header: &AeronHeader) {
-                    self.count.set(self.count.get() + 1);
-                }
-            }
-
-            let handler = Handler::new(ConcurrentHandler::default());
-            handlers.push(handler);
-
-            let sub = aeron_archive
-                .async_add_subscription(&channel.into_c_string(), stream_id)?
-                .poll_blocking(Duration::from_secs(5))?;
-
-            subscriptions.push(sub);
+        for _ in 0..3 {
+            subscriptions.push(aeron_archive.add_subscription(channel, stream_id, valgrind_timeout(5))?);
         }
-
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
-            let mut all_ready = true;
-            for (i, sub) in subscriptions.iter_mut().enumerate() {
-                sub.poll(&mut *handlers[i].lock(), 10)?;
-                if sub.image_count()? == 0 {
-                    all_ready = false;
-                }
-            }
-            if all_ready {
-                break;
-            }
-            sleep(Duration::from_millis(10));
+        for subscription in &subscriptions {
+            wait_for("an image for each subscription", || {
+                (subscription.image_count().unwrap() > 0).then_some(())
+            });
         }
 
         let message_count = 50;
         for i in 0..message_count {
-            let message = format!("Concurrent Test Message {}", i);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while publication.offer_raw(message.as_bytes()) <= 0 {
-                if Instant::now() > deadline {
-                    return Err(format!("timed out offering concurrent message {i}").into());
-                }
-                sleep(Duration::from_millis(10));
-            }
+            publish(&publication, format!("Concurrent Test Message {i}").as_bytes());
         }
-
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(10) {
-            for (i, sub) in subscriptions.iter_mut().enumerate() {
-                sub.poll(&mut *handlers[i].lock(), 10)?;
-            }
-            sleep(Duration::from_millis(10));
-
-            let all_complete = handlers.iter().all(|h| h.borrow().count.get() >= message_count);
-            if all_complete {
-                break;
-            }
+        for subscription in &subscriptions {
+            let mut received = 0;
+            wait_for("all messages on each subscription", || {
+                subscription.poll_fragments(|_, _| received += 1, 10).unwrap();
+                (received >= message_count).then_some(())
+            });
         }
-
-        for (i, handler) in handlers.iter().enumerate() {
-            assert!(
-                handler.borrow().count.get() >= message_count,
-                "Subscription {} should have received all messages",
-                i
-            );
-            info!("Subscription {} received {} messages", i, handler.borrow().count.get());
-        }
-
-        for sub in subscriptions {}
-        for handler in handlers {}
-
         Ok(())
     }
 
@@ -907,141 +381,50 @@ mod tests {
     fn test_persistent_subscription_listener_live_joined() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron_archive, archive_context, _media_driver_archive, archive_error_handler) =
             start_aeron_archive_with_config("ps_listener", 9700)?;
-
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(20))
-            .expect("failed to connect to archive");
-
-        let live_channel = "aeron:ipc";
+        let archive = archive_context.connect(valgrind_timeout(20))?;
         let stream_id = 3001;
-        retry_archive_op(Instant::now() + Duration::from_secs(15), || {
-            archive.start_recording(
-                &live_channel.into_c_string(),
-                stream_id,
-                SourceLocation::Local,
-                AutoStop::Enabled,
-            )
-        })?;
-
-        let publication = aeron_archive
-            .async_add_publication(&live_channel.into_c_string(), stream_id)?
-            .poll_blocking(Duration::from_secs(5))?;
-        let start = Instant::now();
-        while !publication.is_connected() && start.elapsed() < Duration::from_secs(5) {
-            sleep(Duration::from_millis(10));
-        }
-        assert!(publication.is_connected());
-
+        let (publication, recording_id) = recorded_publication(&aeron_archive, &archive, c"aeron:ipc", stream_id)?;
         for i in 0..10 {
-            let message = format!("Seed-{}", i);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while publication.offer_raw(message.as_bytes()) <= 0 {
-                if Instant::now() > deadline {
-                    return Err("timed out offering seed message".into());
-                }
-                sleep(Duration::from_millis(10));
-            }
+            publish(&publication, format!("Seed-{i}").as_bytes());
         }
+        wait_recorded(&archive, recording_id, publication.position());
 
-        let session_id = publication.get_constants()?.session_id();
-        let counters_reader = aeron_archive.counters_reader();
-        let counter_id = crate::testing::find_counter_id_by_session_blocking(
-            &counters_reader,
-            session_id,
-            None,
-            Duration::from_secs(5),
-        )?;
-        let recording_id =
-            crate::testing::get_recording_id_blocking(&counters_reader, counter_id, Duration::from_secs(5))?;
-        let published_position = publication.position();
-        let start = Instant::now();
-        while counters_reader.get_counter_value(counter_id)? < published_position
-            && start.elapsed() < Duration::from_secs(10)
-        {
-            sleep(Duration::from_millis(10));
-        }
-        info!("listener test recording_id={}", recording_id);
-
-        // Listener that records lifecycle events into shared counters so the test
-        // thread can observe them (the C callbacks fire on the conductor/poll path).
-        struct CountingListener {
-            joined: Arc<AtomicUsize>,
-            errors: Arc<Mutex<Vec<(i32, String)>>>,
-        }
-        impl PersistentSubscriptionListener for CountingListener {
-            fn on_live_joined(&self) {
-                info!("on_live_joined");
-                self.joined.fetch_add(1, Ordering::SeqCst);
-            }
-            fn on_live_left(&self) {
-                info!("on_live_left");
-            }
-            fn on_error(&self, code: i32, msg: &str) {
-                info!("on_error {} {}", code, msg);
-                self.errors.lock().unwrap().push((code, msg.to_string()));
-            }
-        }
-
-        let joined = Arc::new(AtomicUsize::new(0));
-        let errors: Arc<Mutex<Vec<(i32, String)>>> = Arc::new(Mutex::new(Vec::new()));
-
+        let events = Rc::new(Events::default());
         let ps = PersistentSubscriptionBuilder::new()?
             .aeron(&aeron_archive)?
             .archive_context(&archive_context)?
-            .live_channel(live_channel)?
+            .live_channel("aeron:ipc")?
             .live_stream_id(stream_id)
             .replay_channel("aeron:udp?endpoint=127.0.0.1:0")?
             .replay_stream_id(stream_id + 1)
             .start_position(StartPosition::At(0))
             .recording_id(recording_id)
-            .listener(CountingListener {
-                joined: joined.clone(),
-                errors: errors.clone(),
-            })
+            .listener(events.clone())
             .build()?;
 
         // Drive the persistent subscription: keep the live stream active by
         // publishing, and poll so it replays then joins live. Aeron types are
         // !Send, so this all happens on the test thread. `ps.poll_messages()` drives
         // its own archive client.
-        let mut i = 0;
-        let start = Instant::now();
-        while !ps.is_live() && start.elapsed() < Duration::from_secs(30) {
-            if ps.has_failed() {
-                panic!(
-                    "persistent subscription failed: {:?}; listener errors: {:?}",
-                    ps.get_failure_reason_owned(),
-                    errors.lock().unwrap().clone()
-                );
-            }
-            let _ = publication.offer_raw(format!("Live-{i}").as_bytes());
-            i += 1;
-            if ps.poll_messages(|_buffer, _header| {}, 100)?.is_idle() {
-                sleep(Duration::from_millis(1));
-            }
-        }
-
-        let join_count = joined.load(Ordering::SeqCst);
-        let errs = errors.lock().unwrap().clone();
-
+        wait_for("the subscription to join live", || {
+            assert!(
+                !ps.has_failed(),
+                "persistent subscription failed: {:?}; listener errors: {:?}",
+                ps.get_failure_reason_owned(),
+                events.errors.borrow()
+            );
+            publication.offer_raw(b"Live");
+            ps.poll_messages(|_, _| {}, 100).unwrap();
+            ps.is_live().then_some(())
+        });
         ps.close()?;
-        drop(publication);
-        drop(archive);
-        drop(aeron_archive);
-
         assert!(
-            join_count >= 1,
+            events.joined.get() >= 1,
             "on_live_joined did not fire; listener errors: {:?}",
-            errs
+            events.errors.borrow()
         );
-        info!("on_live_joined fired {} time(s)", join_count);
-
         Ok(())
     }
 
@@ -1052,15 +435,9 @@ mod tests {
     fn new_with_aeron_gives_the_subscription_and_context_one_client() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron, archive_context, _media_driver_archive, _archive_error_handler) =
             start_aeron_archive_with_config("ps_new_with_aeron", 9796)?;
-        let other_context = AeronContext::new()?;
-        other_context.set_dir(&aeron.context().get_dir_owned().into_c_string())?;
-        let other = Aeron::new(&other_context)?;
-        other.start()?;
+        let other = Aeron::connect_dir(&aeron.context().get_dir_owned())?;
 
         let builder = PersistentSubscriptionBuilder::new_with_aeron(&archive_context, &other)?;
         assert_eq!(archive_context.get_aeron().unwrap().get_inner(), other.get_inner());
@@ -1089,15 +466,9 @@ mod tests {
     fn building_leaves_the_callers_archive_context_on_its_own_client() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron, archive_context, _media_driver_archive, _archive_error_handler) =
             start_aeron_archive_with_config("ps_context_client", 9795)?;
-        let other_context = AeronContext::new()?;
-        other_context.set_dir(&aeron.context().get_dir_owned().into_c_string())?;
-        let other = Aeron::new(&other_context)?;
-        other.start()?;
+        let other = Aeron::connect_dir(&aeron.context().get_dir_owned())?;
         assert_eq!(archive_context.get_aeron().unwrap().get_inner(), aeron.get_inner());
 
         let ps = PersistentSubscriptionBuilder::new()?
@@ -1120,14 +491,11 @@ mod tests {
     fn replacing_a_builder_counter_closes_the_replaced_one() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron, _archive_context, _media_driver_archive, _archive_error_handler) =
             start_aeron_archive_with_config("ps_counter_replace", 9760)?;
         let state_type = AeronCounterTypeId::ArchivePersistentSubscriptionState.code();
-        let replaced = aeron.add_counter(state_type, &[], "replaced", Duration::from_secs(5))?;
-        let kept = aeron.add_counter(state_type, &[], "kept", Duration::from_secs(5))?;
+        let replaced = aeron.add_counter(state_type, &[], "replaced", valgrind_timeout(5))?;
+        let kept = aeron.add_counter(state_type, &[], "kept", valgrind_timeout(5))?;
         // A counter with another live clone is refused: C will close it
         let clone = kept.clone();
         let refused = PersistentSubscriptionBuilder::new()?.state_counter(clone);
@@ -1145,16 +513,9 @@ mod tests {
             });
             found
         };
-        let start = Instant::now();
-        while open("replaced") || open("kept") {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "replaced open: {}, kept open: {}",
-                open("replaced"),
-                open("kept")
-            );
-            sleep(Duration::from_millis(10));
-        }
+        wait_for("both counters to close", || {
+            (!open("replaced") && !open("kept")).then_some(())
+        });
         Ok(())
     }
 
@@ -1165,9 +526,6 @@ mod tests {
     fn persistent_subscription_keeps_its_archive_context_open() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron, archive_context, _media_driver_archive, _archive_error_handler) =
             start_aeron_archive_with_config("ps_context_anchor", 9790)?;
         let ps = {
@@ -1201,9 +559,6 @@ mod tests {
     fn persistent_subscription_keeps_its_aeron_client_open() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().ok();
-
         let (aeron, archive_context, _media_driver_archive, _archive_error_handler) =
             start_aeron_archive_with_config("ps_aeron_anchor", 9750)?;
         let ps = PersistentSubscriptionBuilder::new()?

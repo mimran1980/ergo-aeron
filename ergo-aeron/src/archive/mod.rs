@@ -86,8 +86,6 @@ mod custom_tests;
 #[cfg(test)]
 mod recovery_tests;
 
-#[cfg(test)]
-use std::cell::Cell;
 use std::os::raw::c_int;
 use std::sync::atomic::Ordering;
 #[cfg(test)]
@@ -1695,43 +1693,28 @@ mod tests {
     #[serial]
     fn archive_errors_use_native_codes_for_blocking_and_unsolicited_responses() -> Result<(), Box<dyn Error>> {
         crate::skip_unless_java!();
-        let (aeron, context, driver, publication_errors, errors) = start_aeron_archive()?;
-        let result = (|| -> Result<(), Box<dyn Error>> {
-            let archive = context.connect(valgrind_timeout(30))?;
-            let error = archive.get_start_position(i64::MAX).unwrap_err();
-            assert_eq!(error.code, AeronArchiveErrorCode::UnknownRecording);
-            let error: AeronCError = error.into();
-            assert_eq!(error.code, -AERON_ARCHIVE_ERROR_CODE_UNKNOWN_RECORDING);
+        let (aeron, context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        let archive = context.connect(valgrind_timeout(30))?;
+        let error = archive.get_start_position(i64::MAX).unwrap_err();
+        assert_eq!(error.code, AeronArchiveErrorCode::UnknownRecording);
+        let error: AeronCError = error.into();
+        assert_eq!(error.code, -AERON_ARCHIVE_ERROR_CODE_UNKNOWN_RECORDING);
 
-            // Leave the previous error in TLS. The unsolicited response has a
-            // different code, which must come from the response poller.
-            let correlation = aeron.next_correlation_id();
-            let proxy = archive.proxy();
-            let deadline = Instant::now() + valgrind_timeout(60);
-            while !proxy.stop_recording_subscription(correlation, i64::MAX.into()) {
-                assert!(Instant::now() < deadline, "could not publish the Archive request");
-                sleep(Duration::from_millis(1));
-            }
-            let error = loop {
-                if let Some(error) = archive.poll_for_error()? {
-                    break error;
-                }
-                assert!(Instant::now() < deadline, "Archive error response did not arrive");
-                sleep(Duration::from_millis(1));
-            };
-            assert_eq!(error.code, AeronArchiveErrorCode::UnknownSubscription);
-            assert!(!error.message.is_empty());
-            assert!(!error.message.contains("errorCode="));
-            assert!(archive.poll_for_error()?.is_none());
-
-            Ok(())
-        })();
-        drop(context);
-        drop(aeron);
-        drop(driver);
-        drop(publication_errors);
-        drop(errors);
-        result
+        // Leave the previous error in TLS. The unsolicited response has a
+        // different code, which must come from the response poller.
+        let correlation = aeron.next_correlation_id();
+        let proxy = archive.proxy();
+        wait_for("the Archive request to go out", || {
+            proxy
+                .stop_recording_subscription(correlation, i64::MAX.into())
+                .then_some(())
+        });
+        let error = wait_for("the Archive's error response", || archive.poll_for_error().unwrap());
+        assert_eq!(error.code, AeronArchiveErrorCode::UnknownSubscription);
+        assert!(!error.message.is_empty());
+        assert!(!error.message.contains("errorCode="));
+        assert!(archive.poll_for_error()?.is_none());
+        Ok(())
     }
 
     #[test]
@@ -1859,13 +1842,9 @@ mod tests {
     #[serial_test::serial]
     fn archive_propagates_its_client_name_and_control_session_info() -> Result<(), Box<dyn std::error::Error>> {
         let (client, original_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
-        let request = original_context.get_control_request_channel_owned().into_c_string();
-        let response = original_context.get_control_response_channel_owned().into_c_string();
 
         // Without a Rust-owned client the connect fails at once instead of timing out
-        let context = AeronArchiveContext::new()?;
-        context.set_control_request_channel(&request)?;
-        context.set_control_response_channel(&response)?;
+        let context = context_for_same_archive(&original_context)?;
         let start = std::time::Instant::now();
         let error = context
             .connect(valgrind_timeout(30))
@@ -1876,10 +1855,8 @@ mod tests {
         assert!(start.elapsed() < valgrind_timeout(15));
 
         for name in [None, Some(c"upstream-port")] {
-            let context = AeronArchiveContext::new()?;
+            let context = context_for_same_archive(&original_context)?;
             context.set_aeron(&client)?;
-            context.set_control_request_channel(&request)?;
-            context.set_control_response_channel(&response)?;
             if let Some(name) = name {
                 context.set_client_name(name)?;
             }
@@ -1887,8 +1864,7 @@ mod tests {
             let reader = client.counters_reader();
             // The Archive allocates the counter on its own thread; on a loaded host it can come
             // after the connect returns
-            let start = Instant::now();
-            let label = loop {
+            let label = wait_for("the Archive control session counter", || {
                 let mut label = None;
                 reader.foreach_typed_counter_fn(|_, _, counter_type, key, text| {
                     if counter_type == AeronCounterTypeId::ArchiveControlSession
@@ -1898,14 +1874,8 @@ mod tests {
                         label = Some(text.to_owned());
                     }
                 });
-                if let Some(label) = label {
-                    break label;
-                }
-                if start.elapsed() > valgrind_timeout(60) {
-                    return Err("Archive control session counter is missing".into());
-                }
-                thread::yield_now();
-            };
+                label
+            });
             assert!(
                 label.contains(&format!("name={} version=", context.get_client_name_owned())),
                 "{label}"
@@ -1922,125 +1892,109 @@ mod tests {
     #[serial_test::serial]
     fn persistent_subscription_context_closes_and_the_archive_context_builds_again()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (aeron, archive_context, media_driver, publication_errors, errors) = start_aeron_archive()?;
-        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-            // Rust owns the context after `build`, so closing the first subscription must leave
-            // the archive context free for a second build
-            for _ in 0..2 {
-                let subscription = PersistentSubscriptionBuilder::new_with_aeron(&archive_context, &aeron)?
-                    .recording_id(42)
-                    .live_channel("aeron:ipc")?
-                    .live_stream_id(7)
-                    .replay_channel("aeron:ipc")?
-                    .replay_stream_id(8)
-                    .build()?;
-                let borrowed = subscription.get_persistent_subscription_context();
-                assert!(!borrowed.is_null());
-                subscription.close()?;
-            }
-            Ok(())
-        })();
-        drop(aeron);
-        drop(archive_context);
-        drop(media_driver);
-        drop(publication_errors);
-        drop(errors);
-        result
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        // Rust owns the context after `build`, so closing the first subscription must leave
+        // the archive context free for a second build
+        for _ in 0..2 {
+            let subscription = PersistentSubscriptionBuilder::new_with_aeron(&archive_context, &aeron)?
+                .recording_id(42)
+                .live_channel("aeron:ipc")?
+                .live_stream_id(7)
+                .replay_channel("aeron:ipc")?
+                .replay_stream_id(8)
+                .build()?;
+            let borrowed = subscription.get_persistent_subscription_context();
+            assert!(!borrowed.is_null());
+            subscription.close()?;
+        }
+        Ok(())
     }
 
     #[test]
     #[serial_test::serial]
     fn recording_counter_lookup_isolates_archives_and_copies_source_identity() -> Result<(), Box<dyn std::error::Error>>
     {
-        let (aeron, archive_context, media_driver, publication_errors, errors) = start_aeron_archive()?;
-        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-            let make_key = |archive_id: i64| {
-                let mut key = Vec::from(42_i64.to_ne_bytes());
-                key.extend_from_slice(&7_i32.to_ne_bytes());
-                key.extend_from_slice(&3_i32.to_ne_bytes());
-                key.extend_from_slice(b"ipc");
-                key.extend_from_slice(&archive_id.to_ne_bytes());
-                key
-            };
-            let first = aeron.add_counter(
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        let make_key = |archive_id: i64| {
+            let mut key = Vec::from(42_i64.to_ne_bytes());
+            key.extend_from_slice(&7_i32.to_ne_bytes());
+            key.extend_from_slice(&3_i32.to_ne_bytes());
+            key.extend_from_slice(b"ipc");
+            key.extend_from_slice(&archive_id.to_ne_bytes());
+            key
+        };
+        let first = aeron.add_counter(
+            AeronCounterTypeId::ArchiveRecordingPosition.code(),
+            &make_key(10),
+            "first archive",
+            valgrind_timeout(60),
+        )?;
+        let second = aeron.add_counter(
+            AeronCounterTypeId::ArchiveRecordingPosition.code(),
+            &make_key(20),
+            "second archive",
+            valgrind_timeout(60),
+        )?;
+        let reader = aeron.counters_reader();
+        let first_id = first.get_constants()?.counter_id();
+        let second_id = second.get_constants()?.counter_id();
+        for (archive_id, expected) in [
+            (Some(10), Some(first_id)),
+            (Some(20), Some(second_id)),
+            (None, Some(first_id)),
+            (Some(30), None),
+        ] {
+            assert_eq!(
+                RecordingPos::find_counter_id_by_session(&reader, 7, archive_id),
+                expected
+            );
+            assert_eq!(
+                RecordingPos::find_counter_id_by_recording_id(&reader, 42, archive_id),
+                expected
+            );
+            let found = testing::find_counter_id_by_session_blocking(&reader, 7, archive_id, Duration::ZERO);
+            match expected {
+                Some(expected) => assert_eq!(found?, expected),
+                None => assert_eq!(found.unwrap_err().kind(), AeronErrorType::TimedOut),
+            }
+        }
+        assert_eq!(RecordingPos::find_counter_id_by_session(&reader, 99, None), None);
+        assert_eq!(RecordingPos::find_counter_id_by_recording_id(&reader, 99, None), None);
+        for (capacity, expected) in [(0, &b""[..]), (1, &b"\0"[..]), (3, &b"ip\0"[..]), (4, &b"ipc\0"[..])] {
+            let mut buffer = vec![0xff; capacity];
+            let copied = RecordingPos::get_source_identity(&reader, second_id, &mut buffer)?;
+            assert_eq!(copied, capacity.saturating_sub(1).min(3));
+            assert_eq!(buffer, expected);
+        }
+        assert!(RecordingPos::get_source_identity(&reader, -1, &mut [0; 4]).is_err());
+        // Upstream rejects negative lengths and clamps corrupt positive lengths
+        // before copying bytes from the fixed-size counter key.
+        for length in [-13_i32, 1_000_000] {
+            let mut key = [b'x'; AERON_COUNTER_MAX_KEY_LENGTH];
+            key[..8].copy_from_slice(&43_i64.to_ne_bytes());
+            key[8..12].copy_from_slice(&8_i32.to_ne_bytes());
+            key[12..16].copy_from_slice(&length.to_ne_bytes());
+            let counter = aeron.add_counter(
                 AeronCounterTypeId::ArchiveRecordingPosition.code(),
-                &make_key(10),
-                "first archive",
+                &key,
+                "malformed source identity",
                 valgrind_timeout(60),
             )?;
-            let second = aeron.add_counter(
-                AeronCounterTypeId::ArchiveRecordingPosition.code(),
-                &make_key(20),
-                "second archive",
-                valgrind_timeout(60),
-            )?;
-            let reader = aeron.counters_reader();
-            let first_id = first.get_constants()?.counter_id();
-            let second_id = second.get_constants()?.counter_id();
-            for (archive_id, expected) in [
-                (Some(10), Some(first_id)),
-                (Some(20), Some(second_id)),
-                (None, Some(first_id)),
-                (Some(30), None),
-            ] {
-                assert_eq!(
-                    RecordingPos::find_counter_id_by_session(&reader, 7, archive_id),
-                    expected
-                );
-                assert_eq!(
-                    RecordingPos::find_counter_id_by_recording_id(&reader, 42, archive_id),
-                    expected
-                );
-                let found = testing::find_counter_id_by_session_blocking(&reader, 7, archive_id, Duration::ZERO);
-                match expected {
-                    Some(expected) => assert_eq!(found?, expected),
-                    None => assert_eq!(found.unwrap_err().kind(), AeronErrorType::TimedOut),
-                }
+            let mut destination = [0x5a; 128];
+            let result =
+                RecordingPos::get_source_identity(&reader, counter.get_constants()?.counter_id(), &mut destination);
+            if length < 0 {
+                assert!(result.is_err());
+                assert_eq!(destination, [0x5a; 128]);
+            } else {
+                let maximum = key.len() - 16 - std::mem::size_of::<i64>();
+                assert_eq!(result?, maximum);
+                assert_eq!(&destination[..maximum], vec![b'x'; maximum]);
+                assert_eq!(destination[maximum], 0);
+                assert!(destination[maximum + 1..].iter().all(|byte| *byte == 0x5a));
             }
-            assert_eq!(RecordingPos::find_counter_id_by_session(&reader, 99, None), None);
-            assert_eq!(RecordingPos::find_counter_id_by_recording_id(&reader, 99, None), None);
-            for (capacity, expected) in [(0, &b""[..]), (1, &b"\0"[..]), (3, &b"ip\0"[..]), (4, &b"ipc\0"[..])] {
-                let mut buffer = vec![0xff; capacity];
-                let copied = RecordingPos::get_source_identity(&reader, second_id, &mut buffer)?;
-                assert_eq!(copied, capacity.saturating_sub(1).min(3));
-                assert_eq!(buffer, expected);
-            }
-            assert!(RecordingPos::get_source_identity(&reader, -1, &mut [0; 4]).is_err());
-            // Upstream rejects negative lengths and clamps corrupt positive lengths
-            // before copying bytes from the fixed-size counter key.
-            for length in [-13_i32, 1_000_000] {
-                let mut key = [b'x'; AERON_COUNTER_MAX_KEY_LENGTH];
-                key[..8].copy_from_slice(&43_i64.to_ne_bytes());
-                key[8..12].copy_from_slice(&8_i32.to_ne_bytes());
-                key[12..16].copy_from_slice(&length.to_ne_bytes());
-                let counter = aeron.add_counter(
-                    AeronCounterTypeId::ArchiveRecordingPosition.code(),
-                    &key,
-                    "malformed source identity",
-                    valgrind_timeout(60),
-                )?;
-                let mut destination = [0x5a; 128];
-                let result =
-                    RecordingPos::get_source_identity(&reader, counter.get_constants()?.counter_id(), &mut destination);
-                if length < 0 {
-                    assert!(result.is_err());
-                    assert_eq!(destination, [0x5a; 128]);
-                } else {
-                    let maximum = key.len() - 16 - std::mem::size_of::<i64>();
-                    assert_eq!(result?, maximum);
-                    assert_eq!(&destination[..maximum], vec![b'x'; maximum]);
-                    assert_eq!(destination[maximum], 0);
-                    assert!(destination[maximum + 1..].iter().all(|byte| *byte == 0x5a));
-                }
-            }
-            Ok(())
-        })();
-        drop(aeron);
-        drop(archive_context);
-        drop(media_driver);
-        drop(publication_errors);
-        drop(errors);
-        result
+        }
+        Ok(())
     }
 
     /// Pins the enum to the aeron C source: every `ARCHIVE_ERROR_CODE_*` define the
@@ -2152,9 +2106,6 @@ mod tests {
         const BACKLOG: u64 = 10_001;
         const AFTER_MERGE: u64 = 1_000;
         crate::test_logger::init(log::LevelFilter::Info);
-
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().expect("failed to kill all java processes");
-
         let (aeron, context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
         let archive = context.connect(valgrind_timeout(60))?;
         let [control, recording, live] = find_unused_udp_ports(23_300).ok_or("no free UDP ports")?;
@@ -2304,38 +2255,23 @@ mod tests {
     #[serial]
     pub fn archive_clone_close_defers_and_original_remains_usable() -> Result<(), Box<dyn error::Error>> {
         crate::test_logger::init(log::LevelFilter::Info);
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().expect("failed to kill all java processes");
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        let archive = archive_context.connect(valgrind_timeout(30))?;
 
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
+        let session_id = archive.control_session_id();
+        let clone = archive.clone();
+        assert!(clone.close().is_ok());
 
-        let test_result: Result<(), Box<dyn error::Error>> = (|| {
-            let archive = archive_context
-                .async_connect()?
-                .poll_blocking(Duration::from_secs(30))
-                .expect("failed to connect to aeron archive media driver");
+        // original remains usable after the clone's close
+        assert_eq!(session_id, archive.control_session_id());
+        assert!(archive.poll_for_error()?.is_none());
+        let subscription_id =
+            archive.start_recording(AERON_IPC_STREAM, 42, SourceLocation::Local, AutoStop::Enabled)?;
+        assert!(subscription_id.get() >= 0);
+        archive.stop_recording_subscription(subscription_id)?;
 
-            let session_id = archive.control_session_id();
-            let clone = archive.clone();
-            assert!(clone.close().is_ok());
-
-            // original remains usable after the clone's close
-            assert_eq!(session_id, archive.control_session_id());
-            assert!(archive.poll_for_error()?.is_none());
-            let subscription_id =
-                archive.start_recording(AERON_IPC_STREAM, 42, SourceLocation::Local, AutoStop::Enabled)?;
-            assert!(subscription_id.get() >= 0);
-            archive.stop_recording_subscription(subscription_id)?;
-
-            assert!(archive.close().is_ok());
-            Ok(())
-        })();
-
-        drop(aeron);
-        drop(archive_context);
-        drop(media_driver);
-        drop(pub_error_frame_handler);
-        drop(error_handler);
-        test_result
+        assert!(archive.close().is_ok());
+        Ok(())
     }
 
     /// A listener may hold thread-local state: its callbacks run on the polling thread.
@@ -2357,73 +2293,60 @@ mod tests {
         Ok(())
     }
 
+    /// A client whose conductor runs only when a call on it drives it
+    fn invoker_client(aeron_dir: &str) -> Result<Aeron, AeronCError> {
+        let context = AeronContext::new()?;
+        context.set_dir(&aeron_dir.into_c_string())?;
+        // SAFETY: each test makes all client and archive calls and drops their resources on one thread.
+        unsafe { context.set_use_conductor_agent_invoker(true)? };
+        let client = Aeron::new(&context)?;
+        client.start()?;
+        Ok(client)
+    }
+
+    /// A new context for the Archive that `context` connects to, without a client
+    fn context_for_same_archive(context: &AeronArchiveContext) -> Result<AeronArchiveContext, AeronCError> {
+        let new = AeronArchiveContext::new()?;
+        new.set_control_request_channel(&context.get_control_request_channel_owned().into_c_string())?;
+        new.set_control_response_channel(&context.get_control_response_channel_owned().into_c_string())?;
+        Ok(new)
+    }
+
     /// `do_work` runs an agent-invoker client's conductor and hands the archive's recording
     /// signals to the context's consumer, and needs nothing from a client with its own
     /// conductor thread.
     #[test]
     #[serial]
     pub fn do_work_drives_the_client_conductor_and_recording_signals() -> Result<(), Box<dyn error::Error>> {
-        use std::sync::atomic::AtomicUsize;
-
         crate::test_logger::init(log::LevelFilter::Info);
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().expect("failed to kill all java processes");
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        let threaded = archive_context.connect(valgrind_timeout(30))?;
+        threaded.do_work()?;
 
-        let test_result: Result<(), Box<dyn error::Error>> = (|| {
-            let threaded = archive_context
-                .async_connect()?
-                .poll_blocking(Duration::from_secs(30))
-                .expect("failed to connect to aeron archive media driver");
-            threaded.do_work()?;
+        let client = invoker_client(&aeron.context().get_dir_owned())?;
+        let signals = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&signals);
+        let context = context_for_same_archive(&archive_context)?;
+        context.set_aeron(&client)?;
+        context.set_recording_signal_consumer(Some(move |_signal: &AeronArchiveRecordingSignal| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }))?;
+        // the blocking connect drives the client's conductor itself
+        let archive = context.async_connect()?.poll_blocking(Duration::from_secs(30))?;
+        archive.start_recording(AERON_IPC_STREAM, 7401, SourceLocation::Local, AutoStop::Enabled)?;
 
-            let client_context = AeronContext::new()?;
-            client_context.set_dir(&aeron.context().get_dir_owned().into_c_string())?;
-            // SAFETY: this thread makes all client and archive calls and drops their resources.
-            unsafe { client_context.set_use_conductor_agent_invoker(true)? };
-            let client = Aeron::new(&client_context)?;
-            client.start()?;
-            let signals = Arc::new(AtomicUsize::new(0));
-            let counted = Arc::clone(&signals);
-            let context = AeronArchiveContext::new()?;
-            context.set_aeron(&client)?;
-            context
-                .set_control_request_channel(&archive_context.get_control_request_channel_owned().into_c_string())?;
-            context
-                .set_control_response_channel(&archive_context.get_control_response_channel_owned().into_c_string())?;
-            context.set_recording_signal_consumer(Some(move |_signal: &AeronArchiveRecordingSignal| {
-                counted.fetch_add(1, Ordering::SeqCst);
-            }))?;
-            // the blocking connect drives the client's conductor itself
-            let archive = context.async_connect()?.poll_blocking(Duration::from_secs(30))?;
-            archive.start_recording(AERON_IPC_STREAM, 7401, SourceLocation::Local, AutoStop::Enabled)?;
-
-            // nothing else runs this client's conductor, so the publication arrives through do_work
-            let adding = client.async_add_exclusive_publication(AERON_IPC_STREAM, 7401)?;
-            let start = Instant::now();
-            let publication = loop {
-                archive.do_work()?;
-                if let Some(publication) = adding.poll()? {
-                    break publication;
-                }
-                assert!(start.elapsed() < valgrind_timeout(60), "the publication never arrived");
-                thread::yield_now();
-            };
-            let start = Instant::now();
-            while signals.load(Ordering::SeqCst) == 0 {
-                archive.do_work()?;
-                let _ = publication.offer(b"do-work");
-                assert!(start.elapsed() < valgrind_timeout(60), "no recording signal arrived");
-                thread::yield_now();
-            }
-            Ok(())
-        })();
-
-        drop(aeron);
-        drop(archive_context);
-        drop(media_driver);
-        drop(pub_error_frame_handler);
-        drop(error_handler);
-        test_result
+        // nothing else runs this client's conductor, so the publication arrives through do_work
+        let adding = client.async_add_exclusive_publication(AERON_IPC_STREAM, 7401)?;
+        let publication = wait_for("the publication", || {
+            archive.do_work().unwrap();
+            adding.poll().unwrap()
+        });
+        wait_for("a recording signal", || {
+            archive.do_work().unwrap();
+            let _ = publication.offer(b"do-work");
+            (signals.load(Ordering::SeqCst) > 0).then_some(())
+        });
+        Ok(())
     }
 
     /// The context's blocking connects drive an agent-invoker client given only through
@@ -2432,36 +2355,16 @@ mod tests {
     #[serial]
     pub fn context_connect_drives_an_agent_invoker_client() -> Result<(), Box<dyn error::Error>> {
         crate::test_logger::init(log::LevelFilter::Info);
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().expect("failed to kill all java processes");
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        let client = invoker_client(&aeron.context().get_dir_owned())?;
+        let context = context_for_same_archive(&archive_context)?;
+        context.set_aeron(&client)?;
 
-        let test_result: Result<(), Box<dyn error::Error>> = (|| {
-            let client_context = AeronContext::new()?;
-            client_context.set_dir(&aeron.context().get_dir_owned().into_c_string())?;
-            // SAFETY: this thread makes all client and archive calls and drops their resources.
-            unsafe { client_context.set_use_conductor_agent_invoker(true)? };
-            let client = Aeron::new(&client_context)?;
-            client.start()?;
-            let context = AeronArchiveContext::new()?;
-            context.set_aeron(&client)?;
-            context
-                .set_control_request_channel(&archive_context.get_control_request_channel_owned().into_c_string())?;
-            context
-                .set_control_response_channel(&archive_context.get_control_response_channel_owned().into_c_string())?;
-
-            let connected = context.connect(Duration::from_secs(10))?;
-            let polled = context.async_connect()?.poll_blocking(Duration::from_secs(10))?;
-            drop(polled);
-            drop(connected);
-            Ok(())
-        })();
-
-        drop(aeron);
-        drop(archive_context);
-        drop(media_driver);
-        drop(pub_error_frame_handler);
-        drop(error_handler);
-        test_result
+        let connected = context.connect(Duration::from_secs(10))?;
+        let polled = context.async_connect()?.poll_blocking(Duration::from_secs(10))?;
+        drop(polled);
+        drop(connected);
+        Ok(())
     }
 
     /// A connect on a reused context drives the client that the context has when the connect
@@ -2471,26 +2374,16 @@ mod tests {
     #[serial]
     fn a_reused_context_connects_through_its_new_agent_invoker_client() -> Result<(), Box<dyn Error>> {
         let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
-        let invoker_client = || -> Result<Aeron, AeronCError> {
-            let context = AeronContext::new()?;
-            context.set_dir(&aeron.context().get_dir_owned().into_c_string())?;
-            // SAFETY: this thread makes all client and archive calls and drops their resources.
-            unsafe { context.set_use_conductor_agent_invoker(true)? };
-            let client = Aeron::new(&context)?;
-            client.start()?;
-            Ok(client)
-        };
-        let context = AeronArchiveContext::new()?;
-        context.set_control_request_channel(&archive_context.get_control_request_channel_owned().into_c_string())?;
-        context.set_control_response_channel(&archive_context.get_control_response_channel_owned().into_c_string())?;
+        let aeron_dir = aeron.context().get_dir_owned();
+        let context = context_for_same_archive(&archive_context)?;
         // A client with its own conductor thread comes first
         context.set_aeron(&aeron)?;
         for _ in 0..2 {
-            context.set_aeron(&invoker_client()?)?;
+            context.set_aeron(&invoker_client(&aeron_dir)?)?;
             let archive = context.async_connect()?.poll_blocking(valgrind_timeout(10))?;
             assert_eq!(archive.aeron().get_inner(), context.get_aeron().unwrap().get_inner());
         }
-        let client = invoker_client()?;
+        let client = invoker_client(&aeron_dir)?;
         context.set_aeron(&client)?;
         let connect = context.async_connect()?;
         context.set_aeron(&aeron)?;
@@ -2550,23 +2443,12 @@ mod tests {
             None
         );
 
-        let deadline = Instant::now() + valgrind_timeout(60);
-        loop {
-            match publication.offer(b"shared-session") {
-                Ok(_) => break,
-                Err(e) if e.is_retryable() => (),
-                Err(e) => return Err(e.into()),
-            }
-            assert!(Instant::now() < deadline, "recording publication did not connect");
-            sleep(Duration::from_millis(1));
-        }
+        publish(&publication, b"shared-session");
         let position = publication.position();
-        while reader.get_counter_value(first_counter)? < position
-            || reader.get_counter_value(second_counter)? < position
-        {
-            assert!(Instant::now() < deadline, "both Archives must record the same message");
-            sleep(Duration::from_millis(1));
-        }
+        wait_for("both Archives to record the same message", || {
+            let recorded = |counter| reader.get_counter_value(counter).unwrap() >= position;
+            (recorded(first_counter) && recorded(second_counter)).then_some(())
+        });
         first.stop_recording_subscription(first_registration)?;
         // Stopping the first Archive must leave the second Archive's lookup and recording intact.
         assert_eq!(
@@ -2575,11 +2457,9 @@ mod tests {
         );
         assert!(RecordingPos::is_active(&reader, second_counter, recording_id)?);
         publication.offer(b"second Archive still records")?;
-        let deadline = Instant::now() + valgrind_timeout(60);
-        while reader.get_counter_value(second_counter)? < publication.position() {
-            assert!(Instant::now() < deadline, "second Archive stopped with the first");
-            sleep(Duration::from_millis(1));
-        }
+        wait_for("the second Archive to record on after the first stopped", || {
+            (reader.get_counter_value(second_counter).unwrap() >= publication.position()).then_some(())
+        });
         second.stop_recording_subscription(second_registration)?;
         drop(second);
         drop(second_process);
@@ -2942,11 +2822,7 @@ mod tests {
         with_empty_recording(|archive, _, _, recording_id, registration| {
             if stopped {
                 archive.stop_recording_subscription(registration)?;
-                let deadline = Instant::now() + valgrind_timeout(60);
-                while archive.get_stop_position(recording_id)? != Some(0) {
-                    assert!(Instant::now() < deadline, "empty recording did not stop");
-                    sleep(Duration::from_millis(1));
-                }
+                wait_stopped(archive, recording_id, 0);
             }
             let params = AeronArchiveReplayParams::builder().build()?;
             let error = archive
@@ -2983,52 +2859,31 @@ mod tests {
             let replay = archive.start_replay(recording_id, c"aeron:ipc?term-length=64k", 1553, &params)?;
             let channel = format!("aeron:ipc?session-id={}", replay.image_session_id()).into_c_string();
             let subscription = aeron.add_subscription(&channel, 1553, valgrind_timeout(60))?;
-            let deadline = Instant::now() + valgrind_timeout(60);
-            while !subscription.is_connected() {
-                assert!(Instant::now() < deadline, "live replay did not connect");
-                sleep(Duration::from_millis(1));
-            }
-            let image = subscription.image_at_index(0).ok_or("live replay image is missing")?;
+            let image = wait_for("the live replay image", || subscription.image_at_index(0));
             assert!(!image.is_end_of_stream());
             assert_eq!(
                 subscription.poll_fragments(|_, _| panic!("empty recording produced a fragment"), 10)?,
                 0
             );
             let payload = b"first message after replay starts";
-            loop {
-                match publication.offer(payload) {
-                    Ok(_) => break,
-                    Err(e) if e.is_retryable() => (),
-                    Err(e) => return Err(e.into()),
-                }
-                assert!(Instant::now() < deadline, "recording publication did not connect");
-                sleep(Duration::from_millis(1));
-            }
-            let mut received = None;
-            while received.is_none() {
-                subscription.poll_fragments(|buffer, _| received = Some(buffer.to_vec()), 10)?;
-                assert!(
-                    Instant::now() < deadline,
-                    "live replay did not deliver its first message"
-                );
-                sleep(Duration::from_millis(1));
-            }
-            assert_eq!(received.as_deref(), Some(payload.as_slice()));
+            publish(publication, payload);
+            let first_message = |subscription: &AeronSubscription| {
+                let mut received = None;
+                let handler = |buffer: &[u8], _: &AeronHeader| received = Some(buffer.to_vec());
+                subscription.poll_fragments(handler, 10).unwrap();
+                received
+            };
+            let received = wait_for("the live replay's first message", || first_message(&subscription));
+            assert_eq!(received, payload);
             // `default()` replays from the start, so it gets the message that is already recorded
             let params = AeronArchiveReplayParams::default();
             let default_replay = archive.start_replay(recording_id, c"aeron:ipc?term-length=64k", 1554, &params)?;
             let channel = format!("aeron:ipc?session-id={}", default_replay.image_session_id()).into_c_string();
             let subscription = aeron.add_subscription(&channel, 1554, valgrind_timeout(60))?;
-            let mut replayed = None;
-            while replayed.is_none() {
-                subscription.poll_fragments(|buffer, _| replayed = Some(buffer.to_vec()), 10)?;
-                assert!(
-                    Instant::now() < deadline,
-                    "replay with default params delivered nothing"
-                );
-                sleep(Duration::from_millis(1));
-            }
-            assert_eq!(replayed.as_deref(), Some(payload.as_slice()));
+            let replayed = wait_for("a message replayed with default params", || {
+                first_message(&subscription)
+            });
+            assert_eq!(replayed, payload);
             archive.stop_replay(default_replay)?;
             archive.stop_replay(replay)?;
             archive.stop_recording_subscription(registration)?;
@@ -3045,38 +2900,17 @@ mod tests {
         with_empty_recording_on(
             &[connect_timeout],
             |archive, aeron, publication, recording_id, registration| {
-                let deadline = Instant::now() + valgrind_timeout(60);
-                loop {
-                    match publication.offer(b"recording to truncate") {
-                        Ok(_) => break,
-                        Err(e) if e.is_retryable() => (),
-                        Err(e) => return Err(e.into()),
-                    }
-                    assert!(Instant::now() < deadline, "recording publication did not connect");
-                    sleep(Duration::from_millis(1));
-                }
-                let reader = aeron.counters_reader();
-                let counter = RecordingPos::find_counter_id_by_recording_id(
-                    &reader,
-                    recording_id,
-                    Some(archive.get_archive_id()),
-                )
-                .ok_or("no recording counter")?;
-                while reader.get_counter_value(counter)? < publication.position() {
-                    assert!(Instant::now() < deadline, "Archive did not record the message");
-                    sleep(Duration::from_millis(1));
-                }
+                publish(publication, b"recording to truncate");
+                wait_recorded(archive, recording_id, publication.position());
                 archive.stop_recording_subscription(registration)?;
-                while archive.get_stop_position(recording_id)? != Some(publication.position()) {
-                    assert!(Instant::now() < deadline, "recording did not stop");
-                    sleep(Duration::from_millis(1));
-                }
+                wait_stopped(archive, recording_id, publication.position());
                 let params = AeronArchiveReplayParams::builder()
                     .position(0)
                     .limit(ReplayLimit::FollowLive)
                     .build()?;
                 archive.start_replay(recording_id, c"aeron:ipc?term-length=64k", 1553, &params)?;
                 // With no replay subscriber, the replay stays active until the truncation.
+                let reader = aeron.counters_reader();
                 let mut replay_count = None;
                 reader.foreach_typed_counter_fn(|_, id, counter_type, key, _| {
                     if counter_type == AeronCounterTypeId::ArchiveReplaySessionCount
@@ -3086,16 +2920,14 @@ mod tests {
                     }
                 });
                 let replay_count = replay_count.ok_or("Archive replay session counter is missing")?;
-                while reader.get_counter_value(replay_count)? != 1 {
-                    assert!(Instant::now() < deadline, "replay did not start");
-                    sleep(Duration::from_millis(1));
-                }
+                wait_for("the replay to start", || {
+                    (reader.get_counter_value(replay_count).unwrap() == 1).then_some(())
+                });
                 archive.truncate_recording(recording_id, 0)?;
                 assert_eq!(archive.get_stop_position(recording_id)?, Some(0));
-                while reader.get_counter_value(replay_count)? != 0 {
-                    assert!(Instant::now() < deadline, "truncation left a replay running");
-                    sleep(Duration::from_millis(1));
-                }
+                wait_for("the truncation to stop the replay", || {
+                    (reader.get_counter_value(replay_count).unwrap() == 0).then_some(())
+                });
                 Ok(())
             },
         )
@@ -3110,39 +2942,15 @@ mod tests {
         let recording = archive.start_recording(channel, 1542, SourceLocation::Local, AutoStop::Enabled)?;
         let publication = threaded.add_exclusive_publication(channel, 1542, valgrind_timeout(60))?;
         let expected = [b"first replay message".as_slice(), b"second replay message".as_slice()];
-        let deadline = Instant::now() + valgrind_timeout(60);
         for message in expected {
-            loop {
-                match publication.offer(message) {
-                    Ok(_) => break,
-                    Err(e) if e.is_retryable() => (),
-                    Err(e) => return Err(e.into()),
-                }
-                assert!(Instant::now() < deadline, "recording publication did not connect");
-                sleep(Duration::from_millis(1));
-            }
+            publish(&publication, message);
         }
-        let reader = threaded.counters_reader();
-        let counter = testing::find_counter_id_by_session_blocking(
-            &reader,
-            publication.get_constants()?.session_id(),
-            Some(archive.get_archive_id()),
-            valgrind_timeout(60),
-        )?;
-        let recording_id = RecordingPos::get_recording_id(&reader, counter)?;
+        let recording_id = recording_of(&threaded, &archive, publication.get_constants()?.session_id())?;
         let position = publication.position();
-        while reader.get_counter_value(counter)? < position {
-            assert!(Instant::now() < deadline, "Archive did not catch up");
-            sleep(Duration::from_millis(1));
-        }
+        wait_recorded(&archive, recording_id, position);
         archive.stop_recording_subscription(recording)?;
 
-        let client_context = AeronContext::new()?;
-        client_context.set_dir(&driver.aeron_dir().into_c_string())?;
-        // SAFETY: this thread drives the client throughout replay and drops all its resources.
-        unsafe { client_context.set_use_conductor_agent_invoker(true)? };
-        let client = Aeron::new(&client_context)?;
-        client.start()?;
+        let client = invoker_client(driver.aeron_dir())?;
         let context = driver.archive_context(&client)?;
         let replay_deadline = Arc::new(AtomicI64::new(i64::MAX));
         let stalled = Arc::new(AtomicBool::new(false));
@@ -3205,15 +3013,12 @@ mod tests {
         );
         replay_deadline.store(i64::MAX, Ordering::SeqCst);
         let mut received = Vec::new();
-        let deadline = Instant::now() + valgrind_timeout(60);
-        while received.len() < expected.len() {
-            invoker_archive.do_work()?;
-            subscription
-                .0
-                .poll_fragments(|buffer, _| received.push(buffer.to_vec()), 10)?;
-            assert!(Instant::now() < deadline, "invoker replay did not deliver all messages");
-            sleep(Duration::from_millis(1));
-        }
+        wait_for("every replayed message", || {
+            invoker_archive.do_work().unwrap();
+            let handler = |buffer: &[u8], _: &AeronHeader| received.push(buffer.to_vec());
+            subscription.0.poll_fragments(handler, 10).unwrap();
+            (received.len() >= expected.len()).then_some(())
+        });
         assert_eq!(received, expected);
         Ok(())
     }
@@ -3237,44 +3042,30 @@ mod tests {
     #[serial]
     pub fn set_aeron_on_borrowed_context_is_rejected() -> Result<(), Box<dyn error::Error>> {
         crate::test_logger::init(log::LevelFilter::Info);
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes()?;
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        let other = Aeron::connect_dir(&aeron.context().get_dir_owned())?;
 
-        let test_result: Result<(), Box<dyn error::Error>> = (|| {
-            let other_context = AeronContext::new()?;
-            other_context.set_dir(&aeron.context().get_dir_owned().into_c_string())?;
-            let other = Aeron::new(&other_context)?;
-            other.start()?;
+        let owned = AeronArchiveContext::new()?;
+        owned.set_aeron(&aeron)?;
+        // SAFETY: owned stays alive for all uses of this borrowed test handle.
+        let borrowed = unsafe { AeronArchiveContext::from_ptr(owned.get_inner()) };
 
-            let owned = AeronArchiveContext::new()?;
-            owned.set_aeron(&aeron)?;
-            // SAFETY: owned stays alive for all uses of this borrowed test handle.
-            let borrowed = unsafe { AeronArchiveContext::from_ptr(owned.get_inner()) };
+        let Err(err) = borrowed.set_aeron(&other) else {
+            return Err("a borrowed context must refuse set_aeron".into());
+        };
+        assert!(
+            err.message()
+                .is_some_and(|m| m.contains("requires owning heap storage")),
+            "{err:?}"
+        );
+        // C was not changed: the owner still has its own client
+        assert_eq!(owned.get_aeron().unwrap().get_inner(), aeron.get_inner());
 
-            let Err(err) = borrowed.set_aeron(&other) else {
-                return Err("a borrowed context must refuse set_aeron".into());
-            };
-            assert!(
-                err.message()
-                    .is_some_and(|m| m.contains("requires owning heap storage")),
-                "{err:?}"
-            );
-            // C was not changed: the owner still has its own client
-            assert_eq!(owned.get_aeron().unwrap().get_inner(), aeron.get_inner());
-
-            // the owner can still change it, and keeps the new client alive
-            owned.set_aeron(&other)?;
-            drop(other);
-            assert!(!owned.get_aeron().unwrap().is_closed());
-            Ok(())
-        })();
-
-        drop(aeron);
-        drop(archive_context);
-        drop(media_driver);
-        drop(pub_error_frame_handler);
-        drop(error_handler);
-        test_result
+        // the owner can still change it, and keeps the new client alive
+        owned.set_aeron(&other)?;
+        drop(other);
+        assert!(!owned.get_aeron().unwrap().is_closed());
+        Ok(())
     }
 
     /// An owned poller lists recordings without blocking
@@ -3282,79 +3073,44 @@ mod tests {
     #[serial]
     pub fn owned_descriptor_poller_lists_recordings_without_blocking() -> Result<(), Box<dyn error::Error>> {
         crate::test_logger::init(log::LevelFilter::Info);
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes()?;
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        const STREAM_ID: i32 = 7411;
+        let archive = archive_context.connect(valgrind_timeout(30))?;
+        archive.start_recording(AERON_IPC_STREAM, STREAM_ID, SourceLocation::Local, AutoStop::Enabled)?;
+        let publication = aeron.add_exclusive_publication(AERON_IPC_STREAM, STREAM_ID, valgrind_timeout(60))?;
+        publish(&publication, b"listed");
 
-        let test_result: Result<(), Box<dyn error::Error>> = (|| {
-            const STREAM_ID: i32 = 7411;
-            let archive = archive_context
-                .async_connect()?
-                .poll_blocking(Duration::from_secs(30))?;
-            let subscription_id =
-                archive.start_recording(AERON_IPC_STREAM, STREAM_ID, SourceLocation::Local, AutoStop::Enabled)?;
-            let publication = aeron
-                .async_add_exclusive_publication(AERON_IPC_STREAM, STREAM_ID)?
-                .poll_blocking(valgrind_timeout(60))?;
-            let start = Instant::now();
-            while publication.offer(b"listed").is_err() {
-                assert!(
-                    start.elapsed() < valgrind_timeout(60),
-                    "the publication never took a message"
-                );
-                thread::yield_now();
+        let found = Rc::new(Cell::new(-1));
+        let seen = Rc::clone(&found);
+        let consumer = Handler::new(move |d: &AeronArchiveRecordingDescriptor| {
+            if d.stream_id() == STREAM_ID {
+                seen.set(d.recording_id());
             }
-
-            let found = Rc::new(Cell::new(-1));
-            let seen = Rc::clone(&found);
-            let consumer = Handler::new(move |d: &AeronArchiveRecordingDescriptor| {
-                if d.stream_id() == STREAM_ID {
-                    seen.set(d.recording_id());
-                }
+        });
+        let mut poller = AeronArchiveRecordingDescriptorPoller::new(&archive, 10, &consumer)?;
+        // A poll before the first request lists nothing. It can read the recording's start signal
+        poller.poll()?;
+        assert_eq!(found.get(), -1);
+        let proxy = archive.proxy();
+        let mut list = || {
+            found.set(-1);
+            let correlation_id = archive.next_correlation_id();
+            poller.reset(correlation_id, i32::MAX, &consumer);
+            assert!(proxy.list_recordings_for_uri(correlation_id, 0, i32::MAX, c"aeron:ipc", STREAM_ID));
+            wait_for("the listing to complete", || {
+                poller.poll().unwrap();
+                poller.is_dispatch_complete().then_some(())
             });
-            let mut poller = AeronArchiveRecordingDescriptorPoller::new(&archive, 10, &consumer)?;
-            // A poll before the first request lists nothing. It can read the recording's start signal
-            poller.poll()?;
-            assert_eq!(found.get(), -1);
-            let proxy = archive.proxy();
-            let mut list = || -> Result<i64, AeronCError> {
-                found.set(-1);
-                let correlation_id = archive.next_correlation_id();
-                poller.reset(correlation_id, i32::MAX, &consumer);
-                assert!(proxy.list_recordings_for_uri(correlation_id, 0, i32::MAX, c"aeron:ipc", STREAM_ID));
-                let start = Instant::now();
-                while !poller.is_dispatch_complete() {
-                    assert!(start.elapsed() < valgrind_timeout(60), "the listing never completed");
-                    poller.poll()?;
-                    thread::yield_now();
-                }
-                Ok(found.get())
-            };
-            let start = Instant::now();
-            let recording_id = loop {
-                assert!(start.elapsed() < valgrind_timeout(60), "the recording was never listed");
-                match list()? {
-                    -1 => continue,
-                    recording_id => break recording_id,
-                }
-            };
-            assert_eq!(list()?, recording_id, "the second request is answered too");
+            Some(found.get()).filter(|id| *id != -1)
+        };
+        let recording_id = wait_for("the recording in the list", &mut list);
+        assert_eq!(list(), Some(recording_id), "the second request is answered too");
 
-            // the poller keeps the archive alive, so it still works after the archive is dropped
-            drop(proxy);
-            drop(archive);
-            let _ = poller.poll()?;
-            drop(poller);
-            drop(publication);
-            let _ = subscription_id;
-            Ok(())
-        })();
-
-        drop(aeron);
-        drop(archive_context);
-        drop(media_driver);
-        drop(pub_error_frame_handler);
-        drop(error_handler);
-        test_result
+        // the poller keeps the archive alive, so it still works after the archive is dropped
+        drop(proxy);
+        drop(archive);
+        let _ = poller.poll()?;
+        Ok(())
     }
 
     /// An owned poller lists recording subscriptions without blocking
@@ -3362,50 +3118,35 @@ mod tests {
     #[serial]
     pub fn owned_subscription_descriptor_poller_lists_without_blocking() -> Result<(), Box<dyn error::Error>> {
         crate::test_logger::init(log::LevelFilter::Info);
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes()?;
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        const STREAM_ID: i32 = 7412;
+        let archive = archive_context.connect(valgrind_timeout(30))?;
+        let subscription_id =
+            archive.start_recording(AERON_IPC_STREAM, STREAM_ID, SourceLocation::Local, AutoStop::Enabled)?;
 
-        let test_result: Result<(), Box<dyn error::Error>> = (|| {
-            const STREAM_ID: i32 = 7412;
-            let archive = archive_context
-                .async_connect()?
-                .poll_blocking(Duration::from_secs(30))?;
-            let subscription_id =
-                archive.start_recording(AERON_IPC_STREAM, STREAM_ID, SourceLocation::Local, AutoStop::Enabled)?;
-
-            let found = Rc::new(Cell::new(None));
-            let seen = Rc::clone(&found);
-            let consumer = Handler::new(move |d: &AeronArchiveRecordingSubscriptionDescriptor| {
-                if d.stream_id() == STREAM_ID {
-                    seen.set(Some(d.subscription_id()));
-                }
-            });
-            let mut poller = AeronArchiveRecordingSubscriptionDescriptorPoller::new(&archive, 10, &consumer)?;
-            poller.poll()?;
-            assert_eq!(found.get(), None, "nothing is requested yet");
-            let proxy = archive.proxy();
-            for (request, stream_filter) in [("first", Some(STREAM_ID)), ("second", None)] {
-                found.set(None);
-                let correlation_id = archive.next_correlation_id();
-                poller.reset(correlation_id, i32::MAX, &consumer);
-                assert!(proxy.list_recording_subscriptions(correlation_id, 0, i32::MAX, c"aeron:ipc", stream_filter));
-                let start = Instant::now();
-                while !poller.is_dispatch_complete() {
-                    assert!(start.elapsed() < valgrind_timeout(60), "the listing never completed");
-                    poller.poll()?;
-                    thread::yield_now();
-                }
-                assert_eq!(found.get(), Some(subscription_id), "{request} request");
+        let found = Rc::new(Cell::new(None));
+        let seen = Rc::clone(&found);
+        let consumer = Handler::new(move |d: &AeronArchiveRecordingSubscriptionDescriptor| {
+            if d.stream_id() == STREAM_ID {
+                seen.set(Some(d.subscription_id()));
             }
-            Ok(())
-        })();
-
-        drop(aeron);
-        drop(archive_context);
-        drop(media_driver);
-        drop(pub_error_frame_handler);
-        drop(error_handler);
-        test_result
+        });
+        let mut poller = AeronArchiveRecordingSubscriptionDescriptorPoller::new(&archive, 10, &consumer)?;
+        poller.poll()?;
+        assert_eq!(found.get(), None, "nothing is requested yet");
+        let proxy = archive.proxy();
+        for (request, stream_filter) in [("first", Some(STREAM_ID)), ("second", None)] {
+            found.set(None);
+            let correlation_id = archive.next_correlation_id();
+            poller.reset(correlation_id, i32::MAX, &consumer);
+            assert!(proxy.list_recording_subscriptions(correlation_id, 0, i32::MAX, c"aeron:ipc", stream_filter));
+            wait_for("the listing to complete", || {
+                poller.poll().unwrap();
+                poller.is_dispatch_complete().then_some(())
+            });
+            assert_eq!(found.get(), Some(subscription_id), "{request} request");
+        }
+        Ok(())
     }
 
     /// The context keeps its client open after the caller drops theirs, and lets go of it when
@@ -3414,76 +3155,57 @@ mod tests {
     #[serial]
     pub fn set_aeron_keeps_the_current_client_and_lets_go_of_the_last_one() -> Result<(), Box<dyn error::Error>> {
         crate::test_logger::init(log::LevelFilter::Info);
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes()?;
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        // A client and a flag that is set once C has closed it
+        let new_client = || -> Result<(Aeron, Arc<AtomicBool>), Box<dyn error::Error>> {
+            let ctx = AeronContext::new()?;
+            ctx.set_dir(&aeron.context().get_dir_owned().into_c_string())?;
+            let closed = Arc::new(AtomicBool::new(false));
+            let on_close = Arc::clone(&closed);
+            ctx.set_on_close_client(Some(move || on_close.store(true, Ordering::SeqCst)))?;
+            let client = Aeron::new(&ctx)?;
+            client.start()?;
+            Ok((client, closed))
+        };
+        let context = context_for_same_archive(&archive_context)?;
 
-        let test_result: Result<(), Box<dyn error::Error>> = (|| {
-            // A client and a flag that is set once C has closed it
-            let new_client = || -> Result<(Aeron, Arc<AtomicBool>), Box<dyn error::Error>> {
-                let ctx = AeronContext::new()?;
-                ctx.set_dir(&aeron.context().get_dir_owned().into_c_string())?;
-                let closed = Arc::new(AtomicBool::new(false));
-                let on_close = Arc::clone(&closed);
-                ctx.set_on_close_client(Some(move || on_close.store(true, Ordering::SeqCst)))?;
-                let client = Aeron::new(&ctx)?;
-                client.start()?;
-                Ok((client, closed))
-            };
-            let context = AeronArchiveContext::new()?;
-            context
-                .set_control_request_channel(&archive_context.get_control_request_channel_owned().into_c_string())?;
-            context
-                .set_control_response_channel(&archive_context.get_control_response_channel_owned().into_c_string())?;
+        let (unused, unused_closed) = new_client()?;
+        context.set_aeron(&unused)?;
+        drop(unused);
+        assert!(!unused_closed.load(Ordering::SeqCst));
+        let (first, first_closed) = new_client()?;
+        context.set_aeron(&first)?;
+        assert!(unused_closed.load(Ordering::SeqCst));
 
-            let (unused, unused_closed) = new_client()?;
-            context.set_aeron(&unused)?;
-            drop(unused);
-            assert!(!unused_closed.load(Ordering::SeqCst));
-            let (first, first_closed) = new_client()?;
-            context.set_aeron(&first)?;
-            assert!(unused_closed.load(Ordering::SeqCst));
+        let archive = context.connect(valgrind_timeout(30))?;
+        drop(first);
+        let (second, second_closed) = new_client()?;
+        let second_id = second.client_id();
+        context.set_aeron(&second)?;
+        drop(second);
+        assert!(!first_closed.load(Ordering::SeqCst));
+        let error = archive.get_start_position(i64::MAX).unwrap_err();
+        assert_eq!(error.code, AeronArchiveErrorCode::UnknownRecording, "{error}");
+        drop(archive);
+        assert!(first_closed.load(Ordering::SeqCst));
+        assert!(!second_closed.load(Ordering::SeqCst));
 
-            let archive = context.connect(valgrind_timeout(30))?;
-            drop(first);
-            let (second, second_closed) = new_client()?;
-            let second_id = second.client_id();
-            context.set_aeron(&second)?;
-            drop(second);
-            assert!(!first_closed.load(Ordering::SeqCst));
-            let error = archive.get_start_position(i64::MAX).unwrap_err();
-            assert_eq!(error.code, AeronArchiveErrorCode::UnknownRecording, "{error}");
-            drop(archive);
-            assert!(first_closed.load(Ordering::SeqCst));
-            assert!(!second_closed.load(Ordering::SeqCst));
-
-            let view = context.get_aeron().unwrap();
-            assert_eq!(view.client_id(), second_id);
-            let client = context
-                .inner
-                .get_handle_dependency_matching::<Aeron>(view.get_inner())
-                .ok_or("current client not retained")?;
-            // the harness does not wait for the Java driver, which can take seconds to start on CI
-            let timeout = Duration::from_secs(30);
-            let subscription = client.add_subscription(AERON_IPC_STREAM, 7001, timeout)?;
-            let publication = client.add_publication(AERON_IPC_STREAM, 7001, timeout)?;
-            let start = Instant::now();
-            let mut received = 0;
-            while received == 0 {
-                assert!(start.elapsed() < timeout, "no message through the context's client");
-                let _ = publication.offer(b"alive");
-                subscription.poll_fragments(|_, _| received += 1, 10)?;
-                sleep(Duration::from_millis(1));
-            }
-            // publication and subscription drop before the context that keeps their client
-            Ok(())
-        })();
-
-        drop(aeron);
-        drop(archive_context);
-        drop(media_driver);
-        drop(pub_error_frame_handler);
-        drop(error_handler);
-        test_result
+        let view = context.get_aeron().unwrap();
+        assert_eq!(view.client_id(), second_id);
+        let client = context
+            .inner
+            .get_handle_dependency_matching::<Aeron>(view.get_inner())
+            .ok_or("current client not retained")?;
+        let subscription = client.add_subscription(AERON_IPC_STREAM, 7001, valgrind_timeout(30))?;
+        let publication = client.add_publication(AERON_IPC_STREAM, 7001, valgrind_timeout(30))?;
+        wait_for("a message through the context's client", || {
+            let _ = publication.offer(b"alive");
+            let mut received = None;
+            subscription.poll_fragments(|_, _| received = Some(()), 10).unwrap();
+            received
+        });
+        // publication and subscription drop before the context that keeps their client
+        Ok(())
     }
 
     /// Dropping a connect before it completes releases its control subscription and
@@ -3492,287 +3214,170 @@ mod tests {
     #[serial]
     pub fn abandoned_async_connect_releases_its_subscription() -> Result<(), Box<dyn error::Error>> {
         crate::test_logger::init(log::LevelFilter::Info);
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().expect("failed to kill all java processes");
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        let request_port = find_unused_udp_port(9000).expect("Could not find port");
+        let context = AeronArchiveContext::new()?;
+        context.set_aeron(&aeron)?;
+        context.set_control_request_channel(&format!("aeron:udp?endpoint=127.0.0.1:{request_port}").into_c_string())?;
+        context.set_control_response_channel(c"aeron:udp?endpoint=127.0.0.1:0")?;
+        let endpoint = "endpoint=127.0.0.1:0|";
+        let receivers = || {
+            let mut count = 0;
+            aeron.counters_reader().foreach_counter_fn(|_, _, _, _, label: &str| {
+                if label.starts_with("rcv-channel:") && label.contains(endpoint) {
+                    count += 1;
+                }
+            });
+            count
+        };
 
-        let test_result: Result<(), Box<dyn error::Error>> = (|| {
-            let request_port = find_unused_udp_port(9000).expect("Could not find port");
-            let context = AeronArchiveContext::new()?;
-            context.set_aeron(&aeron)?;
-            context
-                .set_control_request_channel(&format!("aeron:udp?endpoint=127.0.0.1:{request_port}").into_c_string())?;
-            context.set_control_response_channel(c"aeron:udp?endpoint=127.0.0.1:0")?;
-            let endpoint = "endpoint=127.0.0.1:0|";
-            let receivers = || {
-                let mut count = 0;
-                aeron.counters_reader().foreach_counter_fn(|_, _, _, _, label: &str| {
-                    if label.starts_with("rcv-channel:") && label.contains(endpoint) {
-                        count += 1;
-                    }
-                });
-                count
-            };
-
-            // Dropping and an explicit `close` both free an unfinished connect through
-            // `aeron_archive_async_connect_delete`, whether or not it was polled; nothing
-            // listens on the request port, so it stays pending. With a clone kept, `close`
-            // leaves the connect to that clone, which frees it on drop.
-            for (explicit_close, poll_first, keep_clone) in [
-                (false, false, false),
-                (true, false, false),
-                (false, true, false),
-                (true, true, true),
-            ] {
-                let connect = context.async_connect()?;
-                let start = Instant::now();
-                while receivers() == 0 {
-                    assert!(start.elapsed() < valgrind_timeout(60), "the subscription never arrived");
-                    thread::sleep(Duration::from_millis(10));
-                }
-                if poll_first {
-                    assert!(connect.poll()?.is_none(), "connected with no archive listening");
-                }
-                let kept = keep_clone.then(|| connect.clone());
-                if explicit_close {
-                    connect.close()?;
-                } else {
-                    drop(connect);
-                }
-                if let Some(kept) = kept {
-                    thread::sleep(Duration::from_millis(200));
-                    assert_eq!(receivers(), 1, "closing one clone freed the connect another holds");
-                    drop(kept);
-                }
-
-                let start = Instant::now();
-                while receivers() != 0 {
-                    assert!(
-                        start.elapsed() < valgrind_timeout(60),
-                        "the abandoned connect kept its subscription"
-                    );
-                    thread::sleep(Duration::from_millis(10));
-                }
+        // Dropping and an explicit `close` both free an unfinished connect through
+        // `aeron_archive_async_connect_delete`, whether or not it was polled; nothing
+        // listens on the request port, so it stays pending. With a clone kept, `close`
+        // leaves the connect to that clone, which frees it on drop.
+        for (explicit_close, poll_first, keep_clone) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let connect = context.async_connect()?;
+            wait_for("the connect's subscription", || (receivers() > 0).then_some(()));
+            if poll_first {
+                assert!(connect.poll()?.is_none(), "connected with no archive listening");
             }
-            Ok(())
-        })();
+            let kept = keep_clone.then(|| connect.clone());
+            if explicit_close {
+                connect.close()?;
+            } else {
+                drop(connect);
+            }
+            if let Some(kept) = kept {
+                thread::sleep(Duration::from_millis(200));
+                assert_eq!(receivers(), 1, "closing one clone freed the connect another holds");
+                drop(kept);
+            }
 
-        drop(aeron);
-        drop(archive_context);
-        drop(media_driver);
-        drop(pub_error_frame_handler);
-        drop(error_handler);
-        test_result
+            wait_for("the abandoned connect to give up its subscription", || {
+                (receivers() == 0).then_some(())
+            });
+        }
+        Ok(())
     }
 
     #[test]
     #[serial]
     pub fn test_aeron_archive() -> Result<(), Box<dyn error::Error>> {
         crate::test_logger::init(log::LevelFilter::Info);
-        EmbeddedArchiveMediaDriverProcess::kill_all_java_processes().expect("failed to kill all java processes");
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        assert!(!aeron.is_closed());
+        let archive = archive_context.connect(valgrind_timeout(30))?;
+        assert!(archive.get_archive_id() > 0);
 
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
+        let channel = AERON_IPC_STREAM;
+        let stream_id = 10;
 
-        let test_result: Result<(), Box<dyn error::Error>> = (|| {
-            assert!(!aeron.is_closed());
+        let subscription_id = archive.start_recording(channel, stream_id, SourceLocation::Local, AutoStop::Enabled)?;
 
-            info!("connected to aeron");
+        assert!(subscription_id.get() >= 0);
 
-            let archive_connector = archive_context.async_connect()?;
-            let archive = archive_connector
-                .poll_blocking(Duration::from_secs(30))
-                .expect("failed to connect to aeron archive media driver");
-
-            assert!(archive.get_archive_id() > 0);
-
-            let channel = AERON_IPC_STREAM;
-            let stream_id = 10;
-
-            let subscription_id =
-                archive.start_recording(channel, stream_id, SourceLocation::Local, AutoStop::Enabled)?;
-
-            assert!(subscription_id.get() >= 0);
-            info!("subscription id {}", subscription_id);
-
-            let publication = aeron
-                .async_add_exclusive_publication(channel, stream_id)?
-                .poll_blocking(valgrind_timeout(60))?;
-
-            let deadline = Instant::now() + valgrind_timeout(60);
-            for i in 0..11 {
-                while publication.offer_raw("123456".as_bytes()) <= 0 {
-                    assert!(Instant::now() < deadline, "the publication accepts the messages");
-                    sleep(Duration::from_millis(50));
-                    let err = archive.poll_for_error_response_as_string(4096)?;
-                    if !err.is_empty() {
-                        return Err(std::io::Error::other(err).into());
-                    }
-                    archive.idle();
-                }
-                info!("sent message {i} [test_aeron_archive]");
-            }
-
-            archive.idle();
-            let session_id = publication.get_constants()?.session_id();
-            info!("publication session id {}", session_id);
-            // single thread: wait for the archiver before reading the position
-            let stop_position = publication.position();
-            info!(
-                "publication stop position {} [publication={:?}]",
-                stop_position,
-                publication.get_constants()
-            );
-            let counters_reader = aeron.counters_reader();
-            info!("counters reader ready {:?}", counters_reader);
-
-            let counter_id =
-                testing::find_counter_id_by_session_blocking(&counters_reader, session_id, None, valgrind_timeout(60))?;
-
-            info!("counter id {counter_id}, session id {session_id}");
-            while counters_reader.get_counter_value(counter_id)? < stop_position {
-                info!(
-                    "current archive publication stop position {}",
-                    counters_reader.get_counter_value(counter_id)?
-                );
+        let publication = aeron.add_exclusive_publication(channel, stream_id, valgrind_timeout(60))?;
+        let deadline = Instant::now() + valgrind_timeout(60);
+        for _ in 0..11 {
+            while publication.offer_raw("123456".as_bytes()) <= 0 {
+                assert!(Instant::now() < deadline, "the publication accepts the messages");
                 sleep(Duration::from_millis(50));
-            }
-            info!(
-                "found archive publication stop position {}",
-                counters_reader.get_counter_value(counter_id)?
-            );
-
-            archive.stop_recording_channel_and_stream(channel, stream_id)?;
-            drop(publication);
-
-            info!("list recordings");
-            let found_recording_id = Cell::new(-1);
-            let start_pos = Cell::new(-1);
-            let end_pos = Cell::new(-1);
-            let start = Instant::now();
-            while start.elapsed() < valgrind_timeout(60) && found_recording_id.get() == -1 {
-                archive.list_recordings_for_uri_fn(
-                    0,
-                    i32::MAX,
-                    channel,
-                    stream_id,
-                    |d: &AeronArchiveRecordingDescriptor| {
-                        assert_eq!(d.stream_id(), stream_id);
-                        info!("found recording {:#?}", d);
-                        info!(
-                            "strippedChannel={}, originalChannel={}",
-                            d.stripped_channel(),
-                            d.original_channel()
-                        );
-                        if d.stop_position() > d.start_position() && d.stop_position() > 0 {
-                            found_recording_id.set(d.recording_id());
-                            start_pos.set(d.start_position());
-                            end_pos.set(d.stop_position());
-                        }
-
-                        // SAFETY: `copy` is dropped within the callback and its strings are not read
-                        let copy = unsafe { d.clone_struct() };
-                        assert_eq!(copy.get_inner_ref(), d.get_inner_ref());
-                        assert_eq!(copy.recording_id(), d.recording_id());
-                        assert_eq!(copy.control_session_id(), d.control_session_id());
-                        assert_eq!(copy.mtu_length(), d.mtu_length());
-                        assert_eq!(copy.source_identity_length(), d.source_identity_length());
-                    },
-                )?;
                 let err = archive.poll_for_error_response_as_string(4096)?;
                 if !err.is_empty() {
                     return Err(std::io::Error::other(err).into());
                 }
+                archive.idle();
             }
-            assert!(start.elapsed() < valgrind_timeout(60));
-            info!("start replay");
-            let params =
-                AeronArchiveReplayParams::new(0, i32::MAX, start_pos.get(), end_pos.get() - start_pos.get(), 0, 0)?;
-            info!("replay params {:#?}", params);
-            let replay_stream_id = 45;
-            let replay_session_id =
-                archive.start_replay(found_recording_id.get(), channel, replay_stream_id, &params)?;
-            let session_id = replay_session_id.image_session_id();
+        }
 
-            info!("replay session id {}", replay_session_id);
-            info!("session id {}", session_id);
-            let channel_replay = format!("{}?session-id={}", channel.to_str().unwrap(), session_id).into_c_string();
-            info!("archive id: {}", archive.get_archive_id());
+        archive.idle();
+        let session_id = publication.get_constants()?.session_id();
+        let stop_position = publication.position();
+        let counters_reader = aeron.counters_reader();
+        let counter_id =
+            testing::find_counter_id_by_session_blocking(&counters_reader, session_id, None, valgrind_timeout(60))?;
+        wait_for("the Archive to record the messages", || {
+            (counters_reader.get_counter_value(counter_id).unwrap() >= stop_position).then_some(())
+        });
 
-            info!("add subscription {:?}", channel_replay);
-            let avail_image_handler = SharedHandler::new_shared(AeronAvailableImageLogger);
-            let unavail_image_handler = SharedHandler::new_shared(AeronUnavailableImageLogger);
-            let replay_result: Result<(), Box<dyn error::Error>> = (|| {
-                let subscription = aeron
-                    .async_add_subscription_with_handlers(
-                        &channel_replay,
-                        replay_stream_id,
-                        Some(&avail_image_handler),
-                        Some(&unavail_image_handler),
-                    )?
-                    .poll_blocking(Duration::from_secs(10))?;
+        archive.stop_recording_channel_and_stream(channel, stream_id)?;
+        drop(publication);
 
-                #[derive(Default)]
-                struct FragmentHandler {
-                    count: Cell<usize>,
-                }
-
-                impl AeronFragmentHandlerCallback for FragmentHandler {
-                    fn handle_aeron_fragment_handler(&mut self, buffer: &[u8], _header: &AeronHeader) {
-                        assert_eq!(buffer, "123456".as_bytes());
-
-                        self.count.set(self.count.get() + 1);
-                    }
-                }
-
-                let poll = Handler::new(FragmentHandler::default());
-                let poll_result: Result<(), Box<dyn error::Error>> = (|| {
-                    let wait_timeout = Duration::from_secs(30);
-                    let start = Instant::now();
-                    while start.elapsed() < wait_timeout && subscription.poll(&mut *poll.lock(), 100)? <= 0 {
-                        let err = archive.poll_for_error_response_as_string(4096)?;
-                        if !err.is_empty() {
-                            return Err(std::io::Error::other(err).into());
-                        }
+        let found_recording_id = Cell::new(-1);
+        let start_pos = Cell::new(-1);
+        let end_pos = Cell::new(-1);
+        let start = Instant::now();
+        while start.elapsed() < valgrind_timeout(60) && found_recording_id.get() == -1 {
+            archive.list_recordings_for_uri_fn(
+                0,
+                i32::MAX,
+                channel,
+                stream_id,
+                |d: &AeronArchiveRecordingDescriptor| {
+                    assert_eq!(d.stream_id(), stream_id);
+                    info!("found recording {d:#?}");
+                    if d.stop_position() > d.start_position() && d.stop_position() > 0 {
+                        found_recording_id.set(d.recording_id());
+                        start_pos.set(d.start_position());
+                        end_pos.set(d.stop_position());
                     }
 
-                    if start.elapsed() >= wait_timeout {
-                        return Err(
-                            std::io::Error::other(format!("messages not received {:?}", poll.borrow().count)).into(),
-                        );
-                    }
+                    // SAFETY: `copy` is dropped within the callback and its strings are not read
+                    let copy = unsafe { d.clone_struct() };
+                    assert_eq!(copy.get_inner_ref(), d.get_inner_ref());
+                    assert_eq!(copy.recording_id(), d.recording_id());
+                    assert_eq!(copy.control_session_id(), d.control_session_id());
+                    assert_eq!(copy.mtu_length(), d.mtu_length());
+                    assert_eq!(copy.source_identity_length(), d.source_identity_length());
+                },
+            )?;
+            let err = archive.poll_for_error_response_as_string(4096)?;
+            if !err.is_empty() {
+                return Err(std::io::Error::other(err).into());
+            }
+        }
+        assert!(start.elapsed() < valgrind_timeout(60));
+        let params =
+            AeronArchiveReplayParams::new(0, i32::MAX, start_pos.get(), end_pos.get() - start_pos.get(), 0, 0)?;
+        info!("replay params {params:#?}");
+        let replay_stream_id = 45;
+        let replay_session_id = archive.start_replay(found_recording_id.get(), channel, replay_stream_id, &params)?;
+        let session_id = replay_session_id.image_session_id();
+        let channel_replay = format!("{}?session-id={session_id}", channel.to_str()?).into_c_string();
+        let subscription = aeron
+            .async_add_subscription_with_handlers(
+                &channel_replay,
+                replay_stream_id,
+                Some(&SharedHandler::new_shared(AeronAvailableImageLogger)),
+                Some(&SharedHandler::new_shared(AeronUnavailableImageLogger)),
+            )?
+            .poll_blocking(valgrind_timeout(10))?;
 
-                    info!("aeron {:?}", aeron);
-                    info!("ctx {:?}", archive_context);
-                    if poll.borrow().count.get() != 11 {
-                        return Err(std::io::Error::other(format!(
-                            "expected 11 replayed messages, got {}",
-                            poll.borrow().count.get()
-                        ))
-                        .into());
-                    }
-                    Ok(())
-                })();
-
-                drop(subscription);
-                poll_result
-            })();
-
-            replay_result?;
-            Ok(())
-        })();
-
-        drop(aeron);
-        drop(media_driver);
-        test_result
+        let mut count = 0;
+        wait_for("the replayed messages", || {
+            assert_eq!(archive.poll_for_error_response_as_string(4096).unwrap(), "");
+            let handler = |buffer: &[u8], _: &AeronHeader| {
+                assert_eq!(buffer, b"123456");
+                count += 1;
+            };
+            subscription.poll_fragments(handler, 100).unwrap();
+            (count >= 11).then_some(())
+        });
+        assert_eq!(count, 11);
+        info!("{aeron:?} {archive_context:?}");
+        Ok(())
     }
 
     #[test]
     #[serial]
     fn test_invalid_recording_channel() -> Result<(), Box<dyn Error>> {
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(30))
-            .expect("failed to connect to archive");
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        let archive = archive_context.connect(valgrind_timeout(30))?;
 
         let invalid_channel = c"invalid:channel";
         let result = archive.start_recording(&invalid_channel, STREAM_ID, SourceLocation::Local, AutoStop::Enabled);
@@ -3780,18 +3385,14 @@ mod tests {
             result.is_err(),
             "Expected error when starting recording with an invalid channel"
         );
-        drop(media_driver);
         Ok(())
     }
 
     #[test]
     #[serial]
     fn test_stop_recording_on_nonexistent_channel() -> Result<(), Box<dyn Error>> {
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(30))
-            .expect("failed to connect to archive");
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        let archive = archive_context.connect(valgrind_timeout(30))?;
 
         let nonexistent_channel = c"aeron:udp?endpoint=localhost:9999";
         let result = archive.stop_recording_channel_and_stream(nonexistent_channel, STREAM_ID);
@@ -3799,18 +3400,14 @@ mod tests {
             result.is_err(),
             "Expected error when stopping recording on a non-existent channel"
         );
-        drop(media_driver);
         Ok(())
     }
 
     #[test]
     #[serial]
     fn test_replay_with_invalid_recording_id() -> Result<(), Box<dyn Error>> {
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(30))
-            .expect("failed to connect to archive");
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        let archive = archive_context.connect(valgrind_timeout(30))?;
 
         let invalid_recording_id = -999;
         let params = AeronArchiveReplayParams::new(0, i32::MAX, 0, 100, 0, 0)?;
@@ -3824,18 +3421,14 @@ mod tests {
             result.is_err(),
             "Expected error when starting replay with an invalid recording id"
         );
-        drop(media_driver);
         Ok(())
     }
 
     #[test]
     #[serial]
     fn test_archive_reconnect_after_close() -> Result<(), Box<dyn std::error::Error>> {
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(30))
-            .expect("failed to connect to archive");
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        let archive = archive_context.connect(valgrind_timeout(30))?;
 
         archive.close()?;
 
@@ -3844,19 +3437,14 @@ mod tests {
             new_archive.get_archive_id() > 0,
             "Reconnected archive should have a valid archive id"
         );
-
-        drop(media_driver);
         Ok(())
     }
 
     #[test]
     #[serial]
     fn test_archive_close_defers_with_live_clone() -> Result<(), Box<dyn std::error::Error>> {
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(30))
-            .expect("failed to connect to archive");
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        let archive = archive_context.connect(valgrind_timeout(30))?;
         let archive_id = archive.get_archive_id();
         assert!(archive_id > 0);
 
@@ -3875,19 +3463,14 @@ mod tests {
             clone2.get_archive_id(),
             "original close defers while clone alive"
         );
-
-        drop(media_driver);
         Ok(())
     }
 
     #[test]
     #[serial]
     fn test_archive_close_does_not_close_aeron_client() -> Result<(), Box<dyn std::error::Error>> {
-        let (aeron, archive_context, media_driver, pub_error_frame_handler, error_handler) = start_aeron_archive()?;
-        let archive_connector = archive_context.async_connect()?;
-        let archive = archive_connector
-            .poll_blocking(Duration::from_secs(30))
-            .expect("failed to connect to archive");
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
+        let archive = archive_context.connect(valgrind_timeout(30))?;
 
         archive.close()?;
 
@@ -3896,8 +3479,6 @@ mod tests {
             .expect("Aeron client should remain usable after archive close");
         assert!(!publication.get_inner().is_null());
         publication.close()?;
-
-        drop(media_driver);
         Ok(())
     }
 
@@ -3905,7 +3486,7 @@ mod tests {
     #[serial]
     fn close_now_after_all_archive_children_dropped_is_safe() -> Result<(), Box<dyn std::error::Error>> {
         crate::test_logger::init(log::LevelFilter::Info);
-        let (aeron, archive_context, media_driver, _pub_error_frame_handler, error_handler) = start_aeron_archive()?;
+        let (aeron, archive_context, _driver, _publication_errors, _errors) = start_aeron_archive()?;
 
         let publication = aeron
             .add_publication(AERON_IPC_STREAM, 30, valgrind_timeout(60))
@@ -3915,12 +3496,8 @@ mod tests {
             .add_subscription(AERON_IPC_STREAM, 30, valgrind_timeout(60))
             .expect("add subscription");
 
-        let archive = archive_context
-            .async_connect()?
-            .poll_blocking(Duration::from_secs(30))
-            .expect("failed to connect to archive");
-
-        let recording_id = archive
+        let archive = archive_context.connect(valgrind_timeout(30))?;
+        archive
             .start_recording(AERON_IPC_STREAM, 30, SourceLocation::Local, AutoStop::Enabled)
             .expect("start recording");
 
@@ -3944,9 +3521,6 @@ mod tests {
             .expect("aeron still usable after archive close_now");
         drop(pub2);
         aeron.close()?;
-
-        drop(media_driver);
-        drop(error_handler);
         Ok(())
     }
 }

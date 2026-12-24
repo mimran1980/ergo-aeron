@@ -397,6 +397,19 @@ pub fn recording_of(aeron: &Aeron, archive: &AeronArchive, session_id: i32) -> R
     RecordingPos::get_recording_id(&counters, counter)
 }
 
+/// Adds a publication that the Archive records, and returns it with its recording id.
+pub fn recorded_publication(
+    aeron: &Aeron,
+    archive: &AeronArchive,
+    channel: &std::ffi::CStr,
+    stream_id: i32,
+) -> Result<(AeronPublication, i64), Box<dyn Error>> {
+    archive.start_recording(channel, stream_id, SourceLocation::Local, AutoStop::Enabled)?;
+    let publication = aeron.add_publication(channel, stream_id, valgrind_timeout(30))?;
+    let recording_id = recording_of(aeron, archive, publication.session_id())?;
+    Ok((publication, recording_id))
+}
+
 /// Waits until the recording holds everything up to `position`.
 pub fn wait_recorded(archive: &AeronArchive, recording_id: i64, position: i64) {
     wait_for("the Archive to record", || {
