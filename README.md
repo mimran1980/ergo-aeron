@@ -9,6 +9,17 @@ ergo-aeron sends messages between threads, programs and hosts, through shared me
 the C code of [Aeron](https://github.com/real-logic/aeron): its client, its Archive client and its media driver.
 This release contains Aeron 1.54.4.
 
+- **Easy to install:** you need only Rust. No CMake, Java, C compiler or libclang.
+- **One crate:** Cargo features add the Archive client and the media driver.
+- **Builds offline:** Aeron comes compiled, in ordinary crates. No build script downloads anything.
+- **Nothing extra to ship:** Aeron's C code is linked into your program.
+- **Low latency:** sending and polling take no lock, count no references and allocate nothing.
+- **Safe Rust** for everyday calls, and errors that you can match on.
+- **Linux, macOS (Apple silicon) and Windows.**
+
+For production, [build Aeron from source](https://mimran1980.github.io/ergo-aeron/BUILD.html#building-from-source) for
+the CPU you deploy on. That needs CMake and a C and C++ compiler, but no Java.
+
 **[Read the book](https://mimran1980.github.io/ergo-aeron/)** for guides, examples and tuning · [API reference](https://docs.rs/ergo-aeron/) · [Examples](https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/README.md)
 
 You need these words to start:
@@ -21,9 +32,6 @@ You need these words to start:
 - The **media driver** moves the messages. Each host runs one, as its own program or inside yours.
 - The **Archive** is an optional server that records streams to disk and replays them.
 
-For low-latency code: sending and polling take no lock, count no references and allocate nothing. Only messages longer
-than one packet need a buffer, to put them together again.
-
 **ergo-aeron is an independent fork of [rusteron](https://github.com/gsrxyz/rusteron)**, by its [original
 author](#history). Most method names and signatures are the same.
 If rusteron works for you and building with CMake and Java is no trouble, you can stay on it.
@@ -31,8 +39,8 @@ If rusteron works for you and building with CMake and Java is no trouble, you ca
 
 ## Install
 
-You need Rust 1.95 or later, on Apple silicon, x86-64 Linux, ARM64 Linux or x86-64 Windows. Cargo downloads Aeron
-already compiled, so you need no CMake, C compiler or Java. For a first try, enable the media driver as well:
+You need Rust 1.95 or later, on Apple silicon, x86-64 Linux, ARM64 Linux or x86-64 Windows. For a first try, enable
+the media driver as well:
 
 ```toml
 [dependencies]
@@ -150,7 +158,8 @@ next to nothing for it.
 4. Give each busy thread its own core, and touch the memory before trading starts. The
    [tuning page](https://mimran1980.github.io/ergo-aeron/docs/tuning_x86_64_linux.html) has the settings.
    For Kubernetes, start from the [complete pod](https://mimran1980.github.io/ergo-aeron/docs/kubernetes.html).
-5. [Build Aeron from source](https://mimran1980.github.io/ergo-aeron/BUILD.html#building-from-source) for the CPU you deploy on. On Linux, add
+5. [Build Aeron from source](https://mimran1980.github.io/ergo-aeron/BUILD.html#building-from-source) for the CPU you deploy on,
+   with the `vendored` feature. On Linux, add
    [cross-language LTO](https://mimran1980.github.io/ergo-aeron/docs/cross-language-lto.html), which puts Aeron's C functions inside your Rust code.
 6. Watch the driver's counters (such as bytes sent), its errors and its losses with
    [`aeron-stat`](https://mimran1980.github.io/ergo-aeron/docs/media-driver.html#read-driver-statistics).
