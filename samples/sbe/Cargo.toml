@@ -1,0 +1,14 @@
+# A crate of its own, because ergo-sbe needs a newer Rust than ergo-aeron does
+[workspace]
+
+[package]
+name = "sbe-sample"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ergo-aeron = { path = "../../ergo-aeron", features = ["media-driver"] }
+
+[build-dependencies]
+ergo-sbe = "0.1"

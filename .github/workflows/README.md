@@ -26,7 +26,7 @@ A push or pull request to `main` that only edits existing documentation runs `li
 | `windows` | | All jobs of `windows.yml` |
 | `docker-examples` | Build both samples, record and replay 1,000 ticker messages and regenerate GNU x86-64 bindings. | |
 | `musl` | Check Alpine vendored, Alpine libdir and Ubuntu 24 libdir. Regenerate musl bindings. | All ten compatibility cases |
-| `test` | `just test-default` on x86-64 and ARM64. Run `just test-doc` on x86-64 and the client ownership doctests on ARM64. On both, `just check-instructions` compares the instructions of the hot calls with Aeron's C API and checks that none allocates or frees memory. | `just test-all-features` on x86-64, default tests on macOS, and ARM64 GNU and Apple binding regeneration |
+| `test` | `just test-default` on x86-64 and ARM64. Run `just test-doc` and `just test-sbe` on x86-64 and the client ownership doctests on ARM64. On both, `just check-instructions` compares the instructions of the hot calls with Aeron's C API and checks that none allocates or frees memory. | `just test-all-features` on x86-64, default tests on macOS, and ARM64 GNU and Apple binding regeneration |
 | `release-build` | `just test-generators` and `just release-libs` on x86-64 | `just release` builds all targets on Linux x86-64, Linux ARM64 and Apple silicon. |
 | `strict-lifecycle` | `just test-strict` on x86-64 | Linux ARM64 |
 | `cross-language-lto` | `just test-lto` runs the library tests and checks that cross-language LTO inlines the C call in a claim probe on x86-64. | Linux ARM64 |

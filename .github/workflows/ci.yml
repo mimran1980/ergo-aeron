@@ -723,6 +723,9 @@ jobs:
       - name: Workspace doctests
         if: matrix.os == 'ubuntu-22.04'
         run: just test-doc
+      - name: SBE sample
+        if: matrix.os == 'ubuntu-22.04'
+        run: just test-sbe
       - name: ARM ownership and lifetime contracts
         if: matrix.os == 'ubuntu-22.04-arm'
         run: |

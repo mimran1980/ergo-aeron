@@ -60,7 +60,7 @@ CI_FILES = (".github/workflows/*.yml", "scripts/*.sh", "docker-samples/**/Docker
 # People copy examples and pages into services, whose loops must never wait. A call that waits is fine at start-up. In a
 # loop, or in a function that a loop calls, it is not. The library's docs say which calls wait: "Blocks the thread".
 BLOCKING_FILES = ("README.md", "docs/*.md", "docker-samples/**/*.md", "docker-samples/**/*.rs", "ergo-aeron/examples/**/*.md",
-                  "ergo-aeron/examples/**/*.rs", "ergo-aeron/tests/book_snippets.rs")
+                  "ergo-aeron/examples/**/*.rs", "ergo-aeron/tests/book_snippets.rs", "samples/**/*.rs")
 WAITS_IN_LOOP = ("this waits in a loop: use the call that its docs name, and look once on each pass. If it cannot wait here, "
                  "say why at the end of the line, after `// blocks:`")
 WAITS_FOR_TESTS = "this waits, for tests only: call poll_for_recording on each pass of the loop"

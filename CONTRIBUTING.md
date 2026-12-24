@@ -37,10 +37,10 @@ Write docs and comments in plain English for a developer who is new to Aeron:
 A documentation-only change needs no new test. The doc test run above compiles the README and
 API doc examples.
 
-The code samples in `docs/` come from `ergo-aeron/examples/`, `ergo-aeron/tests/book_snippets.rs`
-and `ergo-aeron-driver/src/bin/media_driver.rs`, so they are compiled and tested. The book pulls
+The code samples in `docs/` come from `ergo-aeron/examples/`, `ergo-aeron/tests/book_snippets.rs`,
+`ergo-aeron-driver/src/bin/media_driver.rs` and `samples/sbe/`, so they are compiled and tested. The book pulls
 them in by name; GitHub shows only the include line. Run
-`cargo test -p ergo-aeron -p ergo-aeron-driver --tests --examples` to test them and
+`cargo test -p ergo-aeron -p ergo-aeron-driver --tests --examples` and `just test-sbe` to test them, and
 `just book-build` to check the book and its links.
 
 ## Ownership and lifetime checks

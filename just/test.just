@@ -1,6 +1,6 @@
 # Run the same default and all-feature suites as CI
 [group('test')]
-test: test-default test-generators test-doc test-all-features
+test: test-default test-generators test-doc test-sbe test-all-features
 
 [group('test')]
 test-default:
@@ -15,6 +15,13 @@ test-generators:
 test-doc:
   cargo test --workspace --doc -- --nocapture
   cargo test -p ergo-aeron --features internals --doc ownership_contracts -- --nocapture
+
+# Its rust-toolchain.toml has the newer Rust that ergo-sbe needs. rustup installs it on first use.
+
+# Test the SBE sample of the book
+[group('test')]
+test-sbe:
+  cd samples/sbe && cargo fmt --check && cargo test --target-dir ../../target/samples
 
 [group('test')]
 test-all-features:
