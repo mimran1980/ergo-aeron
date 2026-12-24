@@ -27,6 +27,9 @@
   - By default a client that runs as another user than its driver fails with
     `CnC file not created`.
 
+[send_sbe]: https://mimran1980.github.io/ergo-aeron/docs/sbe.html
+[debug_and_monitor]: https://mimran1980.github.io/ergo-aeron/docs/debug-and-monitor.html
+
 ## 0.1.1+aeron.1.54.4 - 2026-12-24
 
 ### Added
@@ -108,8 +111,6 @@
   - `AeronCountersReader` names a counter ID that is out of range.
 - **The published crate's tests** compile and run with `cargo test --all-features`.
 
-[send_sbe]: https://mimran1980.github.io/ergo-aeron/docs/sbe.html
-[debug_and_monitor]: https://mimran1980.github.io/ergo-aeron/docs/debug-and-monitor.html
 [when_something_fails]: https://mimran1980.github.io/ergo-aeron/docs/failure-recovery.html
 [failure_recovery]: https://github.com/mimran1980/ergo-aeron/tree/main/ergo-aeron/examples/failure_recovery
 [non_blocking_recording]: https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/non_blocking_recording.rs
