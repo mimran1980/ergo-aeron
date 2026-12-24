@@ -21,7 +21,7 @@ program:
 ergo-aeron = "0.1"
 
 [build-dependencies]
-ergo-sbe = "0.1"
+ergo-sbe = "0.1.47"
 ```
 
 This is the message in `orders.xml`. The symbol is text, so its length varies:

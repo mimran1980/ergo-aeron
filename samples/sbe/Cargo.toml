@@ -11,4 +11,4 @@ publish = false
 ergo-aeron = { path = "../../ergo-aeron", features = ["media-driver"] }
 
 [build-dependencies]
-ergo-sbe = "0.1"
+ergo-sbe = "0.1.47"
