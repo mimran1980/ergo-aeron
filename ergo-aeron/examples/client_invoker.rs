@@ -1,7 +1,7 @@
 //! Drive the client conductor on the calling thread, in the loop that polls.
 //! Start `cargo run -p ergo-aeron-driver --bin media_driver` first, then
-//! run `cargo run --example client_invoker` in another terminal. Each run of
-//! `cargo run --example ipc_hello` in a third one sends it a message.
+//! run `cargo run --example client_invoker` in another terminal. It ends once
+//! `cargo run --example ipc_hello` in a third one has sent it a message.
 
 // ANCHOR: run_invoker
 use ergo_aeron::prelude::*;
@@ -16,16 +16,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let subscription = client.add_subscription(c"aeron:ipc", 123, Duration::from_secs(5))?;
 
     let mut idle = BusySpinIdleStrategy::new();
-    loop {
-        let fragments = subscription.poll_fragments(
-            |message, _header| println!("received {}", String::from_utf8_lossy(message)),
-            10,
-        )?;
+    let mut received = 0;
+    while received == 0 {
+        let fragments = subscription.poll_fragments(|_message, _header| received += 1, 10)?;
         let work = fragments + client.main_do_work()?;
         if work == 0 {
             client.check_open()?;
         }
         idle.idle(work);
     }
+    println!("received {received} messages");
+    Ok(())
 }
 // ANCHOR_END: run_invoker
