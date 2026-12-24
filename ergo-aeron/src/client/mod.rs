@@ -2802,28 +2802,14 @@ mod tests {
     pub fn structural_close_safety_test() -> Result<(), Box<dyn error::Error>> {
         // close(self) consumes the handle, so use-after-close is a compile error.
         // Dropping a ManagedCResource must free the C resource without errors.
-        crate::test_logger::init(log::LevelFilter::Info);
-
-        let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
-        let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        let error_handler = SharedHandler::new_shared(TestErrorCount::default());
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-
-        let aeron = Aeron::new(&ctx)?;
-        aeron.start()?;
+        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
         let publisher = aeron.add_publication(AERON_IPC_STREAM, 123, Duration::from_secs(5))?;
 
         publisher.close()?;
 
         drop(aeron);
         assert_eq!(error_handler.lock().error_count, 0, "the client reported an error");
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
     }
 
@@ -3744,10 +3730,22 @@ mod tests {
     ) {
         crate::test_logger::init(log::LevelFilter::Info);
 
-        let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(configure).unwrap();
+        // Teardown asserts no client error, and a pause under Valgrind must not read as a dead
+        // client or driver
+        let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|ctx| {
+            if running_under_valgrind() {
+                ctx.set_client_liveness_timeout_ns(180_000_000_000)?;
+                ctx.set_publication_unblock_timeout_ns(185_000_000_000)?;
+            }
+            configure(ctx)
+        })
+        .unwrap();
 
         let ctx = AeronContext::new().unwrap();
         ctx.set_dir(&driver.dir().into_c_string()).unwrap();
+        if running_under_valgrind() {
+            ctx.set_driver_timeout_ms(180_000).unwrap();
+        }
         let error_handler = SharedHandler::new_shared(TestErrorCount::default());
         ctx.set_error_handler(Some(error_handler.clone())).unwrap();
 
