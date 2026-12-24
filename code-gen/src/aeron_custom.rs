@@ -205,7 +205,6 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     }
 }
 
-// code here is included in all modules and extends generated classes
 pub static AERON_IPC_STREAM: &std::ffi::CStr = c"aeron:ipc";
 
 impl AeronPublicationErrorValues {
@@ -593,9 +592,7 @@ impl<F: AeronErrorHandlerCallback> ClientErrorHandler<F> {
     }
 }
 
-/// The error handler to be called when an error occurs.
-///
-/// Shared client error recorder retained by the context.
+/// The error handler that C calls. `clientd` is the recorder that the context retains.
 unsafe extern "C" fn aeron_error_handler_t_callback_shared<F: AeronErrorHandlerCallback>(
     clientd: *mut std::ffi::c_void,
     errcode: std::ffi::c_int,
@@ -1061,11 +1058,9 @@ impl AeronCnc {
             })),
             false,
         )?;
-
-        let result = Self {
+        Ok(Self {
             inner: CResource::new(ResourceRef::new(resource)),
-        };
-        Ok(result)
+        })
     }
 }
 impl<S: ResourceStorage<aeron_cnc_t>> AeronCnc<S> {
@@ -1522,7 +1517,6 @@ impl AeronSubscription {
         }
         resume_caught_panic();
     }
-
 }
 
 #[cfg(feature = "internals")]
@@ -1553,12 +1547,7 @@ impl AeronUri<CResource<aeron_uri_t>> {
         }
         // SAFETY: the input is bounded and the heap allocation keeps mutable_uri
         // at the same address for the lifetime of the parsed fields.
-        let result = unsafe { aeron_uri_parse(uri_length, uri.as_ptr(), self.get_inner()) };
-        if result < 0 {
-            Err(AeronCError::from_status(result))
-        } else {
-            Ok(result)
-        }
+        AeronCError::check_status(unsafe { aeron_uri_parse(uri_length, uri.as_ptr(), self.get_inner()) })
     }
 }
 
@@ -1768,7 +1757,8 @@ impl std::str::FromStr for AeronUriStringBuilder {
     }
 }
 
-// AeronUriStringBuilder does not follow convention so manually adding Default method which calls close
+// C's init functions for this type fill a struct of the caller's, so the generator sees no constructor
+// and would not close it
 impl Default for AeronUriStringBuilder {
     /// An empty builder, ready for `put`
     ///
@@ -2081,12 +2071,9 @@ impl<S: ResourceStorage<aeron_uri_string_builder_t>> AeronUriStringBuilder<S> {
             return Err(AeronCError::with_message(-1, "buffer is too small for the URI"));
         }
         // SAFETY: the check above keeps every write C makes inside `buffer`
-        let result = unsafe { aeron_uri_string_builder_sprint(self.get_inner(), buffer.as_mut_ptr().cast(), buffer.len()) };
-        if result < 0 {
-            Err(AeronCError::from_status(result))
-        } else {
-            Ok(result)
-        }
+        AeronCError::check_status(unsafe {
+            aeron_uri_string_builder_sprint(self.get_inner(), buffer.as_mut_ptr().cast(), buffer.len())
+        })
     }
 
     /// The URI as a C string sized to fit it, ready to pass to `add_publication`,
@@ -2157,29 +2144,16 @@ impl AeronUriStringBuilder {
     where
         F: FnOnce(*mut aeron_uri_string_builder_t) -> i32,
     {
-        if let Some(inner) = self.inner.as_owned() {
-            if !inner.close_already_called.load(std::sync::atomic::Ordering::SeqCst) {
-                unsafe {
-                    aeron_uri_string_builder_close(inner.get());
-                }
-                inner
-                    .close_already_called
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-            }
+        let owner = self.inner.owner();
+        if !owner.close_already_called.load(std::sync::atomic::Ordering::SeqCst) {
+            unsafe { aeron_uri_string_builder_close(owner.get()) };
+            owner.close_already_called.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         #[cfg(feature = "log-c-bindings")]
         log::info!("{}", log_msg);
-        let result = unsafe { f(self.get_inner()) };
-        if result < 0 {
-            Err(AeronCError::from_status(result))
-        } else {
-            if let Some(inner) = self.inner.as_owned() {
-                inner
-                    .close_already_called
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-            Ok(result)
-        }
+        let result = AeronCError::check_status(f(self.get_inner()))?;
+        owner.close_already_called.store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(result)
     }
 
     #[inline]
@@ -2201,7 +2175,7 @@ impl AeronUriStringBuilder {
 
     pub fn put_str(&self, key: &std::ffi::CStr, value: &str) -> Result<&Self, AeronCError> {
         let value = std::ffi::CString::new(value).map_err(|_| nul_in_text())?;
-        self.put(&key, &value)?;
+        self.put(key, &value)?;
         Ok(self)
     }
 
@@ -2218,14 +2192,9 @@ impl AeronUriStringBuilder {
     /// ```
     #[inline]
     pub fn remove(&self, key: &std::ffi::CStr) -> Result<i32, AeronCError> {
-        unsafe {
-            let result = aeron_uri_string_builder_put(self.get_inner(), key.as_ptr(), std::ptr::null());
-            if result < 0 {
-                Err(AeronCError::from_status(result))
-            } else {
-                Ok(result)
-            }
-        }
+        AeronCError::check_status(unsafe {
+            aeron_uri_string_builder_put(self.get_inner(), key.as_ptr(), std::ptr::null())
+        })
     }
 
     /// Remove a key from the URI builder by string slice.
@@ -2564,15 +2533,11 @@ impl<S: ResourceStorage<aeron_buffer_claim_t>> AeronBufferClaim<S> {
     /// Use [`AeronClaim`] from `try_claim` to tie the slice to the claim.
     #[inline]
     pub unsafe fn data(&mut self) -> &mut [u8] {
-        if (unsafe { self.get_inner_ref() }).data.is_null() {
+        let claim = self.get_inner_ref();
+        if claim.data.is_null() {
             return &mut [];
         }
-        unsafe {
-            std::slice::from_raw_parts_mut(
-                (unsafe { self.get_inner_ref() }).data,
-                (unsafe { self.get_inner_ref() }).length,
-            )
-        }
+        unsafe { std::slice::from_raw_parts_mut(claim.data, claim.length) }
     }
 
     /// The frame header of the claim, or `None` if the claim holds no buffer. Valid for as long
@@ -2584,14 +2549,7 @@ impl<S: ResourceStorage<aeron_buffer_claim_t>> AeronBufferClaim<S> {
     /// to write the reserved value safely.
     #[inline]
     pub unsafe fn frame_header_mut(&mut self) -> Option<&mut aeron_header_values_frame_t> {
-        if (unsafe { self.get_inner_ref() }).frame_header.is_null() {
-            return None;
-        }
-        Some(unsafe {
-            &mut *(unsafe { self.get_inner_ref() })
-                .frame_header
-                .cast::<aeron_header_values_frame_t>()
-        })
+        unsafe { self.get_inner_ref().frame_header.cast::<aeron_header_values_frame_t>().as_mut() }
     }
 }
 
@@ -3400,7 +3358,7 @@ impl<S: ResourceStorage<aeron_subscription_t>> AeronSubscription<S> {
 pub struct AeronErrorLogger;
 impl AeronErrorHandlerCallback for AeronErrorLogger {
     #[cold]
-    fn handle_aeron_error_handler(&mut self, error_code: std::ffi::c_int, msg: &str) -> () {
+    fn handle_aeron_error_handler(&mut self, error_code: std::ffi::c_int, msg: &str) {
         log::error!("aeron error {}: {}", error_code, msg);
     }
 }
@@ -3974,19 +3932,20 @@ mod aeron_custom_tests {
     }
 }
 
-// Retryable / unrecoverable classification for Aeron errors. Lives in hand-written code rather
-// than the codegen `common.rs` because the generator drops methods that carry multi-line doc
-// comments. Native(_), the bare code -1 and Unknown(_) are intentionally neither: they could mean
-// anything, so the caller must decide (treat as fatal if unsure).
+// Native(_), the bare code -1 and Unknown(_) are intentionally neither retryable nor unrecoverable:
+// they could mean anything, so the caller must decide (treat as fatal if unsure).
 impl AeronErrorType {
     /// Transient. Retry the operation (back off first): back-pressure, admin action, a full
     /// client buffer, or a polling timeout.
     pub fn is_retryable(&self) -> bool {
-        self == &AeronErrorType::PublicationBackPressured
-            || self == &AeronErrorType::PublicationAdminAction
-            || self == &AeronErrorType::ClientErrorBufferFull
-            || self == &AeronErrorType::ClientErrorDriverBufferFull
-            || self == &AeronErrorType::TimedOut
+        matches!(
+            self,
+            Self::PublicationBackPressured
+                | Self::PublicationAdminAction
+                | Self::ClientErrorBufferFull
+                | Self::ClientErrorDriverBufferFull
+                | Self::TimedOut
+        )
     }
 
     /// Definitively terminal, so retrying will not help. The publication is closed / exhausted /
@@ -3994,15 +3953,18 @@ impl AeronErrorType {
     /// ambiguous code (`Native` / `Unknown`) is neither retryable nor unrecoverable.
     #[allow(deprecated)] // the bare code -6 is a failed publish too
     pub fn is_unrecoverable(&self) -> bool {
-        self == &AeronErrorType::Validation
-            || self == &AeronErrorType::PublicationClosed
-            || self == &AeronErrorType::PublicationMaxPositionExceeded
-            || self == &AeronErrorType::PublicationError
-            || self == &AeronErrorType::ClientErrorDriverTimeout
-            || self == &AeronErrorType::ClientErrorClientTimeout
-            || self == &AeronErrorType::ClientErrorConductorServiceTimeout
-            || self == &AeronErrorType::ClientErrorClientIllegalState
-            || self == &AeronErrorType::ClientErrorBroadcastReceiverIllegalState
+        matches!(
+            self,
+            Self::Validation
+                | Self::PublicationClosed
+                | Self::PublicationMaxPositionExceeded
+                | Self::PublicationError
+                | Self::ClientErrorDriverTimeout
+                | Self::ClientErrorClientTimeout
+                | Self::ClientErrorConductorServiceTimeout
+                | Self::ClientErrorClientIllegalState
+                | Self::ClientErrorBroadcastReceiverIllegalState
+        )
     }
 }
 

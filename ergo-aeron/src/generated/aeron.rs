@@ -673,18 +673,9 @@ impl<T: NativeResource> ManagedCResource<T> {
         self.close_already_called.load(std::sync::atomic::Ordering::Acquire)
     }
     #[inline(always)]
-    fn set_close_already_called(&self, value: bool) {
+    fn set_close_already_called(&self) {
         self.close_already_called
-            .store(value, std::sync::atomic::Ordering::Release);
-    }
-    #[inline(always)]
-    fn get_resource_released(&self) -> bool {
-        self.resource_released.load(std::sync::atomic::Ordering::Acquire)
-    }
-    #[inline(always)]
-    fn set_resource_released(&self, value: bool) {
-        self.resource_released
-            .store(value, std::sync::atomic::Ordering::Release);
+            .store(true, std::sync::atomic::Ordering::Release);
     }
     #[doc = " # Safety"]
     #[doc = " The resource must still be allocated and exclusively accessible because this"]
@@ -798,10 +789,10 @@ impl<T: NativeResource> ManagedCResource<T> {
         self.dependencies.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
     pub fn is_resource_released(&self) -> bool {
-        self.get_resource_released()
+        self.resource_released.load(std::sync::atomic::Ordering::Acquire)
     }
     pub(crate) fn mark_resource_released(&self) {
-        self.set_resource_released(true);
+        self.resource_released.store(true, std::sync::atomic::Ordering::Release);
         self.set_resource(std::ptr::null_mut());
     }
     #[doc = " Claims a context for one client, driver or persistent subscription. Each keeps a pointer"]
@@ -836,7 +827,7 @@ impl<T: NativeResource> ManagedCResource<T> {
                 self.set_resource(std::ptr::null_mut());
             }
         }
-        self.set_close_already_called(true);
+        self.set_close_already_called();
         Ok(())
     }
     pub(crate) fn close_shared_with(&self, mut cleanup: impl FnMut(*mut *mut T) -> i32) -> Result<(), AeronCError> {
@@ -852,7 +843,7 @@ impl<T: NativeResource> ManagedCResource<T> {
             }
         }
         stored.take();
-        self.set_close_already_called(true);
+        self.set_close_already_called();
         if !self.cleanup_struct {
             self.set_resource(std::ptr::null_mut());
         }
@@ -898,7 +889,11 @@ impl<T: NativeResource> Drop for ManagedCResource<T> {
         }
         if self.manual_close_required
             && !close_ran_before_drop
-            && self.dependency_len_for_drop() == 0
+            && self
+                .dependencies
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
             && !self.get().is_null()
         {
             #[cfg(feature = "strict-lifecycle")]
@@ -918,11 +913,6 @@ impl<T: NativeResource> Drop for ManagedCResource<T> {
             }
             self.set_resource(std::ptr::null_mut());
         }
-    }
-}
-impl<T: NativeResource> ManagedCResource<T> {
-    fn dependency_len_for_drop(&mut self) -> usize {
-        self.dependencies.get_mut().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 #[derive(Debug, PartialOrd, Eq, PartialEq, Clone, Copy)]
@@ -1616,7 +1606,8 @@ fn report_panic(callback: &str, payload: &(dyn std::any::Any + Send)) {
         format_args!("{callback} panicked inside an Aeron callback, continuing: {message}\n"),
     );
 }
-#[doc = " Represents the Aeron URI parser and handler."]
+#[doc = " Helpers that change the parameters of a channel URI held as text. Build a new URI with"]
+#[doc = " `AeronUriStringBuilder`."]
 pub struct ChannelUri {}
 impl ChannelUri {
     pub const AERON_SCHEME: &'static str = "aeron";
@@ -1644,10 +1635,7 @@ impl ChannelUri {
     #[doc = " Return `channel` with URI param `key=value` set, replacing an existing `key`"]
     #[doc = " param if present. Other params keep their relative order; `key` goes last."]
     pub fn set_param(channel: &str, key: &str, value: &str) -> String {
-        let (base, params) = match channel.split_once('?') {
-            None => (channel, ""),
-            Some((base, params)) => (base, params),
-        };
+        let (base, params) = channel.split_once('?').unwrap_or((channel, ""));
         let mut out = String::with_capacity(channel.len() + key.len() + value.len() + 2);
         out.push_str(base);
         out.push('?');
@@ -1670,7 +1658,7 @@ pub const AERON_IPC_MEDIA: &str = "aeron:ipc";
 pub const AERON_UDP_MEDIA: &str = "aeron:udp";
 pub const SPY_PREFIX: &str = "aeron-spy:";
 pub const TAG_PREFIX: &str = "tag:";
-#[doc = " Enum for media types."]
+#[doc = " How a channel carries its messages: shared memory on one host, or UDP."]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Media {
@@ -1691,7 +1679,7 @@ impl Media {
         }
     }
 }
-#[doc = " Enum for control modes."]
+#[doc = " How a UDP channel with a control address gets its destinations, the `control-mode` parameter."]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ControlMode {

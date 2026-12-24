@@ -240,10 +240,8 @@ impl<S: ResourceStorage<aeron_archive_context_t>> AeronArchiveContext<S> {
         let Some(client_owner) = aeron.inner.as_owned() else {
             return Err(AeronCError::with_message(-1, "client requires owning heap storage"));
         };
-        let result = unsafe { aeron_archive_context_set_aeron(self.get_inner(), aeron.get_inner()) };
-        if result < 0 {
-            return Err(AeronCError::from_status(result));
-        }
+        let result =
+            AeronCError::check_status(unsafe { aeron_archive_context_set_aeron(self.get_inner(), aeron.get_inner()) })?;
         owner.replace_callback_dependency("archive_context_client", Some(client_owner.clone()));
         Ok(result)
     }
@@ -314,9 +312,7 @@ impl AeronArchiveContext {
         };
         #[cfg(feature = "log-c-bindings")]
         log::info!("  -> {result}");
-        if result < 0 {
-            return Err(AeronCError::from_status(result));
-        }
+        AeronCError::check_status(result)?;
         self.load_missing_idle_strategy()?;
         owner.replace_callback_dependency("aeron_archive_context_set_idle_strategy", handler.clone());
         Ok(handler)
@@ -360,11 +356,9 @@ impl<S: ResourceStorage<aeron_archive_persistent_subscription_context_t>> AeronA
             .inner
             .as_owned()
             .ok_or_else(|| AeronCError::with_message(-1, "client requires owning storage"))?;
-        let result =
-            unsafe { aeron_archive_persistent_subscription_context_set_aeron(self.get_inner(), aeron.get_inner()) };
-        if result < 0 {
-            return Err(AeronCError::from_status(result));
-        }
+        let result = AeronCError::check_status(unsafe {
+            aeron_archive_persistent_subscription_context_set_aeron(self.get_inner(), aeron.get_inner())
+        })?;
         owner.prepend_dependency(client_owner.clone());
         Ok(result)
     }
@@ -407,11 +401,9 @@ impl<S: ResourceStorage<aeron_archive_persistent_subscription_context_t>> AeronA
         )?);
         copy.add_handle_dependency(context);
         copy.copy_dependencies_from(context_owner);
-        let result =
-            unsafe { aeron_archive_persistent_subscription_context_set_archive_context(self.get_inner(), copy.get()) };
-        if result < 0 {
-            return Err(AeronCError::from_status(result));
-        }
+        let result = AeronCError::check_status(unsafe {
+            aeron_archive_persistent_subscription_context_set_archive_context(self.get_inner(), copy.get())
+        })?;
         owner.prepend_dependency(copy);
         Ok(result)
     }
@@ -1141,6 +1133,8 @@ impl AeronArchiveReplicationParamsBuilder {
     }
 }
 
+/// A connected archive context kept alive by its native archive owner.
+///
 /// Borrow the context for as long as this retained handle is alive.
 ///
 /// ```compile_fail,E0505
@@ -1160,7 +1154,6 @@ impl AeronArchiveReplicationParamsBuilder {
 ///     client.is_closed();
 /// }
 /// ```
-/// A connected archive context kept alive by its native archive owner.
 pub type RetainedArchiveContext =
     OwnedWithReference<ResourceRef<ManagedCResource<aeron_archive_t>>, AeronArchiveContext>;
 
