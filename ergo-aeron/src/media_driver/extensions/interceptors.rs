@@ -531,9 +531,7 @@ impl AeronDriverContext {
                 (*context).udp_channel_incoming_interceptor_bindings.cast_const(),
             ] {
                 while !binding.is_null() {
-                    required = required
-                        .checked_add(1)
-                        .ok_or_else(|| AeronCError::with_message(-1, "too many interceptor states"))?;
+                    required += 1;
                     binding = (*binding).meta_info.next_interceptor_bindings;
                 }
             }
@@ -542,9 +540,7 @@ impl AeronDriverContext {
                 // Aeron's reallocf destroys the old array on failure. Copy
                 // into a new native allocation so a failed install leaves
                 // the resolver and earlier interceptors usable.
-                let size = required
-                    .checked_mul(std::mem::size_of::<aeron_driver_context_bindings_clientd_entry_t>())
-                    .ok_or_else(|| AeronCError::with_message(-1, "too many interceptor states"))?;
+                let size = required * std::mem::size_of::<aeron_driver_context_bindings_clientd_entry_t>();
                 let mut raw = std::ptr::null_mut();
                 check(aeron_alloc(&mut raw, size))?;
                 let entries = raw.cast::<aeron_driver_context_bindings_clientd_entry_t>();
@@ -559,23 +555,19 @@ impl AeronDriverContext {
                 (*context).bindings_clientd_entries = entries;
                 (*context).num_bindings_clientd_entries = required;
             }
-            let index = if let Some(index) = find_state_entry(context, &owner.key) {
-                index
-            } else {
-                let free = aeron_driver_context_bindings_clientd_find_first_free_index(context);
-                if free >= 0 {
-                    free as usize
-                } else {
-                    return Err(AeronCError::with_message(
-                        -1,
-                        "no native context slot is available for the interceptor state",
-                    ));
+            let index = match find_state_entry(context, &owner.key) {
+                Some(index) => index,
+                None => {
+                    let free = aeron_driver_context_bindings_clientd_find_first_free_index(context);
+                    usize::try_from(free).map_err(|_| {
+                        AeronCError::with_message(-1, "no native context slot is available for the interceptor state")
+                    })?
                 }
             };
             self.install(table, outgoing, name)?;
             let entry = &mut *(*context).bindings_clientd_entries.add(index);
-            (*entry).name = owner.key.as_ptr();
-            (*entry).clientd = (&raw mut (*owner.as_ptr()).state).cast();
+            entry.name = owner.key.as_ptr();
+            entry.clientd = (&raw mut (*owner.as_ptr()).state).cast();
         }
         self.inner.add_dependency(owner);
         Ok(())

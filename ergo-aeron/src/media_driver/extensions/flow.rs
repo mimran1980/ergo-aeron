@@ -367,45 +367,35 @@ impl DriverCounter {
         label: Option<&CStr>,
         registration: i64,
     ) -> Result<Self, AeronCError> {
-        let mut counter = Self {
-            manager,
-            id: -1,
-            value: std::ptr::null_mut(),
+        let Some(label) = label else {
+            return Ok(Self {
+                manager,
+                id: -1,
+                value: std::ptr::null_mut(),
+            });
         };
-        if let Some(label) = label {
-            let label = format!("{}: registration={registration}", label.to_string_lossy());
-            counter.id = unsafe {
-                aeron_counters_manager_allocate(
-                    manager,
-                    STRATEGY_COUNTER_TYPE_ID,
-                    std::ptr::null(),
-                    0,
-                    label.as_ptr().cast(),
-                    label.len(),
-                )
-            };
-            if counter.id < 0 {
+        let label = format!("{}: registration={registration}", label.to_string_lossy());
+        unsafe {
+            let id = aeron_counters_manager_allocate(
+                manager,
+                STRATEGY_COUNTER_TYPE_ID,
+                std::ptr::null(),
+                0,
+                label.as_ptr().cast(),
+                label.len(),
+            );
+            if id < 0 {
                 // C sets no error here
                 return Err(AeronCError::with_message(-1, "the driver has no free counter"));
             }
-            unsafe {
-                aeron_counters_manager_counter_registration_id(manager, counter.id, registration);
-            }
-            counter.value = unsafe {
-                (*manager)
-                    .values
-                    .add(counter.id as usize * AERON_COUNTER_VALUE_LENGTH)
-                    .cast()
-            };
+            aeron_counters_manager_counter_registration_id(manager, id, registration);
+            let value = (*manager).values.add(id as usize * AERON_COUNTER_VALUE_LENGTH).cast();
+            Ok(Self { manager, id, value })
         }
-        Ok(counter)
     }
-    unsafe fn close(&mut self) {
+    unsafe fn close(&self) {
         if self.id >= 0 {
-            unsafe {
-                aeron_counters_manager_free(self.manager, self.id);
-            }
-            self.id = -1;
+            unsafe { aeron_counters_manager_free(self.manager, self.id) };
         }
     }
 }

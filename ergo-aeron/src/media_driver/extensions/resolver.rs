@@ -320,12 +320,8 @@ impl AeronDriverContext {
                     "no native context slot is available for the resolver instance",
                 ));
             }
-            // The native context is valid, so this setter cannot fail. Publish
-            // the pointer only after it succeeds and retain its allocation.
-            check(aeron_driver_context_set_name_resolver_supplier(
-                context,
-                Some(instance_supplier::<T>),
-            ))?;
+            // C fails only for a null context.
+            aeron_driver_context_set_name_resolver_supplier(context, Some(instance_supplier::<T>));
             (*entry).clientd = owner.as_ptr().cast();
         }
         self.inner.add_dependency(owner);
