@@ -119,7 +119,9 @@ fn the_driver_accepts_each_flow_and_congestion_control() -> Result<(), Box<dyn s
         let subscription = client.add_subscription(&builder.cc(cc)?.build()?, 2, TIMEOUT)?;
         builder.remove(c"cc")?;
         let publication = client.add_publication(&builder.build()?, 2, TIMEOUT)?;
-        eventually(|| (publication.is_connected() && subscription.is_connected()).then_some(()));
+        eventually("the pair to connect", || {
+            (publication.is_connected() && subscription.is_connected()).then_some(())
+        });
         Ok(())
     };
     image(ChannelCongestionControl::Static)?;
@@ -139,8 +141,8 @@ fn timestamp_offsets_put_the_time_where_they_say() -> Result<(), Box<dyn std::er
     send.channel_snd_timestamp_offset(TimestampOffset::Reserved)?;
     let publication = client.add_publication(&send.build()?, 3, TIMEOUT)?;
 
-    eventually(|| publication.offer(&[0; 16]).ok());
-    let (first, second, reserved) = eventually(|| {
+    eventually("the offer", || publication.offer(&[0; 16]).ok());
+    let (first, second, reserved) = eventually("the message", || {
         let mut found = None;
         subscription
             .poll_fragments(
@@ -185,7 +187,9 @@ fn a_spy_reads_a_publication_without_the_network() -> Result<(), Box<dyn std::er
     let prefix = std::ffi::CStr::from_bytes_until_nul(AERON_SPY_PREFIX)?;
     assert!(spy.to_bytes().starts_with(prefix.to_bytes()), "{spy:?}");
     let subscription = client.add_subscription(&spy, 5, TIMEOUT)?;
-    eventually(|| (subscription.image_count() == Ok(1)).then_some(()));
+    eventually("the spy's image", || {
+        (subscription.image_count() == Ok(1)).then_some(())
+    });
     assert_eq!(
         subscription.image_at_index(0).unwrap().session_id()?,
         publication.session_id()

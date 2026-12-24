@@ -32,14 +32,16 @@ fn client_for(driver: &EmbeddedDriver) -> Aeron {
 fn connected_pair(client: &Aeron, stream_id: i32) -> (AeronPublication, AeronSubscription) {
     let subscription = client.add_subscription(c"aeron:ipc", stream_id, TIMEOUT).unwrap();
     let publication = client.add_publication(c"aeron:ipc", stream_id, TIMEOUT).unwrap();
-    eventually(|| subscription.is_connected().then_some(()));
+    eventually("the subscription to connect", || {
+        subscription.is_connected().then_some(())
+    });
     (publication, subscription)
 }
 
 /// Offers `message` until the log takes it and returns the stream position after it. Back
 /// pressure is retried, anything else fails the test straight away
 fn publish(publication: &AeronPublication, message: &[u8]) -> i64 {
-    eventually(|| match publication.offer(message) {
+    eventually("the offer", || match publication.offer(message) {
         Ok(position) => Some(position),
         Err(refused) => {
             assert!(refused.is_retryable(), "{refused:?}");
@@ -51,7 +53,7 @@ fn publish(publication: &AeronPublication, message: &[u8]) -> i64 {
 /// Polls until `count` fragments arrive, returning their payloads in order
 fn take_fragments(subscription: &AeronSubscription, count: usize) -> Vec<Vec<u8>> {
     let mut fragments = Vec::new();
-    eventually(|| {
+    eventually("every fragment", || {
         let limit = count - fragments.len();
         subscription
             .poll_fragments(|data, _| fragments.push(data.to_vec()), limit)
@@ -90,7 +92,9 @@ fn a_dropped_counter_gives_its_record_back_to_the_driver() {
     let allocated = bindings::AERON_COUNTER_RECORD_ALLOCATED;
     assert_eq!(reader.counter_state(id).unwrap(), allocated);
     drop(counter);
-    eventually(|| (reader.counter_state(id).unwrap() != allocated).then_some(()));
+    eventually("the driver to free the counter", || {
+        (reader.counter_state(id).unwrap() != allocated).then_some(())
+    });
 }
 
 #[test]
@@ -239,7 +243,9 @@ fn the_length_limits_are_exact() {
     };
     let message = vec![1; max_message + 1];
     let exclusive = client.add_exclusive_publication(c"aeron:ipc", 9105, TIMEOUT).unwrap();
-    eventually(|| (exclusive.position_limit() > exclusive.position()).then_some(()));
+    eventually("a publication window", || {
+        (exclusive.position_limit() > exclusive.position()).then_some(())
+    });
     for error in [
         publication.offer(&message),
         publication.offer_reserved(&message, 1),
@@ -292,11 +298,13 @@ fn interleaved_fragmented_messages_from_two_sessions_reassemble_separately() {
     // Each exclusive publication has its own session, where a shared one would be reused
     let first = client.add_exclusive_publication(c"aeron:ipc", 9106, TIMEOUT).unwrap();
     let second = client.add_exclusive_publication(c"aeron:ipc", 9106, TIMEOUT).unwrap();
-    eventually(|| (subscription.image_count().unwrap() == 2).then_some(()));
+    eventually("both images", || {
+        (subscription.image_count().unwrap() == 2).then_some(())
+    });
     let length = first.max_payload_length().unwrap() * 3 + 7;
     let messages = [vec![b'a'; length], vec![b'b'; length]];
-    eventually(|| first.offer(&messages[0]).ok());
-    eventually(|| second.offer(&messages[1]).ok());
+    eventually("the first offer", || first.offer(&messages[0]).ok());
+    eventually("the second offer", || second.offer(&messages[1]).ok());
 
     let received = RefCell::new(Vec::new());
     let mut assembler = FragmentAssembler::new(|data: &[u8], _: &AeronHeader| {
@@ -304,7 +312,7 @@ fn interleaved_fragmented_messages_from_two_sessions_reassemble_separately() {
     })
     .unwrap();
     // One fragment per poll moves round the images, so the two sessions' fragments interleave
-    eventually(|| {
+    eventually("both messages", || {
         assembler.poll(&subscription, 1).unwrap();
         (received.borrow().len() == 2).then_some(())
     });
@@ -345,7 +353,9 @@ fn retained_handles_to_one_image_share_its_position() {
     let by_session = subscription.image_by_session_id(session_id).unwrap();
     publish(&publication, b"shared");
     let start = by_session.position();
-    eventually(|| (by_index.poll_fragments(|_, _| {}, 1).unwrap() == 1).then_some(()));
+    eventually("the message", || {
+        (by_index.poll_fragments(|_, _| {}, 1).unwrap() == 1).then_some(())
+    });
     assert!(by_session.position() > start);
     assert_eq!(by_session.position(), by_index.position());
 }
@@ -359,7 +369,7 @@ fn a_retained_image_keeps_reading_after_its_subscription_handle_drops() {
     drop(subscription);
     publish(&publication, b"after");
     let mut received = Vec::new();
-    eventually(|| {
+    eventually("the message", || {
         image.poll_fragments(|data, _| received.push(data.to_vec()), 1).unwrap();
         (!received.is_empty()).then_some(())
     });
@@ -415,8 +425,12 @@ fn resources_report_closed_once_the_driver_is_lost() -> Result<(), AeronCError> 
     assert_eq!(errors.load(Ordering::Acquire), 0);
     driver.stop().unwrap();
     // C marks the client closed before it walks the resources and closes each one
-    eventually(|| (client.is_closed() && publication.is_closed() && subscription.is_closed()).then_some(()));
-    eventually(|| (errors.load(Ordering::Acquire) > 0).then_some(()));
+    eventually("the client and its resources to close", || {
+        (client.is_closed() && publication.is_closed() && subscription.is_closed()).then_some(())
+    });
+    eventually("the error handler", || {
+        (errors.load(Ordering::Acquire) > 0).then_some(())
+    });
     assert!(
         client
             .last_error()
@@ -431,7 +445,7 @@ fn resources_report_closed_once_the_driver_is_lost() -> Result<(), AeronCError> 
     let registration = client.add_publication(c"aeron:ipc", 9112, Duration::from_secs(2));
     assert!(matches!(registration, Err(e) if e.kind() != AeronErrorType::TimedOut));
     assert!(started.elapsed() < Duration::from_secs(1));
-    let fault = eventually(|| default_client.last_error());
+    let fault = eventually("the default client's error", || default_client.last_error());
     assert_eq!(fault.kind(), AeronErrorType::ClientErrorDriverTimeout);
     assert_eq!(default_client.check_open(), Err(fault));
     Ok(())
@@ -456,7 +470,9 @@ fn is_driver_active_tells_a_running_driver_from_a_killed_one() {
     assert!(Aeron::is_driver_active(&killed, long), "its heartbeat is recent");
     // The heartbeat comes about once a second, so 3 s without one mean that the driver is gone
     let short = Duration::from_secs(3);
-    eventually(|| (!Aeron::is_driver_active(&killed, short)).then_some(()));
+    eventually("the old heartbeat to expire", || {
+        (!Aeron::is_driver_active(&killed, short)).then_some(())
+    });
     assert!(Aeron::is_driver_active(&running, short));
 
     // A driver that is starting has made the file, and not filled it in. This must not wait for it
@@ -506,7 +522,9 @@ fn a_read_only_sidecar_sees_a_live_driver() {
         .unwrap();
     // The driver copies the position into the counter, so the counter follows a moment later
     let sees_the_position = || {
-        eventually(|| (counters.get_counter_value(position_counter).unwrap() == publication.position()).then_some(()));
+        eventually("the position counter", || {
+            (counters.get_counter_value(position_counter).unwrap() == publication.position()).then_some(())
+        });
     };
     let read_all = || {
         sees_the_position();
@@ -593,7 +611,7 @@ fn an_add_the_lost_driver_never_answered_fails() -> Result<(), AeronCError> {
     client.start().unwrap();
     driver.stop().unwrap();
     let pending = client.async_add_publication(c"aeron:ipc", 9113).unwrap();
-    let error = eventually(|| {
+    let error = eventually("the pending add to fail", || {
         let _ = client.main_do_work();
         pending.poll().err()
     });
@@ -636,5 +654,7 @@ fn releasing_the_last_client_from_its_own_error_callback_returns() {
     *slot.lock().unwrap() = Some(client);
     drop(context);
     driver.stop().unwrap();
-    eventually(|| released.load(Ordering::Acquire).then_some(()));
+    eventually("the callback to release the client", || {
+        released.load(Ordering::Acquire).then_some(())
+    });
 }

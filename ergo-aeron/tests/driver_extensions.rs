@@ -379,10 +379,12 @@ fn channel_to(host: &str) -> std::ffi::CString {
 fn round_trip(client: &Aeron, channel: &std::ffi::CStr, count: u64) {
     let subscription = client.add_subscription(channel, 78, TIMEOUT).unwrap();
     let publication = client.add_publication(channel, 78, TIMEOUT).unwrap();
-    eventually(|| publication.is_connected().then_some(()));
+    eventually("the publication to connect", || {
+        publication.is_connected().then_some(())
+    });
     let mut offered = 0u64;
     let mut received = 0u64;
-    eventually(|| {
+    eventually("every message", || {
         if offered < count {
             match publication.offer(&offered.to_le_bytes()) {
                 Ok(_) => offered += 1,
@@ -743,7 +745,7 @@ fn native_agents_use_their_own_idle_state_and_trackers_until_shutdown() {
         let driver = EmbeddedDriver::launch_with_context(context).unwrap();
         let client = client(&driver);
         round_trip(&client, &channel(), 32);
-        eventually(|| {
+        eventually("every active agent to idle", || {
             active
                 .iter()
                 .enumerate()
@@ -1090,7 +1092,9 @@ fn publication_setup_failure_after_supplier_success_finalizes_once() {
     let client = client(&driver);
     let error = client.add_publication(&channel(), 78, TIMEOUT).unwrap_err();
     assert!(!error.to_string().is_empty());
-    eventually(|| (DROPPED.load(Ordering::Relaxed) > dropped).then_some(()));
+    eventually("the strategy to be dropped", || {
+        (DROPPED.load(Ordering::Relaxed) > dropped).then_some(())
+    });
     assert_eq!(CREATED.load(Ordering::Relaxed) - created, 1);
     assert_eq!(DROPPED.load(Ordering::Relaxed) - dropped, 1);
     drop(client);
@@ -1123,12 +1127,14 @@ fn a_full_shared_memory_refuses_new_streams_and_keeps_existing_ones() {
     let connect = |channel: &std::ffi::CStr, stream: i32| {
         let subscription = client.add_subscription(channel, stream, TIMEOUT).unwrap();
         let publication = client.add_publication(channel, stream, TIMEOUT).unwrap();
-        eventually(|| publication.is_connected().then_some(()));
+        eventually("the publication to connect", || {
+            publication.is_connected().then_some(())
+        });
         (publication, subscription)
     };
     let deliver = |(publication, subscription): &(AeronPublication, AeronSubscription)| {
         let (mut sent, mut received) = (0_u64, Vec::new());
-        eventually(|| {
+        eventually("all 100 messages", || {
             while sent < 100 {
                 match publication.offer(&sent.to_le_bytes()) {
                     Ok(_) => sent += 1,
@@ -1293,7 +1299,9 @@ fn a_resolver_work_error_is_logged_and_the_driver_keeps_resolving() {
         })
         .unwrap();
         let client = client(&driver);
-        eventually(|| (calls.load(Ordering::Relaxed) > 1).then_some(()));
+        eventually("work after the failed call", || {
+            (calls.load(Ordering::Relaxed) > 1).then_some(())
+        });
         round_trip(&client, &channel_to("refresh.invalid"), 16);
 
         let cnc = AeronCnc::open(&driver.dir().into_c_string()).unwrap();
