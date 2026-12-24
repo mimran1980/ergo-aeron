@@ -322,22 +322,33 @@ impl World {
     /// Makes all levels again. Then nothing happens for twice the limit on the service's clock, and for a
     /// while on the clock of the servers.
     fn start_again_and_stay_quiet(&mut self) -> TestResult {
-        let before = self.made(0).subscriptions;
+        let before = self.made(0);
         let streams = std::mem::take(&mut self.service.streams);
         self.service = Service::new(settings(&self.servers.aeron_dir()), streams);
         // The state in which the subscription waits for a publisher. The next one is live
         const AWAIT_LIVE: i64 = 15;
-        self.pass_until("a reader that is up to date", |world| {
-            let kind = AeronCounterTypeId::ArchivePersistentSubscriptionState;
-            let states = values(&world.servers.aeron_dir(), kind);
-            world.made(0).subscriptions > before && states.len() == 1 && states[0] >= AWAIT_LIVE
+        let sends = self.service.streams[0].sends;
+        // The clock must not turn while a request is open: on that clock, its answer would be late
+        self.pass_until("every level to be up", |world| {
+            let dir = world.servers.aeron_dir();
+            let states = values(&dir, AeronCounterTypeId::ArchivePersistentSubscriptionState);
+            let made = world.made(0);
+            let reads = made.subscriptions > before.subscriptions && states == [AWAIT_LIVE + i64::from(sends)];
+            // The new recording has a counter once the Archive has done what the writer asked last
+            let records = made.publications > before.publications
+                && values(&dir, AeronCounterTypeId::ArchiveRecordingPosition).len() == 1;
+            reads && (records || !sends)
         })?;
+        // The writer sees that counter on its next pass
+        self.pass()?;
+        let up = self.made(0);
         let (started, end) = (Instant::now(), self.ahead + 2 * PATIENCE);
         self.pass_until("a quiet time", |world| {
             world.ahead += Duration::from_millis(100);
             world.ahead > end && started.elapsed() > *TIMEOUT
         })?;
-        assert_eq!(self.made(0).subscriptions, before + 1);
+        assert_eq!(self.made(0), up, "made again in the quiet time");
+        assert_eq!(up.subscriptions, before.subscriptions + 1);
         Ok(())
     }
 
