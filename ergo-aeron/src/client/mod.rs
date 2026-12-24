@@ -1026,15 +1026,13 @@ mod idle_strategy_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media_driver::testing::unique_dir;
     use crate::test_alloc::thread_allocs;
+    use crate::testing::EmbeddedDriver;
     use ergo_aeron::AeronDriverContext;
     use hdrhistogram::Histogram;
     use log::{error, info};
     use serial_test::serial;
     use std::error;
-    use std::error::Error;
-    use std::io::Write;
     use std::os::raw::c_int;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1070,7 +1068,7 @@ mod tests {
     #[test]
     #[serial]
     fn subscription_resolved_endpoint_reports_ephemeral_port() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
         let subscription = aeron
             .add_subscription(c"aeron:udp?endpoint=127.0.0.1:0", 1910, Duration::from_secs(5))
             .expect("subscription");
@@ -1104,13 +1102,13 @@ mod tests {
         );
         drop(subscription);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     #[test]
     #[serial]
     fn resolving_a_channel_without_a_wildcard_port_returns_the_channel() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
         let channel = "aeron:udp?endpoint=127.0.0.1:40457";
         let subscription = aeron
             .add_subscription(&channel.into_c_string(), 1911, Duration::from_secs(5))
@@ -1137,7 +1135,7 @@ mod tests {
         crate::test_alloc::assert_no_heap_allocation(|| assert!(matches!(read(), Ok(Some(())))));
         drop(subscription);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     // TODO(upstream): Update the aeronc.h docs to say that for a channel without a wildcard
@@ -1145,7 +1143,7 @@ mod tests {
     #[test]
     #[serial]
     fn resolving_a_channel_into_a_short_buffer_stays_within_it() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
         let channel = "aeron:udp?endpoint=127.0.0.1:40458";
         let subscription = aeron
             .add_subscription(&channel.into_c_string(), 1912, Duration::from_secs(5))
@@ -1162,13 +1160,13 @@ mod tests {
         }
         drop(subscription);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     #[test]
     #[serial]
     fn cnc_read_closes_the_file_when_the_handler_panics() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
         let dir = driver.dir().into_c_string();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             AeronCnc::read(&dir, |_| panic!("handler panic"))
@@ -1178,14 +1176,14 @@ mod tests {
         AeronCnc::read(&dir, |cnc| heartbeat = cnc.driver_heartbeat_ms().unwrap()).expect("read after panic");
         assert!(heartbeat > 0);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// Client-level handlers registered from temporaries stay alive until the client
     /// closes, and the close handler fires during that close.
     #[test]
     #[serial]
-    fn client_keeps_counter_and_close_handlers_alive() -> Result<(), Box<dyn Error>> {
+    fn client_keeps_counter_and_close_handlers_alive() -> Result<(), Box<dyn error::Error>> {
         struct Watched {
             closed: Arc<AtomicUsize>,
             dropped: Arc<AtomicUsize>,
@@ -1207,16 +1205,11 @@ mod tests {
             fn handle_aeron_on_unavailable_counter(&mut self, _: &AeronCountersReaderRef, _: i64, _: i32) {}
         }
 
-        let media_driver_ctx = AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
+        let driver = EmbeddedDriver::launch()?;
         let ctx = AeronContext::new()?;
         // SAFETY: this thread makes every client call and drops all client resources.
         unsafe { ctx.set_use_conductor_agent_invoker(true)? };
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
+        ctx.set_dir(&driver.dir().into_c_string())?;
         let aeron = Aeron::new(&ctx)?;
         aeron.start()?;
 
@@ -1249,7 +1242,7 @@ mod tests {
         assert_eq!(closed.load(Ordering::SeqCst), 1);
         assert_eq!(dropped.load(Ordering::SeqCst), 3);
 
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
     }
 
@@ -1279,8 +1272,23 @@ mod tests {
         std::env::var_os("ERGO_AERON_VALGRIND").is_some()
     }
 
-    /// A separate client for a test thread.
-    fn thread_client(dir: &str, driver_timeout_ms: u64) -> Result<Aeron, AeronCError> {
+    /// A driver that waits for a minute, or three under Valgrind, before it takes a paused client
+    /// for dead. Its clients need the returned driver timeout, in ms, to wait as long for it
+    fn launch_patient_driver() -> Result<(EmbeddedDriver, u64), AeronCError> {
+        let timeout_ms = if running_under_valgrind() { 180_000 } else { 60_000 };
+        let timeout_ns = timeout_ms * 1_000_000;
+        let driver = EmbeddedDriver::launch_with(|ctx| {
+            ctx.set_client_liveness_timeout_ns(timeout_ns)?;
+            ctx.set_image_liveness_timeout_ns(timeout_ns)?;
+            // C refuses an unblock timeout that is not longer than the client liveness timeout
+            ctx.set_publication_unblock_timeout_ns(timeout_ns + 5_000_000_000)?;
+            ctx.set_driver_timeout_ms(timeout_ms)?;
+            Ok(())
+        })?;
+        Ok((driver, timeout_ms))
+    }
+
+    fn client_for(dir: &str, driver_timeout_ms: u64) -> Result<Aeron, AeronCError> {
         let ctx = AeronContext::new()?;
         ctx.set_dir(&dir.into_c_string())?;
         ctx.set_driver_timeout_ms(driver_timeout_ms)?;
@@ -1370,195 +1378,63 @@ mod tests {
     #[test]
     #[serial]
     fn async_publication_invalid_interface_poll_then_drop() -> Result<(), Box<dyn error::Error>> {
-        crate::test_logger::init(log::LevelFilter::Info);
+        let (aeron, driver, _errors) = start_client();
 
-        let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
+        let channel = c"aeron:udp?endpoint=203.0.113.1:54321";
+        let pub_poller = aeron.async_add_publication(channel, 4321)?;
+        let sub_poller = aeron.async_add_subscription(channel, 4321)?;
 
-        let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        let error_handler = SharedHandler::new_shared(ErrorCount::default());
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-        let aeron = Aeron::new(&ctx)?;
-        aeron.start()?;
-
-        let channel = String::from("aeron:udp?endpoint=203.0.113.1:54321");
-
-        let pub_poller = aeron.async_add_publication(&channel.clone().into_c_string(), 4321)?;
-        let sub_poller = aeron.async_add_subscription(&channel.into_c_string(), 4321)?;
-
-        let mut publication: Option<AeronPublication> = None;
-        let mut subscription: Option<AeronSubscription> = None;
+        let mut publication = None;
+        let mut subscription = None;
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
+        while start.elapsed() < Duration::from_secs(2) && (publication.is_none() || subscription.is_none()) {
             if publication.is_none() {
-                match pub_poller.poll() {
-                    Ok(Some(p)) => publication = Some(p),
-                    Ok(None) | Err(_) => {}
-                }
+                publication = pub_poller.poll().ok().flatten();
             }
             if subscription.is_none() {
-                match sub_poller.poll() {
-                    Ok(Some(s)) => subscription = Some(s),
-                    Ok(None) | Err(_) => {}
-                }
+                subscription = sub_poller.poll().ok().flatten();
             }
-            if publication.is_some() && subscription.is_some() {
-                break;
-            }
-            #[cfg(debug_assertions)]
-            std::thread::sleep(Duration::from_millis(10));
+            sleep(Duration::from_millis(10));
         }
 
-        info!("publication: {:?}", publication);
-        info!("subscription: {:?}", subscription);
-
+        // The host decides whether the address works, so this only exercises offers and polls
         if let (Some(publisher), Some(subscription)) = (publication, subscription) {
-            let payload = b"hello-aeron";
-            let send_start = Instant::now();
-            let mut sent = false;
-            while send_start.elapsed() < Duration::from_millis(500) {
-                let res = publisher.offer_raw(payload);
-                if res >= payload.len() as i64 {
-                    sent = true;
-                    info!("sent {:?}", payload);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-
-            if sent {
-                let mut got = false;
-                let read_start = Instant::now();
-                while read_start.elapsed() < Duration::from_millis(500) {
-                    let _ = subscription.poll_fragments(
-                        |msg, _hdr| {
-                            if msg == payload {
-                                got = true;
-                                info!("received {:?}", payload);
-                            }
-                        },
-                        1024,
-                    );
-                    if got {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                // Exercise the poll path without asserting on got.
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(500) {
+                publisher.offer_raw(b"hello-aeron");
+                let _ = subscription.poll_fragments(|_, _| {}, 1024);
+                sleep(Duration::from_millis(10));
             }
         }
 
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
     }
 
-    /// Exercises the additive ergonomics API end-to-end:
-    /// `offer_result_simple`, `try_claim` + `commit`, the `session_id` /
-    /// `stream_id` header accessors, and `status()` on publication/subscription.
+    /// `offer`, `try_claim` + `commit` and `offer_parts` arrive in order, and the header accessors
+    /// and `status()` agree with the stream
     #[test]
     #[serial]
     fn offer_result_and_claim_roundtrip_with_header_accessors() -> Result<(), Box<dyn error::Error>> {
-        crate::test_logger::init(log::LevelFilter::Info);
-
-        let media_driver_ctx = AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
-        let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        let error_handler = SharedHandler::new_shared(ErrorCount::default());
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-        let aeron = Aeron::new(&ctx)?;
-        aeron.start()?;
-
-        let channel = String::from("aeron:ipc");
-        let stream_id: i32 = 9123;
-        let pub_poller = aeron.async_add_publication(&channel.clone().into_c_string(), stream_id)?;
-        let sub_poller = aeron.async_add_subscription(&channel.into_c_string(), stream_id)?;
-
-        let mut publication: Option<AeronPublication> = None;
-        let mut subscription: Option<AeronSubscription> = None;
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            if publication.is_none() {
-                if let Ok(Some(p)) = pub_poller.poll() {
-                    publication = Some(p);
-                }
-            }
-            if subscription.is_none() {
-                if let Ok(Some(s)) = sub_poller.poll() {
-                    subscription = Some(s);
-                }
-            }
-            if publication.is_some() && subscription.is_some() {
-                break;
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-
-        let (publisher, subscription) = match (publication, subscription) {
-            (Some(p), Some(s)) => (p, s),
-            _ => panic!("publication/subscription did not come up"),
-        };
-
-        let conn_start = Instant::now();
-        while !publisher.is_connected() && conn_start.elapsed() < Duration::from_secs(2) {
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
+        let (aeron, driver, _errors) = start_client();
+        let stream_id = 9123;
+        let (publisher, subscription) = connected_pair(&aeron, stream_id);
         assert_eq!(publisher.status(), AeronStatus::Connected);
 
         let payload = b"hello-result";
-        let offer_start = Instant::now();
-        let mut offered = false;
-        while offer_start.elapsed() < Duration::from_secs(2) {
-            if let Ok(pos) = publisher.offer(payload) {
-                if pos >= payload.len() as i64 {
-                    offered = true;
-                    break;
-                }
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-        assert!(offered, "offer_result_simple never succeeded");
+        let position = eventually("offer never succeeded", || publisher.offer(payload).ok());
+        assert!(position >= payload.len() as i64);
 
         let claim_payload = b"hello-claim";
-        let claim_start = Instant::now();
-        let mut committed = false;
-        while claim_start.elapsed() < Duration::from_secs(2) {
-            if let Ok(mut claim) = publisher.try_claim(claim_payload.len()) {
-                claim.data()[..claim_payload.len()].copy_from_slice(claim_payload);
-                claim.commit();
-                committed = true;
-                break;
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-        assert!(committed, "try_claim + commit never succeeded");
+        let mut claim = eventually("try_claim never succeeded", || {
+            publisher.try_claim(claim_payload.len()).ok()
+        });
+        claim.data().copy_from_slice(claim_payload);
+        claim.commit();
 
-        let parts_header = b"hdr:";
-        let parts_payload = b"gathered-body";
-        let parts_expected: Vec<u8> = [parts_header.as_slice(), parts_payload.as_slice()].concat();
-        let parts_start = Instant::now();
-        let mut parts_offered = false;
-        while parts_start.elapsed() < Duration::from_secs(2) {
-            if publisher.offer_parts(&[parts_header, parts_payload]).is_ok() {
-                parts_offered = true;
-                break;
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-        assert!(parts_offered, "offer_parts never succeeded");
+        wait_for("offer_parts never succeeded", || {
+            publisher.offer_parts(&[b"hdr:", b"gathered-body"]).is_ok()
+        });
         // more parts than the stack iovec capacity must be rejected, not truncated
         let too_many = [b"x".as_slice(); MAX_OFFER_PARTS + 1];
         assert!(
@@ -1566,150 +1442,74 @@ mod tests {
             "over-capacity offer_parts must fail"
         );
 
-        let received_offer = std::cell::Cell::new(false);
-        let received_claim = std::cell::Cell::new(false);
-        let received_parts = std::cell::Cell::new(false);
-        let header_ids = std::cell::Cell::new(Option::<(i32, i32)>::None);
-        let read_start = Instant::now();
-        while read_start.elapsed() < Duration::from_secs(2)
-            && !(received_offer.get() && received_claim.get() && received_parts.get())
-        {
-            let _ = subscription.poll_fragments(
-                |msg, header| {
-                    header_ids.set(Some((header.session_id(), header.stream_id())));
-                    if msg == payload {
-                        received_offer.set(true);
-                    }
-                    if msg == claim_payload {
-                        received_claim.set(true);
-                    }
-                    if msg == parts_expected.as_slice() {
-                        received_parts.set(true);
-                    }
-                },
-                1024,
-            );
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-        assert!(received_offer.get(), "did not receive offer_result message");
-        assert!(received_claim.get(), "did not receive claim message");
-        assert!(
-            received_parts.get(),
-            "did not receive offer_parts message as one contiguous body"
-        );
-        let (session_id, recv_stream_id) = header_ids.get().expect("no header captured");
+        let mut received = Vec::new();
+        let mut header_ids = None;
+        wait_for("did not receive all three messages", || {
+            let handler = |msg: &[u8], header: &AeronHeader| {
+                header_ids = Some((header.session_id(), header.stream_id()));
+                received.push(msg.to_vec());
+            };
+            subscription.poll_fragments(handler, 1024).unwrap();
+            received.len() >= 3
+        });
+        assert_eq!(received[0], payload);
+        assert_eq!(received[1], claim_payload);
+        assert_eq!(received[2], b"hdr:gathered-body", "the parts are one contiguous body");
+        let (session_id, recv_stream_id) = header_ids.expect("no header captured");
         assert_eq!(recv_stream_id, stream_id, "header stream_id should match");
         assert_ne!(session_id, 0, "session_id should be populated");
 
         assert_eq!(subscription.status(), AeronStatus::Connected);
 
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
     }
+
     /// A committed claim arrives with its bytes and reserved value, at the position it claimed.
     #[test]
     #[serial]
     fn aeron_claim_commit_roundtrip_is_received() -> Result<(), Box<dyn error::Error>> {
-        crate::test_logger::init(log::LevelFilter::Info);
-
-        let media_driver_ctx = AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
-        let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        let error_handler = SharedHandler::new_shared(ErrorCount::default());
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-        let aeron = Aeron::new(&ctx)?;
-        aeron.start()?;
-
-        let channel = String::from("aeron:ipc");
-        let stream_id: i32 = 9124;
-        let pub_poller = aeron.async_add_publication(&channel.clone().into_c_string(), stream_id)?;
-        let sub_poller = aeron.async_add_subscription(&channel.into_c_string(), stream_id)?;
-
-        let mut publication: Option<AeronPublication> = None;
-        let mut subscription: Option<AeronSubscription> = None;
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            if publication.is_none() {
-                if let Ok(Some(p)) = pub_poller.poll() {
-                    publication = Some(p);
-                }
-            }
-            if subscription.is_none() {
-                if let Ok(Some(s)) = sub_poller.poll() {
-                    subscription = Some(s);
-                }
-            }
-            if publication.is_some() && subscription.is_some() {
-                break;
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-
-        let (publisher, subscription) = match (publication, subscription) {
-            (Some(p), Some(s)) => (p, s),
-            _ => panic!("publication/subscription did not come up"),
-        };
-
-        let conn_start = Instant::now();
-        while !publisher.is_connected() && conn_start.elapsed() < Duration::from_secs(2) {
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
+        let (aeron, driver, _errors) = start_client();
+        let (publisher, subscription) = connected_pair(&aeron, 9124);
         assert_eq!(publisher.status(), AeronStatus::Connected);
 
         let claim_payload = b"claim-commit-test";
         let stamp = 0x0123_4567_89ab_cdef_i64;
-        let claim_start = Instant::now();
-        let mut committed_pos = None;
-        while claim_start.elapsed() < Duration::from_secs(2) {
-            if let Ok(mut claim) = publisher.try_claim(claim_payload.len()) {
-                claim.data()[..claim_payload.len()].copy_from_slice(claim_payload);
-                claim.set_reserved_value(stamp);
-                let pos = claim.position();
-                let commit_pos = claim.commit();
-                committed_pos = Some((commit_pos, pos));
-                break;
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-        let (commit_pos, claim_pos) = committed_pos.expect("try_claim + commit never succeeded");
-        assert_eq!(commit_pos, claim_pos, "commit() return should match claim.position()");
+        let mut claim = eventually("try_claim never succeeded", || {
+            publisher.try_claim(claim_payload.len()).ok()
+        });
+        claim.data().copy_from_slice(claim_payload);
+        claim.set_reserved_value(stamp);
+        let claim_pos = claim.position();
+        assert_eq!(
+            claim.commit(),
+            claim_pos,
+            "commit() return should match claim.position()"
+        );
 
-        let received = std::cell::Cell::new(None);
-        let read_start = Instant::now();
-        while read_start.elapsed() < Duration::from_secs(2) && received.get().is_none() {
-            let _ = subscription.poll_fragments(
-                |msg, header| {
-                    if msg == claim_payload {
-                        received.set(Some(header.reserved_value()));
-                        // the in-place reads must agree with Aeron C's own copy of the header
-                        let c = header.get_values().expect("aeron_header_values");
-                        let frame = c.frame();
-                        assert_eq!(header.session_id(), frame.session_id());
-                        assert_eq!(header.stream_id(), frame.stream_id());
-                        assert_eq!(header.term_id(), frame.term_id());
-                        assert_eq!(header.term_offset(), frame.term_offset());
-                        assert_eq!(header.reserved_value(), frame.reserved_value());
-                    }
-                },
-                1024,
-            );
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-        assert_eq!(received.get(), Some(stamp), "claim message with its stamp");
+        let received = eventually("the claim never arrived", || {
+            let mut received = None;
+            let handler = |msg: &[u8], header: &AeronHeader| {
+                if msg == claim_payload {
+                    received = Some(header.reserved_value());
+                    // the in-place reads must agree with Aeron C's own copy of the header
+                    let c = header.get_values().expect("aeron_header_values");
+                    let frame = c.frame();
+                    assert_eq!(header.session_id(), frame.session_id());
+                    assert_eq!(header.stream_id(), frame.stream_id());
+                    assert_eq!(header.term_id(), frame.term_id());
+                    assert_eq!(header.term_offset(), frame.term_offset());
+                    assert_eq!(header.reserved_value(), frame.reserved_value());
+                }
+            };
+            subscription.poll_fragments(handler, 1024).unwrap();
+            received
+        });
+        assert_eq!(received, stamp, "claim message with its stamp");
 
         assert_eq!(subscription.status(), AeronStatus::Connected);
 
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
     }
 
@@ -1717,128 +1517,40 @@ mod tests {
     #[test]
     #[serial]
     fn aeron_claim_dropped_without_commit_is_aborted() -> Result<(), Box<dyn error::Error>> {
-        crate::test_logger::init(log::LevelFilter::Info);
-
-        let media_driver_ctx = AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
-        let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        let error_handler = SharedHandler::new_shared(ErrorCount::default());
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-        let aeron = Aeron::new(&ctx)?;
-        aeron.start()?;
-
-        let channel = String::from("aeron:ipc");
-        let stream_id: i32 = 9125;
-        let pub_poller = aeron.async_add_publication(&channel.clone().into_c_string(), stream_id)?;
-        let sub_poller = aeron.async_add_subscription(&channel.into_c_string(), stream_id)?;
-
-        let mut publication: Option<AeronPublication> = None;
-        let mut subscription: Option<AeronSubscription> = None;
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            if publication.is_none() {
-                if let Ok(Some(p)) = pub_poller.poll() {
-                    publication = Some(p);
-                }
-            }
-            if subscription.is_none() {
-                if let Ok(Some(s)) = sub_poller.poll() {
-                    subscription = Some(s);
-                }
-            }
-            if publication.is_some() && subscription.is_some() {
-                break;
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-
-        let (publisher, subscription) = match (publication, subscription) {
-            (Some(p), Some(s)) => (p, s),
-            _ => panic!("publication/subscription did not come up"),
-        };
-
-        let conn_start = Instant::now();
-        while !publisher.is_connected() && conn_start.elapsed() < Duration::from_secs(2) {
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
+        let (aeron, driver, _errors) = start_client();
+        let (publisher, subscription) = connected_pair(&aeron, 9125);
         assert_eq!(publisher.status(), AeronStatus::Connected);
 
         let dropped_payload = b"dropped-claim-payload";
-        let claim_start = Instant::now();
-        let mut claimed = false;
-        while claim_start.elapsed() < Duration::from_secs(2) && !claimed {
-            if let Ok(mut claim) = publisher.try_claim(dropped_payload.len()) {
-                claim.data()[..dropped_payload.len()].copy_from_slice(dropped_payload);
-                drop(claim);
-                claimed = true;
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-        assert!(claimed, "try_claim never succeeded");
+        let mut claim = eventually("try_claim never succeeded", || {
+            publisher.try_claim(dropped_payload.len()).ok()
+        });
+        claim.data().copy_from_slice(dropped_payload);
+        drop(claim);
 
         let marker_payload = b"marker-after-dropped-claim";
-        let offer_start = Instant::now();
-        let mut offered = false;
-        while offer_start.elapsed() < Duration::from_secs(2) && !offered {
-            if let Ok(pos) = publisher.offer(marker_payload) {
-                if pos >= marker_payload.len() as i64 {
-                    offered = true;
-                }
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-        assert!(offered, "offer_result_simple never succeeded after dropped claim");
+        let position = eventually("offer never succeeded after dropped claim", || {
+            publisher.offer(marker_payload).ok()
+        });
+        assert!(position >= marker_payload.len() as i64);
 
-        let received_dropped = std::cell::Cell::new(false);
-        let received_marker = std::cell::Cell::new(false);
-        let read_start = Instant::now();
-        while read_start.elapsed() < Duration::from_secs(2) && !(received_marker.get() || received_dropped.get()) {
-            let _ = subscription.poll_fragments(
-                |msg, _header| {
-                    if msg == dropped_payload {
-                        received_dropped.set(true);
-                    }
-                    if msg == marker_payload {
-                        received_marker.set(true);
-                    }
-                },
-                1024,
-            );
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-        assert!(!received_dropped.get(), "dropped claim was erroneously delivered");
-        assert!(
-            received_marker.get(),
-            "marker message was not received after dropped claim"
-        );
+        let mut received = Vec::new();
+        wait_for("nothing was received after dropped claim", || {
+            let handler = |msg: &[u8], _: &AeronHeader| received.push(msg.to_vec());
+            subscription.poll_fragments(handler, 1024).unwrap();
+            !received.is_empty()
+        });
+        assert_eq!(received, [marker_payload], "only the marker is delivered");
 
         let final_payload = b"final-after-all";
-        let final_start = Instant::now();
-        let mut final_offered = false;
-        while final_start.elapsed() < Duration::from_secs(2) && !final_offered {
-            if let Ok(pos) = publisher.offer(final_payload) {
-                if pos >= final_payload.len() as i64 {
-                    final_offered = true;
-                }
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-        assert!(final_offered, "publication became unusable after dropped claim");
+        let position = eventually("publication became unusable after dropped claim", || {
+            publisher.offer(final_payload).ok()
+        });
+        assert!(position >= final_payload.len() as i64);
 
         assert_eq!(subscription.status(), AeronStatus::Connected);
 
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
     }
 
@@ -1846,57 +1558,8 @@ mod tests {
     #[test]
     #[serial]
     fn try_claim_failure_is_clean() -> Result<(), Box<dyn error::Error>> {
-        crate::test_logger::init(log::LevelFilter::Info);
-
-        let media_driver_ctx = AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
-        let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        let error_handler = SharedHandler::new_shared(ErrorCount::default());
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-        let aeron = Aeron::new(&ctx)?;
-        aeron.start()?;
-
-        let channel = String::from("aeron:ipc");
-        let stream_id: i32 = 9126;
-        let pub_poller = aeron.async_add_publication(&channel.clone().into_c_string(), stream_id)?;
-        let sub_poller = aeron.async_add_subscription(&channel.into_c_string(), stream_id)?;
-
-        let mut publication: Option<AeronPublication> = None;
-        let mut subscription: Option<AeronSubscription> = None;
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            if publication.is_none() {
-                if let Ok(Some(p)) = pub_poller.poll() {
-                    publication = Some(p);
-                }
-            }
-            if subscription.is_none() {
-                if let Ok(Some(s)) = sub_poller.poll() {
-                    subscription = Some(s);
-                }
-            }
-            if publication.is_some() && subscription.is_some() {
-                break;
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-
-        let (publisher, _subscription) = match (publication, subscription) {
-            (Some(p), Some(s)) => (p, s),
-            _ => panic!("publication/subscription did not come up"),
-        };
-
-        let conn_start = Instant::now();
-        while !publisher.is_connected() && conn_start.elapsed() < Duration::from_secs(2) {
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
+        let (aeron, driver, _errors) = start_client();
+        let (publisher, _subscription) = connected_pair(&aeron, 9126);
         assert_eq!(publisher.status(), AeronStatus::Connected);
 
         let constants = publisher.get_constants().expect("publication constants");
@@ -1910,20 +1573,12 @@ mod tests {
         assert!(over_limit_claim.is_err(), "try_claim(max_len + 1) should return Err");
 
         let valid_payload = b"valid-after-failed-claim";
-        let offer_start = Instant::now();
-        let mut offered = false;
-        while offer_start.elapsed() < Duration::from_secs(2) && !offered {
-            if let Ok(pos) = publisher.offer(valid_payload) {
-                if pos >= valid_payload.len() as i64 {
-                    offered = true;
-                }
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-        assert!(offered, "publication became unusable after failed try_claim");
+        let position = eventually("publication became unusable after failed try_claim", || {
+            publisher.offer(valid_payload).ok()
+        });
+        assert!(position >= valid_payload.len() as i64);
 
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
     }
 
@@ -1931,7 +1586,7 @@ mod tests {
     #[test]
     #[serial]
     fn publish_hot_path_is_allocation_free() -> Result<(), Box<dyn error::Error>> {
-        let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|context| {
+        let driver = EmbeddedDriver::launch_with(|context| {
             // The driver needs about 47 MiB, and Docker gives a container 64 MiB of /dev/shm
             let unique = context.get_dir_owned();
             let directory = std::env::temp_dir().join(unique.rsplit('/').next().unwrap_or("aeron"));
@@ -1983,20 +1638,7 @@ mod tests {
     #[test]
     #[serial]
     fn async_pub_sub_invalid_endpoint_create_drop_stress() -> Result<(), Box<dyn error::Error>> {
-        crate::test_logger::init(log::LevelFilter::Info);
-
-        let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
-        let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        let error_handler = SharedHandler::new_shared(ErrorCount::default());
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-        let aeron = Aeron::new(&ctx)?;
-        aeron.start()?;
+        let (aeron, driver, _errors) = start_client();
 
         const STRESS_ITERS: u16 = 60;
         const POLL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -2005,44 +1647,18 @@ mod tests {
         // Stress: repeatedly create async pub/sub on an invalid endpoint and drive each
         // poller to a terminal state before dropping it.
         for i in 0..STRESS_ITERS {
-            let port = 55000u16 + i;
-            let channel = format!("aeron:udp?endpoint=203.0.113.1:{}", port);
-            let pub_poller = aeron.async_add_publication(&channel.clone().into_c_string(), 4500 + i as i32)?;
-            let sub_poller = aeron.async_add_subscription(&channel.into_c_string(), 4500 + i as i32)?;
+            let channel = format!("aeron:udp?endpoint=203.0.113.1:{}", 55000 + i).into_c_string();
+            let stream_id = 4500 + i32::from(i);
+            let pub_poller = aeron.async_add_publication(&channel, stream_id)?;
+            let sub_poller = aeron.async_add_subscription(&channel, stream_id)?;
 
             let start = Instant::now();
             let mut publication_done = false;
             let mut subscription_done = false;
 
             while !(publication_done && subscription_done) && start.elapsed() < POLL_TIMEOUT {
-                if !publication_done {
-                    match pub_poller.poll() {
-                        Ok(Some(pub_)) => {
-                            let _ = pub_;
-                            publication_done = true;
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            info!("publication async add finished with error on iteration {i}: {err:?}");
-                            publication_done = true;
-                        }
-                    }
-                }
-
-                if !subscription_done {
-                    match sub_poller.poll() {
-                        Ok(Some(sub_)) => {
-                            let _ = sub_;
-                            subscription_done = true;
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            info!("subscription async add finished with error on iteration {i}: {err:?}");
-                            subscription_done = true;
-                        }
-                    }
-                }
-
+                publication_done = publication_done || !matches!(pub_poller.poll(), Ok(None));
+                subscription_done = subscription_done || !matches!(sub_poller.poll(), Ok(None));
                 if !(publication_done && subscription_done) {
                     std::thread::sleep(POLL_SLEEP);
                 }
@@ -2061,32 +1677,17 @@ mod tests {
         }
 
         drop(aeron);
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
     }
 
     #[test]
     #[serial]
     fn async_subscription_invalid_interface_poll_then_drop() -> Result<(), Box<dyn error::Error>> {
-        crate::test_logger::init(log::LevelFilter::Info);
-
-        let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
-        let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        let error_handler = SharedHandler::new_shared(ErrorCount::default());
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-        let aeron = Aeron::new(&ctx)?;
-        aeron.start()?;
+        let (aeron, driver, _errors) = start_client();
 
         // Invalid remote endpoint only (no interface)
-        let channel = String::from("aeron:udp?endpoint=203.0.113.1:54323");
-
-        let poller = aeron.async_add_subscription(&channel.into_c_string(), 4323)?;
+        let poller = aeron.async_add_subscription(c"aeron:udp?endpoint=203.0.113.1:54323", 4323)?;
 
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(250) {
@@ -2095,67 +1696,37 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
     }
 
     #[test]
     #[serial]
     fn blocking_add_subscription_invalid_interface_timeout() -> Result<(), Box<dyn error::Error>> {
-        crate::test_logger::init(log::LevelFilter::Info);
-
-        let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
-        let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        let error_handler = SharedHandler::new_shared(ErrorCount::default());
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-        let aeron = Aeron::new(&ctx)?;
-        aeron.start()?;
-
-        let channel = String::from("aeron:udp?endpoint=203.0.113.1:54324");
-
-        let result = aeron.add_subscription(&channel.into_c_string(), 4324, Duration::from_millis(300));
-
+        let (aeron, driver, _errors) = start_client();
+        let channel = c"aeron:udp?endpoint=203.0.113.1:54324";
+        let result = aeron.add_subscription(channel, 4324, Duration::from_millis(300));
         assert!(result.is_err(), "expected error for invalid interface");
         drop(aeron);
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
     }
 
     #[test]
     #[serial]
     fn async_publication_invalid_bind_poll_then_drop() -> Result<(), Box<dyn error::Error>> {
-        crate::test_logger::init(log::LevelFilter::Info);
-
-        let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
-        let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        let error_handler = SharedHandler::new_shared(ErrorCount::default());
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-        let aeron = Aeron::new(&ctx)?;
-        aeron.start()?;
+        let (aeron, driver, _errors) = start_client();
 
         // Use an invalid bind on publication (bind is not valid for publication, and the IP is unowned).
-        let channel = format!("aeron:udp?endpoint=127.0.0.1:54330|bind=203.0.113.1:60000");
-
-        let poller = aeron.async_add_publication(&channel.into_c_string(), 4330)?;
+        let channel = c"aeron:udp?endpoint=127.0.0.1:54330|bind=203.0.113.1:60000";
+        let poller = aeron.async_add_publication(channel, 4330)?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(250) {
             let _ = poller.poll();
             #[cfg(debug_assertions)]
             std::thread::sleep(Duration::from_millis(10));
         }
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
     }
 
@@ -2163,49 +1734,25 @@ mod tests {
     #[serial]
     pub fn simple_large_send() -> Result<(), Box<dyn error::Error>> {
         crate::test_logger::init(log::LevelFilter::Info);
-        let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let (liveness_ns, unblock_ns, driver_timeout_ms) = if running_under_valgrind() {
-            (180_000_000_000u64, 185_000_000_000u64, 180_000)
-        } else {
-            (60_000_000_000u64, 65_000_000_000u64, 60_000)
-        };
-        media_driver_ctx.set_client_liveness_timeout_ns(liveness_ns)?;
-        media_driver_ctx.set_image_liveness_timeout_ns(liveness_ns)?;
-        media_driver_ctx.set_publication_unblock_timeout_ns(unblock_ns)?;
-        media_driver_ctx.set_driver_timeout_ms(driver_timeout_ms)?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
+        let (driver, driver_timeout_ms) = launch_patient_driver()?;
+        // The driver's directory stays until its context closes, and the end of this test reads it
+        let media_driver_ctx = driver.context().clone();
 
         let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        assert_eq!(media_driver_ctx.get_dir_owned(), ctx.get_dir_owned());
-        // Keep client-side keepalive threshold aligned with the slow Valgrind environment.
+        ctx.set_dir(&driver.dir().into_c_string())?;
+        assert_eq!(driver.dir(), ctx.get_dir_owned());
         ctx.set_driver_timeout_ms(driver_timeout_ms)?;
-        let error_handler = SharedHandler::new_shared(ErrorCount::default());
-        let new_pub_handler = SharedHandler::new_shared(AeronNewPublicationLogger);
-        let avail_counter_handler1 = SharedHandler::new_shared(AeronAvailableCounterLogger);
-        let close_client_handler = SharedHandler::new_shared(AeronCloseClientLogger);
-        let new_sub_handler = SharedHandler::new_shared(AeronNewSubscriptionLogger);
-        let unavail_counter_handler = SharedHandler::new_shared(AeronUnavailableCounterLogger);
-        let avail_counter_handler2 = SharedHandler::new_shared(AeronAvailableCounterLogger);
-        let excl_pub_handler = SharedHandler::new_shared(AeronNewPublicationLogger);
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-        ctx.set_on_new_publication(Some(new_pub_handler.clone()))?;
-        ctx.set_on_available_counter(Some(avail_counter_handler1.clone()))?;
-        ctx.set_on_close_client(Some(close_client_handler.clone()))?;
-        ctx.set_on_new_subscription(Some(new_sub_handler.clone()))?;
-        ctx.set_on_unavailable_counter(Some(unavail_counter_handler.clone()))?;
-        ctx.set_on_available_counter(Some(avail_counter_handler2.clone()))?;
-        ctx.set_on_new_exclusive_publication(Some(excl_pub_handler.clone()))?;
+        ctx.set_error_handler(Some(ErrorCount::default()))?;
+        ctx.set_on_new_publication(Some(AeronNewPublicationLogger))?;
+        ctx.set_on_available_counter(Some(AeronAvailableCounterLogger))?;
+        ctx.set_on_close_client(Some(AeronCloseClientLogger))?;
+        ctx.set_on_new_subscription(Some(AeronNewSubscriptionLogger))?;
+        ctx.set_on_unavailable_counter(Some(AeronUnavailableCounterLogger))?;
+        ctx.set_on_available_counter(Some(AeronAvailableCounterLogger))?;
+        ctx.set_on_new_exclusive_publication(Some(AeronNewPublicationLogger))?;
 
-        info!("creating client [simple_large_send test]");
         let aeron = Aeron::new(&ctx)?;
-        info!("starting client");
-
         aeron.start()?;
-        info!("client started");
 
         let cstr = std::ffi::CString::new(ctx.get_dir_owned()).unwrap();
         let loaded = AeronCncMetadata::load_from_file(&cstr)?.ok_or("the driver runs")?.pid();
@@ -2231,24 +1778,18 @@ mod tests {
             assert_eq!(cnc_maps()?, before);
         }
 
-        assert!(AeronCnc::open(&ctx.get_dir_owned().into_c_string())?.driver_heartbeat_ms() > Some(0));
-        let cstr = std::ffi::CString::new(ctx.get_dir_owned()).unwrap();
+        assert!(AeronCnc::open(&cstr)?.driver_heartbeat_ms() > Some(0));
         for _ in 0..50 {
             AeronCnc::read(&cstr, |cnc| {
                 assert!(cnc.driver_heartbeat_ms() > Some(0));
             })?;
         }
 
-        let mut subscription = aeron.add_subscription(AERON_IPC_STREAM, 123, Duration::from_secs(5))?;
-        info!("created subscription");
+        let mut subscription = aeron.add_subscription(AERON_IPC_STREAM, 123, TIMEOUT)?;
+        subscription.poll_fragments(|_, _| {}, 1024)?;
 
-        subscription
-            .poll_fragments(|msg, header| println!("foo"), 1024)
-            .unwrap();
-
-        // pick a large enough size to confirm fragement assembler is working
+        // pick a large enough size to confirm fragment assembler is working
         let string_len = media_driver_ctx.get_ipc_mtu_length() * 100;
-        info!("string length: {}", string_len);
 
         let stop_publisher = Arc::new(AtomicBool::new(false));
 
@@ -2256,38 +1797,27 @@ mod tests {
             let stop_publisher = stop_publisher.clone();
             let dir = ctx.get_dir_owned();
             std::thread::spawn(move || {
-                let aeron = thread_client(&dir, driver_timeout_ms).expect("publisher client");
+                let aeron = client_for(&dir, driver_timeout_ms).expect("publisher client");
                 let publisher = aeron
-                    .add_publication(AERON_IPC_STREAM, 123, Duration::from_secs(5))
+                    .add_publication(AERON_IPC_STREAM, 123, TIMEOUT)
                     .expect("publisher");
-                info!("created publisher");
-                let binding = "1".repeat(string_len);
-                let large_msg = binding.as_bytes();
-                loop {
-                    if stop_publisher.load(Ordering::Acquire) || publisher.is_closed() {
-                        break;
-                    }
-                    let result = publisher.offer_raw(large_msg);
+                let large_msg = "1".repeat(string_len);
+                while !stop_publisher.load(Ordering::Acquire) && !publisher.is_closed() {
+                    let result = publisher.offer_raw(large_msg.as_bytes());
 
                     assert_eq!(123, publisher.get_constants().unwrap().stream_id());
 
                     if result < large_msg.len() as i64 {
                         let error = AeronCError::from_code(result as i32);
-                        match error.kind() {
-                            AeronErrorType::PublicationBackPressured | AeronErrorType::PublicationAdminAction => {
-                                // ignore
-                            }
-                            _ => {
-                                error!(
-                                    "ERROR: failed to send message {:?}",
-                                    AeronCError::from_code(result as i32)
-                                );
-                            }
+                        if !matches!(
+                            error.kind(),
+                            AeronErrorType::PublicationBackPressured | AeronErrorType::PublicationAdminAction
+                        ) {
+                            error!("ERROR: failed to send message {error:?}");
                         }
                         sleep(Duration::from_millis(500));
                     }
                 }
-                info!("stopping publisher thread");
             })
         };
 
@@ -2328,16 +1858,11 @@ mod tests {
 
         // Use break-with-value so cleanup (handler release, driver stop) always runs.
         // 120-second timeout: under Valgrind execution is ~10× slower, so 30 s is too tight.
-        let loop_result: Result<(), Box<dyn error::Error>> = loop {
+        let loop_result = loop {
             if start_time.elapsed() > Duration::from_secs(120) {
-                info!("Failed: exceeded 120-second timeout");
-                break Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Timeout exceeded",
-                )));
+                break Err("exceeded 120-second timeout");
             }
-            let c = count.load(Ordering::SeqCst);
-            if c > 100 {
+            if count.load(Ordering::SeqCst) > 100 {
                 break Ok(());
             }
 
@@ -2350,39 +1875,16 @@ mod tests {
         };
 
         subscription.close()?;
-
-        info!("stopping client");
         stop_publisher.store(true, Ordering::SeqCst);
-
-        let _ = publisher_handler.join().unwrap();
+        publisher_handler.join().unwrap();
         drop(aeron);
+        driver.stop()?;
 
-        driver.stop_and_join().unwrap();
-
-        let cnc = AeronCnc::open(&ctx.get_dir_owned().into_c_string())?;
-        cnc.counters_reader()
-            .foreach_counter_fn(|value: i64, id: i32, type_id: i32, key: &[u8], label: &str| {
-                println!(
-                    "counter reader id={id}, type_id={type_id}, key={key:?}, label={label}, value={value} [type={:?}]",
-                    AeronSystemCounterType::try_from(type_id)
-                );
-            });
-        cnc.error_log_read_fn(| observation_count: i32,
-                                     first_observation_timestamp: i64,
-                                     last_observation_timestamp: i64,
-                                     error: &str| {
-            println!("error: {error} observationCount={observation_count}, first_observation_timestamp={first_observation_timestamp}, last_observation_timestamp={last_observation_timestamp}");
-        }, 0);
-        cnc.loss_reporter_read_fn(|    observation_count: i64,
-                                    total_bytes_lost: i64,
-                                    first_observation_timestamp: i64,
-                                    last_observation_timestamp: i64,
-                                    session_id: i32,
-                                    stream_id: i32,
-                                    channel: &str,
-                                    source: &str,| {
-            println!("loss reporter observationCount={observation_count}, totalBytesLost={total_bytes_lost}, first_observed={first_observation_timestamp}, last_observed={last_observation_timestamp}, session_id={session_id}, stream_id={stream_id}, channel={channel} source={source}");
-        })?;
+        // A stopped driver's files can still be read
+        let cnc = AeronCnc::open(&cstr)?;
+        cnc.counters_reader().foreach_counter_fn(|_, _, _, _, _| {});
+        cnc.error_log_read_fn(|_, _, _, _| {}, 0);
+        cnc.loss_reporter_read_fn(|_, _, _, _, _, _, _, _| {})?;
 
         loop_result?;
         Ok(())
@@ -2392,42 +1894,19 @@ mod tests {
     #[serial]
     pub fn try_claim() -> Result<(), Box<dyn error::Error>> {
         crate::test_logger::init(log::LevelFilter::Info);
-        let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let (liveness_ns, unblock_ns, driver_timeout_ms) = if running_under_valgrind() {
-            (180_000_000_000u64, 185_000_000_000u64, 180_000)
-        } else {
-            (60_000_000_000u64, 65_000_000_000u64, 60_000)
-        };
-        media_driver_ctx.set_client_liveness_timeout_ns(liveness_ns)?;
-        media_driver_ctx.set_image_liveness_timeout_ns(liveness_ns)?;
-        media_driver_ctx.set_publication_unblock_timeout_ns(unblock_ns)?;
-        media_driver_ctx.set_driver_timeout_ms(driver_timeout_ms)?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
+        let (driver, driver_timeout_ms) = launch_patient_driver()?;
 
         let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        assert_eq!(media_driver_ctx.get_dir_owned(), ctx.get_dir_owned());
-        // Keep client-side keepalive threshold aligned with slow Valgrind environment.
+        ctx.set_dir(&driver.dir().into_c_string())?;
+        assert_eq!(driver.dir(), ctx.get_dir_owned());
         ctx.set_driver_timeout_ms(driver_timeout_ms)?;
-        let error_handler = SharedHandler::new_shared(ErrorCount::default());
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-
-        info!("creating client [try_claim test]");
+        ctx.set_error_handler(Some(ErrorCount::default()))?;
         let aeron = Aeron::new(&ctx)?;
-        info!("starting client");
-
         aeron.start()?;
-        info!("client started");
         const STREAM_ID: i32 = 123;
 
-        let mut subscription = aeron.add_subscription(AERON_IPC_STREAM, STREAM_ID, Duration::from_secs(5))?;
-        info!("created subscription");
-
+        let mut subscription = aeron.add_subscription(AERON_IPC_STREAM, STREAM_ID, TIMEOUT)?;
         let string_len = 156;
-        info!("string length: {}", string_len);
 
         let stop_publisher = Arc::new(AtomicBool::new(false));
 
@@ -2435,19 +1914,13 @@ mod tests {
             let stop_publisher = stop_publisher.clone();
             let dir = ctx.get_dir_owned();
             std::thread::spawn(move || {
-                let aeron = thread_client(&dir, driver_timeout_ms).expect("publisher client");
+                let aeron = client_for(&dir, driver_timeout_ms).expect("publisher client");
                 let publisher = aeron
-                    .add_publication(AERON_IPC_STREAM, STREAM_ID, Duration::from_secs(5))
+                    .add_publication(AERON_IPC_STREAM, STREAM_ID, TIMEOUT)
                     .expect("publisher");
-                info!("created publisher");
-                let binding = "1".repeat(string_len);
-                let msg = binding.as_bytes();
+                let msg = "1".repeat(string_len);
                 let mut buffer = AeronBufferClaim::default();
-                loop {
-                    if stop_publisher.load(Ordering::Acquire) || publisher.is_closed() {
-                        break;
-                    }
-
+                while !stop_publisher.load(Ordering::Acquire) && !publisher.is_closed() {
                     let result = publisher.try_claim_raw(string_len, &buffer);
 
                     if result < msg.len() as i64 {
@@ -2458,12 +1931,11 @@ mod tests {
                     } else {
                         // SAFETY: the claim succeeded and the publication is open
                         unsafe {
-                            buffer.data().write_all(&msg).unwrap();
+                            buffer.data().copy_from_slice(msg.as_bytes());
                             buffer.commit().unwrap();
                         }
                     }
                 }
-                info!("stopping publisher thread");
             })
         };
 
@@ -2501,31 +1973,20 @@ mod tests {
         }
 
         let mut assembler = FragmentAssembler::new(FragmentHandler { count_copy, string_len })?;
-        let loop_result: Result<(), Box<dyn error::Error>> = {
-            let start_time = Instant::now();
-            loop {
-                if start_time.elapsed() > Duration::from_secs(120) {
-                    info!("Failed: exceeded 120-second timeout");
-                    break Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "Timeout exceeded",
-                    )));
-                }
-                let c = count.load(Ordering::SeqCst);
-                if c > 100 {
-                    break Ok(());
-                }
-                assembler.poll(&mut subscription, 128)?;
+        let start_time = Instant::now();
+        let loop_result = loop {
+            if start_time.elapsed() > Duration::from_secs(120) {
+                break Err("exceeded 120-second timeout");
             }
+            if count.load(Ordering::SeqCst) > 100 {
+                break Ok(());
+            }
+            assembler.poll(&mut subscription, 128)?;
         };
 
-        info!("stopping client");
-
         stop_publisher.store(true, Ordering::SeqCst);
-
-        let _ = publisher_handler.join().unwrap();
-
-        driver.stop_and_join().unwrap();
+        publisher_handler.join().unwrap();
+        driver.stop()?;
         loop_result?;
         Ok(())
     }
@@ -2534,19 +1995,12 @@ mod tests {
     #[serial]
     pub fn counters() -> Result<(), Box<dyn error::Error>> {
         crate::test_logger::init(log::LevelFilter::Info);
-        let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
+        let driver = EmbeddedDriver::launch()?;
         let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        assert_eq!(media_driver_ctx.get_dir_owned(), ctx.get_dir_owned());
-        let error_handler = SharedHandler::new_shared(ErrorCount::default());
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-        let unavailable_counter_handler = SharedHandler::new_shared(AeronUnavailableCounterLogger);
-        ctx.set_on_unavailable_counter(Some(unavailable_counter_handler.clone()))?;
+        ctx.set_dir(&driver.dir().into_c_string())?;
+        assert_eq!(driver.dir(), ctx.get_dir_owned());
+        ctx.set_error_handler(Some(ErrorCount::default()))?;
+        ctx.set_on_unavailable_counter(Some(AeronUnavailableCounterLogger))?;
 
         struct AvailableCounterHandler {
             found_counter: bool,
@@ -2585,14 +2039,10 @@ mod tests {
         let available_counter_handler = SharedHandler::new_shared(AvailableCounterHandler { found_counter: false });
         ctx.set_on_available_counter(Some(available_counter_handler.clone()))?;
 
-        info!("creating client");
         let aeron = Aeron::new(&ctx)?;
-        info!("starting client");
-
         aeron.start()?;
-        info!("client started [counters test]");
 
-        let counter = aeron.add_counter(123, "key".as_bytes(), "label_buffer", Duration::from_secs(5))?;
+        let counter = aeron.add_counter(123, b"key", "label_buffer", TIMEOUT)?;
         let constants = counter.get_constants()?;
         let counter_id = constants.counter_id();
 
@@ -2601,17 +2051,10 @@ mod tests {
         }
         assert_eq!(counter.addr_atomic().load(Ordering::SeqCst), 150);
 
-        info!("stopping client");
-
         // The conductor hands out the counter before it calls the handlers
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !available_counter_handler.lock().found_counter {
-            assert!(
-                Instant::now() < deadline,
-                "the available counter handler was not called"
-            );
-            sleep(Duration::from_millis(1));
-        }
+        wait_for("the available counter handler was not called", || {
+            available_counter_handler.lock().found_counter
+        });
 
         let reader = aeron.counters_reader();
         assert_eq!(reader.get_counter_label_owned(counter_id, 256)?, "label_buffer");
@@ -2663,27 +2106,8 @@ mod tests {
         assert_eq!(dst, "lbl\u{e9}");
         let _buffers = reader.get_buffers()?;
 
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
-    }
-
-    /// Counts error callback invocations.
-    #[derive(Default, Debug)]
-    struct TestErrorCount {
-        pub error_count: usize,
-    }
-
-    impl Drop for TestErrorCount {
-        fn drop(&mut self) {
-            info!("TestErrorCount dropped with {} errors", self.error_count);
-        }
-    }
-
-    impl AeronErrorHandlerCallback for TestErrorCount {
-        fn handle_aeron_error_handler(&mut self, error_code: c_int, msg: &str) {
-            error!("Aeron error {}: {}", error_code, msg);
-            self.error_count += 1;
-        }
     }
 
     #[test]
@@ -2691,109 +2115,42 @@ mod tests {
     pub fn multi_subscription_test() -> Result<(), Box<dyn error::Error>> {
         crate::test_logger::init(log::LevelFilter::Info);
 
-        let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        media_driver_ctx.set_client_liveness_timeout_ns(60_000_000_000)?;
-        media_driver_ctx.set_image_liveness_timeout_ns(60_000_000_000)?;
-        media_driver_ctx.set_publication_unblock_timeout_ns(65_000_000_000)?;
-        media_driver_ctx.set_driver_timeout_ms(60_000)?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
-        let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        let error_handler = SharedHandler::new_shared(TestErrorCount::default());
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-
-        let aeron = Aeron::new(&ctx)?;
-        aeron.start()?;
-        let publisher = aeron.add_publication(AERON_IPC_STREAM, 123, Duration::from_secs(5))?;
-
-        let subscription1 = aeron.add_subscription(AERON_IPC_STREAM, 123, Duration::from_secs(5))?;
-        let subscription2 = aeron.add_subscription(AERON_IPC_STREAM, 123, Duration::from_secs(5))?;
-
-        let count1 = Arc::new(AtomicUsize::new(0));
-        let count2 = Arc::new(AtomicUsize::new(0));
+        let (driver, driver_timeout_ms) = launch_patient_driver()?;
+        let aeron = client_for(driver.dir(), driver_timeout_ms)?;
+        let publisher = aeron.add_publication(AERON_IPC_STREAM, 123, TIMEOUT)?;
+        let subscription1 = aeron.add_subscription(AERON_IPC_STREAM, 123, TIMEOUT)?;
+        let subscription2 = aeron.add_subscription(AERON_IPC_STREAM, 123, TIMEOUT)?;
 
         let msg = b"hello multi-subscription";
         let result = publisher.offer_raw(msg);
         assert!(result >= msg.len() as i64, "Message should be sent successfully");
 
+        let (mut count1, mut count2) = (0, 0);
         let start_time = Instant::now();
-        while (count1.load(Ordering::SeqCst) < 1 || count2.load(Ordering::SeqCst) < 1)
-            && start_time.elapsed() < Duration::from_secs(5)
-        {
-            let _ = subscription1.poll_fragments(
-                |_msg, _header| {
-                    count1.fetch_add(1, Ordering::SeqCst);
-                },
-                128,
-            )?;
-            let _ = subscription2.poll_fragments(
-                |_msg, _header| {
-                    count2.fetch_add(1, Ordering::SeqCst);
-                },
-                128,
-            )?;
+        while (count1 < 1 || count2 < 1) && start_time.elapsed() < TIMEOUT {
+            subscription1.poll_fragments(|_, _| count1 += 1, 128)?;
+            subscription2.poll_fragments(|_, _| count2 += 1, 128)?;
         }
-
-        assert!(
-            count1.load(Ordering::SeqCst) >= 1,
-            "Subscription 1 did not receive the message"
-        );
-        assert!(
-            count2.load(Ordering::SeqCst) >= 1,
-            "Subscription 2 did not receive the message"
-        );
+        assert!(count1 >= 1, "Subscription 1 did not receive the message");
+        assert!(count2 >= 1, "Subscription 2 did not receive the message");
 
         drop(subscription2);
         drop(subscription1);
         drop(publisher);
         drop(aeron);
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
     }
 
     #[test]
     #[serial]
     pub fn should_be_able_to_drop_after_close_manually_being_closed() -> Result<(), Box<dyn error::Error>> {
-        crate::test_logger::init(log::LevelFilter::Info);
-
-        let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
-        let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        let error_handler = SharedHandler::new_shared(AeronErrorHandlerLogger);
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-
-        let aeron = Aeron::new(&ctx)?;
-        aeron.start()?;
-
-        {
-            let publisher = aeron.add_publication(AERON_IPC_STREAM, 123, Duration::from_secs(5))?;
-            info!("created publication [sessionId={}]", publisher.session_id());
-            publisher.close()?;
+        let (aeron, driver, _errors) = start_client();
+        for stream_id in [123, 124, 125] {
+            aeron.add_publication(AERON_IPC_STREAM, stream_id, TIMEOUT)?.close()?;
         }
-
-        {
-            let publisher = aeron.add_publication(AERON_IPC_STREAM, 124, Duration::from_secs(5))?;
-            info!("created publication [sessionId={}]", publisher.session_id());
-            publisher.close()?;
-        }
-
-        {
-            let publisher = aeron.add_publication(AERON_IPC_STREAM, 125, Duration::from_secs(5))?;
-            info!("created publication [sessionId={}]", publisher.session_id());
-            publisher.close()?;
-        }
-
         drop(aeron);
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
     }
 
@@ -2802,7 +2159,7 @@ mod tests {
     pub fn structural_close_safety_test() -> Result<(), Box<dyn error::Error>> {
         // close(self) consumes the handle, so use-after-close is a compile error.
         // Dropping a ManagedCResource must free the C resource without errors.
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
         let publisher = aeron.add_publication(AERON_IPC_STREAM, 123, Duration::from_secs(5))?;
 
         publisher.close()?;
@@ -2817,46 +2174,23 @@ mod tests {
     #[test]
     #[serial]
     pub fn empty_message_test() -> Result<(), Box<dyn error::Error>> {
-        crate::test_logger::init(log::LevelFilter::Info);
-
-        let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
-        let ctx = AeronContext::new()?;
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-        let error_handler = SharedHandler::new_shared(TestErrorCount::default());
-        ctx.set_error_handler(Some(error_handler.clone()))?;
-
-        let aeron = Aeron::new(&ctx)?;
-        aeron.start()?;
-        let publisher = aeron.add_publication(AERON_IPC_STREAM, 123, Duration::from_secs(5))?;
-        let subscription = aeron.add_subscription(AERON_IPC_STREAM, 123, Duration::from_secs(5))?;
-
-        let empty_received = Arc::new(AtomicBool::new(false));
-        let start_time = Instant::now();
+        let (aeron, driver, _errors) = start_client();
+        let publisher = aeron.add_publication(AERON_IPC_STREAM, 123, TIMEOUT)?;
+        let subscription = aeron.add_subscription(AERON_IPC_STREAM, 123, TIMEOUT)?;
 
         let result = publisher.offer_raw(b"");
         assert!(result > 0);
 
-        while !empty_received.load(Ordering::SeqCst) && start_time.elapsed() < Duration::from_secs(5) {
-            let _ = subscription.poll_fragments(
-                |msg, _header| {
-                    if msg.is_empty() {
-                        empty_received.store(true, Ordering::SeqCst);
-                    }
-                },
-                128,
-            )?;
+        let mut empty_received = false;
+        let start_time = Instant::now();
+        while !empty_received && start_time.elapsed() < TIMEOUT {
+            subscription.poll_fragments(|msg, _| empty_received |= msg.is_empty(), 128)?;
         }
-
-        assert!(empty_received.load(Ordering::SeqCst), "Empty message was not received");
+        assert!(empty_received, "Empty message was not received");
         drop(subscription);
         drop(publisher);
         drop(aeron);
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
         Ok(())
     }
 
@@ -2974,15 +2308,16 @@ mod tests {
 
         let publication_channel = format!("aeron:udp?control-mode=manual|control={}:{CONTROL_PORT}", mdc_host);
         // - group=false: do not apply MDC receiver-group semantics.
-        // - nak-delay=100us: shorten unreliable-stream gap-fill decision latency.
+        // - nak-delay=500us: shorten unreliable-stream gap-fill decision latency.
         let subscription_channel = format!(
             "aeron:udp?endpoint={}:{SUBSCRIBER_PORT}|reliable=false|tether=false|group=false|nak-delay=500us",
             mdc_host
         );
         let destination_uri = format!("aeron:udp?endpoint={}:{SUBSCRIBER_PORT}", mdc_host);
 
-        let (media_driver_ctx, driver) = start_media_driver(32930)?;
-        let aeron_dir = media_driver_ctx.get_dir_owned();
+        let driver = EmbeddedDriver::launch()?;
+        let subscriber_dir = driver.dir().to_owned();
+        let publisher_dir = driver.dir().to_owned();
 
         println!(
             "[mdc-start] publication={} subscription={} duration={:?} report_interval={:?}",
@@ -2991,15 +2326,12 @@ mod tests {
 
         let running = Arc::new(AtomicBool::new(true));
 
-        let subscriber_dir = aeron_dir.clone();
-        let subscriber_channel = subscription_channel.clone();
         let subscriber_running = Arc::clone(&running);
         let subscriber_thread = std::thread::spawn(move || -> MdcTotals {
-            let (_ctx, aeron) =
-                create_client_for_dir(&subscriber_dir).expect("failed to create subscriber aeron client");
+            let aeron = Aeron::connect_dir(&subscriber_dir).expect("failed to create subscriber aeron client");
 
             let subscription = aeron
-                .add_subscription(&subscriber_channel.into_c_string(), STREAM_ID, Duration::from_secs(5))
+                .add_subscription(&subscription_channel.into_c_string(), STREAM_ID, TIMEOUT)
                 .expect("failed to create subscriber");
 
             let mut totals = MdcTotals::default();
@@ -3039,37 +2371,19 @@ mod tests {
         // Wait for the subscriber before setting up the publisher.
         sleep(Duration::from_millis(250));
 
-        let publisher_dir = aeron_dir;
-        let publisher_channel = publication_channel.clone();
-        let publisher_destination = destination_uri.clone();
         let publisher_running = Arc::clone(&running);
         let publisher_thread = std::thread::spawn(move || -> u64 {
-            let (_ctx, aeron) = create_client_for_dir(&publisher_dir).expect("failed to create publisher aeron client");
+            let aeron = Aeron::connect_dir(&publisher_dir).expect("failed to create publisher aeron client");
 
             let publication = aeron
-                .add_exclusive_publication(&publisher_channel.into_c_string(), STREAM_ID, Duration::from_secs(5))
+                .add_exclusive_publication(&publication_channel.into_c_string(), STREAM_ID, TIMEOUT)
                 .expect("failed to create publication");
-
-            let add_destination = publication
-                .async_add_destination(&publisher_destination.into_c_string())
+            publication
+                .add_destination(&destination_uri.into_c_string(), TIMEOUT)
                 .expect("failed to add manual MDC destination");
-
-            let add_destination_start = Instant::now();
-            while add_destination.poll().expect("destination add poll failed").is_none() {
-                assert!(
-                    add_destination_start.elapsed() <= Duration::from_secs(5),
-                    "Timed out adding manual MDC destination"
-                );
-                sleep(Duration::from_millis(10));
-            }
-
-            let connect_start = Instant::now();
-            while !publication.is_connected() && connect_start.elapsed() < Duration::from_secs(5) {
-                sleep(Duration::from_millis(10));
-            }
-            assert!(
-                publication.is_connected(),
-                "manual MDC publication did not connect to subscriber destination"
+            wait_for(
+                "manual MDC publication did not connect to subscriber destination",
+                || publication.is_connected(),
             );
 
             let mut seq: u64 = 0;
@@ -3091,7 +2405,7 @@ mod tests {
         let totals = subscriber_thread.join().unwrap();
         running.store(false, Ordering::SeqCst);
         let sent_messages = publisher_thread.join().unwrap();
-        driver.stop_and_join().unwrap();
+        driver.stop()?;
 
         println!(
             "[mdc-summary] sent={} received={} total_gaps={} total_missing={}",
@@ -3110,7 +2424,7 @@ mod tests {
     #[serial]
     pub fn tags() -> Result<(), Box<dyn error::Error>> {
         let timeout = Duration::from_secs(if running_under_valgrind() { 90 } else { 30 });
-        let driver = ergo_aeron::testing::EmbeddedDriver::launch()?;
+        let driver = EmbeddedDriver::launch()?;
         let aeron = Aeron::connect_dir(driver.dir())?;
         let port = ergo_aeron::testing::find_unused_udp_port(20_500).ok_or("no free UDP port")?;
         let endpoint = format!("aeron:udp?endpoint=127.0.0.1:{port}");
@@ -3143,96 +2457,29 @@ mod tests {
         Ok(())
     }
 
-    fn create_client_for_dir(dir: &str) -> Result<(AeronContext, Aeron), Box<dyn Error>> {
-        info!("creating aeron client [dir={}]", dir);
-        let ctx = AeronContext::new()?;
-        ctx.set_dir(&dir.into_c_string())?;
-        let aeron = Aeron::new(&ctx)?;
-        aeron.start()?;
-        Ok((ctx, aeron))
-    }
-
-    fn create_client(media_driver_ctx: &AeronDriverContext) -> Result<(AeronContext, Aeron), Box<dyn Error>> {
-        let dir = media_driver_ctx.get_dir_owned();
-        create_client_for_dir(&dir)
-    }
-
-    fn start_media_driver(
-        instance: u64,
-    ) -> Result<(AeronDriverContext, ergo_aeron::EmbeddedMediaDriver), Box<dyn Error>> {
-        let media_driver_ctx = ergo_aeron::AeronDriverContext::new()?;
-        media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-        media_driver_ctx.set_dir_delete_on_start(true)?;
-        media_driver_ctx.set_dir(
-            &format!(
-                "{}{}-{}",
-                media_driver_ctx.get_dir_owned(),
-                Aeron::epoch_clock(),
-                instance
-            )
-            .into_c_string(),
-        )?;
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-        Ok((media_driver_ctx, driver))
-    }
-
     /// `AeronExclusivePublication`'s offer and claim results, and the
     /// `AeronPublicationConstants` accessors, end to end.
     #[test]
     #[serial]
     fn exclusive_publication_result_variants_and_constants() -> Result<(), Box<dyn error::Error>> {
-        let (media_driver_ctx, _driver) = start_media_driver(8)?;
-        let (_ctx, aeron) = create_client(&media_driver_ctx)?;
-
-        let stream_id: i32 = 4321;
-        let exclusive = aeron.add_exclusive_publication(AERON_IPC_STREAM, stream_id, Duration::from_secs(5))?;
-
-        // Add a matching subscription so the IPC image connects and offers succeed.
-        let sub_poller = aeron.async_add_subscription(AERON_IPC_STREAM, stream_id)?;
-        let mut subscription: Option<AeronSubscription> = None;
-        let sub_start = Instant::now();
-        while sub_start.elapsed() < Duration::from_secs(2) && subscription.is_none() {
-            if let Ok(Some(s)) = sub_poller.poll() {
-                subscription = Some(s);
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-        let _subscription = subscription.expect("subscription did not come up");
-
-        let conn = Instant::now();
-        while !exclusive.is_connected() && conn.elapsed() < Duration::from_secs(2) {
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
+        let (aeron, _driver, _errors) = start_client();
+        let stream_id = 4321;
+        let exclusive = aeron.add_exclusive_publication(AERON_IPC_STREAM, stream_id, TIMEOUT)?;
+        // Without a subscription the publication never connects
+        let _subscription = aeron.add_subscription(AERON_IPC_STREAM, stream_id, TIMEOUT)?;
+        wait_for("the publication never connected", || exclusive.is_connected());
         assert_eq!(exclusive.status(), AeronStatus::Connected);
 
         let payload = b"exclusive-result";
-        let mut offered_pos = None;
-        let offer_start = Instant::now();
-        while offer_start.elapsed() < Duration::from_secs(2) && offered_pos.is_none() {
-            if let Ok(pos) = exclusive.offer(payload) {
-                offered_pos = Some(pos);
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-        let pos = offered_pos.expect("exclusive offer_result_simple never succeeded");
+        let pos = eventually("exclusive offer never succeeded", || exclusive.offer(payload).ok());
         assert!(pos >= payload.len() as i64);
 
         let claim_payload = b"exclusive-claim";
-        let mut committed = false;
-        let claim_start = Instant::now();
-        while claim_start.elapsed() < Duration::from_secs(2) && !committed {
-            if let Ok(mut claim) = exclusive.try_claim(claim_payload.len()) {
-                claim.data()[..claim_payload.len()].copy_from_slice(claim_payload);
-                claim.commit();
-                committed = true;
-            }
-            #[cfg(debug_assertions)]
-            sleep(Duration::from_millis(10));
-        }
-        assert!(committed, "exclusive try_claim + commit never succeeded");
+        let mut claim = eventually("exclusive try_claim never succeeded", || {
+            exclusive.try_claim(claim_payload.len()).ok()
+        });
+        claim.data().copy_from_slice(claim_payload);
+        claim.commit();
 
         let constants = exclusive.get_constants().expect("publication constants");
         assert_eq!(constants.stream_id(), stream_id);
@@ -3400,7 +2647,6 @@ mod tests {
     mod spin_poll_tests {
         use super::*;
         use crate::test_alloc::assert_no_heap_allocation;
-        use ergo_aeron::AeronDriverContext;
         use serial_test::serial;
 
         /// Tests the `poll_fragments` closure-poll on `AeronSubscription`.
@@ -3410,58 +2656,8 @@ mod tests {
         #[cfg_attr(feature = "log-c-bindings", ignore = "log-c-bindings allocates on each C call")]
         #[serial]
         fn poll_fragments_receives_all_messages_no_alloc() -> Result<(), Box<dyn error::Error>> {
-            crate::test_logger::init(log::LevelFilter::Info);
-
-            let media_driver_ctx = AeronDriverContext::new()?;
-            media_driver_ctx.set_dir_delete_on_shutdown(true)?;
-            media_driver_ctx.set_dir_delete_on_start(true)?;
-            media_driver_ctx.set_dir(&unique_dir(&media_driver_ctx).into_c_string())?;
-            let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone())?;
-
-            let ctx = AeronContext::new()?;
-            ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string())?;
-            let error_handler = SharedHandler::new_shared(ErrorCount::default());
-            ctx.set_error_handler(Some(error_handler.clone()))?;
-            let aeron = Aeron::new(&ctx)?;
-            aeron.start()?;
-
-            let channel = String::from("aeron:ipc");
-            let stream_id: i32 = 9999;
-
-            let pub_poller = aeron.async_add_publication(&channel.clone().into_c_string(), stream_id)?;
-            let sub_poller = aeron.async_add_subscription(&channel.into_c_string(), stream_id)?;
-
-            let mut publication: Option<AeronPublication> = None;
-            let mut subscription: Option<AeronSubscription> = None;
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(2) {
-                if publication.is_none() {
-                    if let Ok(Some(p)) = pub_poller.poll() {
-                        publication = Some(p);
-                    }
-                }
-                if subscription.is_none() {
-                    if let Ok(Some(s)) = sub_poller.poll() {
-                        subscription = Some(s);
-                    }
-                }
-                if publication.is_some() && subscription.is_some() {
-                    break;
-                }
-                #[cfg(debug_assertions)]
-                sleep(Duration::from_millis(10));
-            }
-
-            let (publisher, subscription) = match (publication, subscription) {
-                (Some(p), Some(s)) => (p, s),
-                _ => panic!("publication/subscription did not come up"),
-            };
-
-            let conn_start = Instant::now();
-            while !publisher.is_connected() && conn_start.elapsed() < Duration::from_secs(2) {
-                #[cfg(debug_assertions)]
-                sleep(Duration::from_millis(10));
-            }
+            let (aeron, driver, _errors) = start_client();
+            let (publisher, subscription) = connected_pair(&aeron, 9999);
 
             const NUM_MESSAGES: usize = 10;
             let payloads: Vec<Vec<u8>> = (0..NUM_MESSAGES)
@@ -3470,48 +2666,19 @@ mod tests {
 
             let offer_all = || {
                 for payload in &payloads {
-                    let offer_start = Instant::now();
-                    let mut offered = false;
-                    while offer_start.elapsed() < Duration::from_secs(2) {
-                        if let Ok(pos) = publisher.offer(payload) {
-                            if pos >= payload.len() as i64 {
-                                offered = true;
-                                break;
-                            }
-                        }
-                        #[cfg(debug_assertions)]
-                        sleep(Duration::from_millis(10));
-                    }
-                    assert!(offered, "Failed to offer message");
+                    let position = eventually("Failed to offer message", || publisher.offer(payload).ok());
+                    assert!(position >= payload.len() as i64);
                 }
             };
             offer_all();
 
+            // One poll delivers everything that was offered before it
             let mut received_count = 0;
-            let max_iterations = 1000;
-
-            for _ in 0..max_iterations {
-                let fragments = subscription.poll_fragments(
-                    |data, _header| {
-                        received_count += 1;
-                        info!("Received fragment {} bytes", data.len());
-                    },
-                    1024,
-                )?;
-
-                if fragments > 0 {
-                    break;
-                }
-
-                #[cfg(debug_assertions)]
-                sleep(Duration::from_micros(100));
-            }
-
-            assert_eq!(
-                received_count, NUM_MESSAGES,
-                "Expected to receive {} messages, got {}",
-                NUM_MESSAGES, received_count
-            );
+            wait_for("no message arrived", || {
+                let fragments = subscription.poll_fragments(|_, _| received_count += 1, 1024);
+                fragments.unwrap() > 0
+            });
+            assert_eq!(received_count, NUM_MESSAGES);
 
             // The hot path is allocation-free while it delivers messages: publish fresh ones, since
             // the first poll above drained them all, and count the deliveries inside the window so
@@ -3519,13 +2686,8 @@ mod tests {
             offer_all();
             let mut delivered = 0;
             assert_no_heap_allocation(|| {
-                for _ in 0..max_iterations {
-                    let _ = subscription.poll_fragments(
-                        |_data, _header| {
-                            delivered += 1;
-                        },
-                        1024,
-                    );
+                for _ in 0..1000 {
+                    let _ = subscription.poll_fragments(|_, _| delivered += 1, 1024);
                     if delivered == NUM_MESSAGES {
                         break;
                     }
@@ -3536,8 +2698,7 @@ mod tests {
                 "the allocation window did not deliver every message"
             );
 
-            driver.stop_and_join().unwrap();
-
+            driver.stop()?;
             Ok(())
         }
     }
@@ -3554,7 +2715,7 @@ mod tests {
     #[test]
     #[serial]
     fn exclusive_publication_rejects_an_existing_session_id() -> Result<(), Box<dyn error::Error>> {
-        let (aeron, _driver, _errors) = setup_aeron_for_uaf_test();
+        let (aeron, _driver, _errors) = start_client();
         for channel in session_test_channels() {
             let publication = aeron.add_exclusive_publication(&channel, 1544, Duration::from_secs(5))?;
             let collision = ChannelUri::add_session_id(channel.to_str()?, publication.get_constants()?.session_id())
@@ -3574,7 +2735,7 @@ mod tests {
     #[test]
     #[serial]
     fn exclusive_publication_rejects_a_concurrent_publication_session_id() -> Result<(), Box<dyn error::Error>> {
-        let (aeron, _driver, _errors) = setup_aeron_for_uaf_test();
+        let (aeron, _driver, _errors) = start_client();
         for channel in session_test_channels() {
             let publication = aeron.add_publication(&channel, 1545, Duration::from_secs(5))?;
             let collision = ChannelUri::add_session_id(channel.to_str()?, publication.session_id()).into_c_string();
@@ -3593,7 +2754,7 @@ mod tests {
     #[test]
     #[serial]
     fn concurrent_publication_rejects_different_sessions_on_one_stream() -> Result<(), Box<dyn error::Error>> {
-        let (aeron, _driver, _errors) = setup_aeron_for_uaf_test();
+        let (aeron, _driver, _errors) = start_client();
         for channel in session_test_channels() {
             let first_channel = ChannelUri::add_session_id(channel.to_str()?, 1077).into_c_string();
             let second_channel = ChannelUri::add_session_id(channel.to_str()?, 1078).into_c_string();
@@ -3613,7 +2774,7 @@ mod tests {
     #[test]
     #[serial]
     fn publications_allow_the_same_session_id_on_different_streams() -> Result<(), Box<dyn error::Error>> {
-        let (aeron, _driver, _errors) = setup_aeron_for_uaf_test();
+        let (aeron, _driver, _errors) = start_client();
         for channel in session_test_channels() {
             let channel = ChannelUri::add_session_id(channel.to_str()?, 1077).into_c_string();
             let first = aeron.add_publication(&channel, 1547, Duration::from_secs(5))?;
@@ -3628,7 +2789,7 @@ mod tests {
     #[test]
     #[serial]
     fn exclusive_publications_allocate_distinct_sessions_on_one_stream() -> Result<(), Box<dyn error::Error>> {
-        let (aeron, _driver, _errors) = setup_aeron_for_uaf_test();
+        let (aeron, _driver, _errors) = start_client();
         for channel in session_test_channels() {
             let first = aeron.add_exclusive_publication(&channel, 1549, Duration::from_secs(5))?;
             let second = aeron.add_exclusive_publication(&channel, 1549, Duration::from_secs(5))?;
@@ -3642,7 +2803,7 @@ mod tests {
     }
 
     fn response_channel_with_explicit_session(udp: bool) -> Result<(), Box<dyn error::Error>> {
-        let (aeron, _driver, _errors) = setup_aeron_for_uaf_test();
+        let (aeron, _driver, _errors) = start_client();
         let channels = session_test_channels();
         let request_channel = &channels[usize::from(udp)];
         let response_channel = if udp {
@@ -3712,27 +2873,19 @@ mod tests {
         response_channel_with_explicit_session(false)
     }
 
-    /// Helper: set up an embedded media driver + Aeron client.
-    fn setup_aeron_for_uaf_test() -> (
-        Aeron,
-        ergo_aeron::testing::EmbeddedDriver,
-        SharedHandler<TestErrorCount>,
-    ) {
-        setup_aeron_for_uaf_test_with(|_| Ok(()))
+    /// A driver of the test's own, a client on it, and a count of the errors that the client reports
+    fn start_client() -> (Aeron, EmbeddedDriver, SharedHandler<ErrorCount>) {
+        start_client_with(|_| Ok(()))
     }
 
-    fn setup_aeron_for_uaf_test_with(
-        configure: impl FnOnce(&AeronDriverContext) -> Result<(), ergo_aeron::AeronCError>,
-    ) -> (
-        Aeron,
-        ergo_aeron::testing::EmbeddedDriver,
-        SharedHandler<TestErrorCount>,
-    ) {
+    fn start_client_with(
+        configure: impl FnOnce(&AeronDriverContext) -> Result<(), AeronCError>,
+    ) -> (Aeron, EmbeddedDriver, SharedHandler<ErrorCount>) {
         crate::test_logger::init(log::LevelFilter::Info);
 
-        // Teardown asserts no client error, and a pause under Valgrind must not read as a dead
-        // client or driver
-        let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|ctx| {
+        // `stop_without_errors` asserts no client error, and a pause under Valgrind must not read
+        // as a dead client or driver
+        let driver = EmbeddedDriver::launch_with(|ctx| {
             if running_under_valgrind() {
                 ctx.set_client_liveness_timeout_ns(180_000_000_000)?;
                 ctx.set_publication_unblock_timeout_ns(185_000_000_000)?;
@@ -3746,7 +2899,7 @@ mod tests {
         if running_under_valgrind() {
             ctx.set_driver_timeout_ms(180_000).unwrap();
         }
-        let error_handler = SharedHandler::new_shared(TestErrorCount::default());
+        let error_handler = SharedHandler::new_shared(ErrorCount::default());
         ctx.set_error_handler(Some(error_handler.clone())).unwrap();
 
         let aeron = Aeron::new(&ctx).unwrap();
@@ -3755,12 +2908,40 @@ mod tests {
         (aeron, driver, error_handler)
     }
 
-    fn teardown_aeron_after_uaf_test(
-        driver: ergo_aeron::testing::EmbeddedDriver,
-        error_handler: SharedHandler<TestErrorCount>,
-    ) {
+    #[track_caller]
+    fn stop_without_errors(driver: EmbeddedDriver, error_handler: SharedHandler<ErrorCount>) {
         assert_eq!(error_handler.lock().error_count, 0, "the client reported an error");
         drop(driver); // stops + joins on Drop
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Repeats `attempt` until it returns a value, and fails the test with `problem` after [`TIMEOUT`]
+    #[track_caller]
+    fn eventually<T>(problem: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            if let Some(value) = attempt() {
+                return value;
+            }
+            assert!(start.elapsed() < TIMEOUT, "{problem}");
+            sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// [`eventually`] for a condition
+    #[track_caller]
+    fn wait_for(problem: &str, mut ready: impl FnMut() -> bool) {
+        eventually(problem, || ready().then_some(()));
+    }
+
+    /// An IPC publication and a subscription on `stream_id` that sees it
+    #[track_caller]
+    fn connected_pair(aeron: &Aeron, stream_id: i32) -> (AeronPublication, AeronSubscription) {
+        let publication = aeron.add_publication(AERON_IPC_STREAM, stream_id, TIMEOUT).unwrap();
+        let subscription = aeron.add_subscription(AERON_IPC_STREAM, stream_id, TIMEOUT).unwrap();
+        wait_for("the publication never connected", || publication.is_connected());
+        (publication, subscription)
     }
 
     /// `drop(aeron)` while children hold `Rc<Aeron>` references must not call
@@ -3769,7 +2950,7 @@ mod tests {
     #[test]
     #[serial]
     fn drop_client_before_children_is_safe_test() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let publisher = aeron
             .add_publication(AERON_IPC_STREAM, 1001, Duration::from_secs(5))
@@ -3807,13 +2988,13 @@ mod tests {
         drop(counter);
         drop(excl_pub);
 
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     #[test]
     #[serial]
     fn cloned_leaf_handles_remain_usable_until_the_last_clone_closes() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let publisher = aeron
             .add_publication(AERON_IPC_STREAM, 1101, Duration::from_secs(5))
@@ -3844,13 +3025,13 @@ mod tests {
         assert!(exclusive_publisher.close().is_ok());
 
         assert!(aeron.close().is_ok());
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     #[test]
     #[serial]
     fn close_with_handler_requires_the_last_clone_and_notifies_once() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let notification_count = Arc::new(AtomicUsize::new(0));
         let close_handler = SharedHandler::new_shared(CloseNotificationCount {
@@ -3867,22 +3048,18 @@ mod tests {
         assert_eq!(notification_count.load(Ordering::SeqCst), 0);
         assert!(publisher_clone.close_with_handler(Some(&close_handler)).is_ok());
 
-        let start = Instant::now();
-        while notification_count.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(5) {
-            sleep(Duration::from_millis(10));
-        }
+        wait_for("no close notification", || {
+            notification_count.load(Ordering::SeqCst) > 0
+        });
         assert_eq!(1, notification_count.load(Ordering::SeqCst));
-
-        assert_eq!(1, notification_count.load(Ordering::SeqCst));
-
         assert!(aeron.close().is_ok());
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     #[test]
     #[serial]
     fn revoke_with_handler_notifies_once() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
         let notification_count = Arc::new(AtomicUsize::new(0));
         let close_handler = SharedHandler::new_shared(CloseNotificationCount {
             count: notification_count.clone(),
@@ -3892,19 +3069,18 @@ mod tests {
             .unwrap();
         assert!(publisher.revoke_with_handler(Some(&close_handler)).is_ok());
 
-        let start = Instant::now();
-        while notification_count.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(5) {
-            sleep(Duration::from_millis(10));
-        }
+        wait_for("no close notification", || {
+            notification_count.load(Ordering::SeqCst) > 0
+        });
         assert_eq!(1, notification_count.load(Ordering::SeqCst));
         assert!(aeron.close().is_ok());
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     #[test]
     #[serial]
     fn explicit_client_close_defers_while_children_are_alive() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let publisher = aeron
             .add_publication(AERON_IPC_STREAM, 1201, Duration::from_secs(5))
@@ -3947,13 +3123,13 @@ mod tests {
         drop(exclusive_publisher);
 
         assert!(aeron.close().is_ok());
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     #[test]
     #[serial]
     fn explicit_client_clone_close_defers_and_original_remains_usable() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let aeron_clone = aeron.clone();
         assert!(aeron_clone.close().is_ok());
@@ -3965,13 +3141,13 @@ mod tests {
         assert!(publisher.close().is_ok());
 
         assert!(aeron.close().is_ok());
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     #[test]
     #[serial]
     fn closing_leaf_resource_does_not_poison_client_or_siblings() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let publisher = aeron
             .add_publication(AERON_IPC_STREAM, 1401, Duration::from_secs(5))
@@ -3992,7 +3168,7 @@ mod tests {
         assert!(subscription.close().is_ok());
         assert!(next_publisher.close().is_ok());
         assert!(aeron.close().is_ok());
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// Surviving handles can still publish and receive messages after `aeron.close()`.
@@ -4000,7 +3176,7 @@ mod tests {
     #[test]
     #[serial]
     fn client_close_defers_and_children_remain_fully_usable() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let publisher = aeron
             .add_publication(AERON_IPC_STREAM, 1501, Duration::from_secs(5))
@@ -4012,42 +3188,23 @@ mod tests {
         assert!(aeron.clone().close().is_ok());
 
         let payload = b"post-close-roundtrip";
-        let send_start = Instant::now();
-        let mut sent = false;
-        while send_start.elapsed() < Duration::from_secs(5) {
-            if publisher.offer_raw(payload) >= payload.len() as i64 {
-                sent = true;
-                break;
-            }
-            sleep(Duration::from_millis(10));
-        }
-        assert!(sent, "offer() must still work after a deferred client close");
-
-        let received = Arc::new(AtomicUsize::new(0));
-        let received_copy = received.clone();
-        let read_start = Instant::now();
-        while received.load(Ordering::SeqCst) == 0 && read_start.elapsed() < Duration::from_secs(5) {
-            subscription
-                .poll_fragments(
-                    |buffer, _header| {
-                        assert_eq!(buffer, payload);
-                        received_copy.fetch_add(1, Ordering::SeqCst);
-                    },
-                    16,
-                )
-                .unwrap();
-            sleep(Duration::from_millis(10));
-        }
-        assert_eq!(
-            1,
-            received.load(Ordering::SeqCst),
-            "poll() must still deliver after a deferred client close"
-        );
+        wait_for("offer() must still work after a deferred client close", || {
+            publisher.offer_raw(payload) >= payload.len() as i64
+        });
+        let mut received = 0;
+        wait_for("poll() must still deliver after a deferred client close", || {
+            let handler = |buffer: &[u8], _: &AeronHeader| {
+                assert_eq!(buffer, payload);
+                received += 1;
+            };
+            subscription.poll_fragments(handler, 16).unwrap() > 0
+        });
+        assert_eq!(1, received);
 
         drop(publisher);
         drop(subscription);
         assert!(aeron.close().is_ok());
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     struct CountingAvailableImageHandler {
@@ -4078,7 +3235,7 @@ mod tests {
     #[test]
     #[serial]
     fn retained_image_handler_outlives_callers_drop_and_frees_exactly_fn() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let available = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
@@ -4112,14 +3269,12 @@ mod tests {
             .add_publication(AERON_IPC_STREAM, 1601, Duration::from_secs(5))
             .unwrap();
 
-        let start = Instant::now();
-        while available.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(5) {
-            let _ = publisher.offer_raw(b"wake");
-            sleep(Duration::from_millis(10));
-        }
-        assert!(
-            available.load(Ordering::SeqCst) > 0,
-            "image-available callback should have fired after the caller dropped its Handler"
+        wait_for(
+            "image-available callback should have fired after the caller dropped its Handler",
+            || {
+                publisher.offer_raw(b"wake");
+                available.load(Ordering::SeqCst) > 0
+            },
         );
         assert_eq!(0, drops.load(Ordering::SeqCst));
 
@@ -4131,7 +3286,7 @@ mod tests {
             drops.load(Ordering::SeqCst),
             "handler must be freed exactly once after its owning resources close"
         );
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// Dropping an async poller *without polling it* auto-cancels the pending add (see
@@ -4143,7 +3298,7 @@ mod tests {
     #[test]
     #[serial]
     fn unpolled_async_subscription_drop_keeps_image_handler_alive() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let available = Arc::new(AtomicUsize::new(0));
         let drops = Arc::new(AtomicUsize::new(0));
@@ -4185,7 +3340,7 @@ mod tests {
         drop(publisher);
         drop(aeron);
         assert_eq!(1, drops.load(Ordering::SeqCst), "freed exactly once at client close");
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// An invalid URI reports an error from new() or poll(). Later polls do nothing
@@ -4193,26 +3348,21 @@ mod tests {
     #[test]
     #[serial]
     fn async_add_subscription_invalid_uri_fails_cleanly() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         // the driver rejects the port before resolving the host, so no DNS lookup slows this down
         let bad_uri = c"aeron:udp?endpoint=127.0.0.1:99999";
         match aeron.async_add_subscription(bad_uri, 1621) {
             Err(_) => {} // rejected synchronously, which is fine
             Ok(poller) => {
-                let mut saw_error = false;
-                let start = Instant::now();
-                while start.elapsed() < Duration::from_secs(5) {
-                    match poller.poll() {
-                        Err(_) => {
-                            saw_error = true;
-                            break;
-                        }
-                        Ok(Some(_)) => panic!("subscription must not be created for an invalid uri"),
-                        Ok(None) => sleep(Duration::from_millis(10)),
-                    }
-                }
-                assert!(saw_error, "poll should surface the async add error");
+                wait_for("poll should surface the async add error", || {
+                    let polled = poller.poll();
+                    assert!(
+                        !matches!(polled, Ok(Some(_))),
+                        "subscription must not be created for an invalid uri"
+                    );
+                    polled.is_err()
+                });
                 // the C client freed the async struct on the errored poll; further
                 // polls must be inert, not use-after-free
                 assert!(matches!(poller.poll(), Ok(None)));
@@ -4228,7 +3378,7 @@ mod tests {
         assert!(!publisher.get_inner().is_null());
         assert!(publisher.close().is_ok());
         assert!(aeron.close().is_ok());
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// The full dependency graph at once: context (with error handler), client + clone,
@@ -4241,14 +3391,7 @@ mod tests {
     #[serial]
     fn complex_object_graph_close_is_safe_in_any_order() {
         crate::test_logger::init(log::LevelFilter::Info);
-
-        let media_driver_ctx = AeronDriverContext::new().unwrap();
-        media_driver_ctx.set_dir_delete_on_shutdown(true).unwrap();
-        media_driver_ctx.set_dir_delete_on_start(true).unwrap();
-        media_driver_ctx
-            .set_dir(&unique_dir(&media_driver_ctx).into_c_string())
-            .unwrap();
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone()).unwrap();
+        let driver = EmbeddedDriver::launch().unwrap();
 
         let errors = Arc::new(AtomicUsize::new(0));
         let image_drops = Arc::new(AtomicUsize::new(0));
@@ -4256,7 +3399,7 @@ mod tests {
         let available = Arc::new(AtomicUsize::new(0));
 
         let ctx = AeronContext::new().unwrap();
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string()).unwrap();
+        ctx.set_dir(&driver.dir().into_c_string()).unwrap();
         let errors_cb = errors.clone();
         ctx.set_error_handler(Some(move |code: i32, msg: &str| {
             errors_cb.fetch_add(1, Ordering::SeqCst);
@@ -4307,44 +3450,19 @@ mod tests {
         assert!(aeron.close().is_ok());
 
         let payload = b"graph-roundtrip";
-        let start = Instant::now();
-        let mut sent = false;
-        while start.elapsed() < Duration::from_secs(5) {
-            if publication.offer(payload).is_ok() {
-                sent = true;
-                break;
-            }
-            sleep(Duration::from_millis(5));
-        }
-        assert!(sent, "publication must work after deferred client close");
-        let start = Instant::now();
-        while exclusive.offer(payload).is_err() {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "exclusive publication must work after deferred client close"
-            );
-            sleep(Duration::from_millis(5));
-        }
-        let received = Arc::new(AtomicUsize::new(0));
-        let received_copy = received.clone();
-        let read_start = Instant::now();
-        while received.load(Ordering::SeqCst) == 0 && read_start.elapsed() < Duration::from_secs(5) {
-            subscription
-                .poll_fragments(
-                    |_buf, _hdr| {
-                        received_copy.fetch_add(1, Ordering::SeqCst);
-                    },
-                    16,
-                )
-                .unwrap();
-            sleep(Duration::from_millis(5));
-        }
-        assert!(
-            received.load(Ordering::SeqCst) >= 1,
-            "subscription must deliver after deferred close"
-        );
-        counter.addr_atomic().store(42, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(42, counter.addr_atomic().load(std::sync::atomic::Ordering::SeqCst));
+        wait_for("publication must work after deferred client close", || {
+            publication.offer(payload).is_ok()
+        });
+        wait_for("exclusive publication must work after deferred client close", || {
+            exclusive.offer(payload).is_ok()
+        });
+        wait_for("subscription must deliver after deferred close", || {
+            let mut received = 0;
+            subscription.poll_fragments(|_, _| received += 1, 16).unwrap();
+            received > 0
+        });
+        counter.addr_atomic().store(42, Ordering::SeqCst);
+        assert_eq!(42, counter.addr_atomic().load(Ordering::SeqCst));
 
         // Closing one leaf handle preserves its surviving clone.
         assert!(publication.close().is_ok());
@@ -4378,13 +3496,13 @@ mod tests {
             "no client errors during graph teardown"
         );
 
-        driver.stop_and_join().unwrap();
+        driver.stop().unwrap();
     }
 
     #[test]
     #[serial]
     fn raw_results_match_aeron_constants() -> Result<(), AeronCError> {
-        let driver = ergo_aeron::testing::EmbeddedDriver::launch()?;
+        let driver = EmbeddedDriver::launch()?;
         let aeron = Aeron::connect_dir(driver.dir())?;
         let publication = aeron.add_publication(AERON_IPC_STREAM, 1951, Duration::from_secs(5))?;
         assert_eq!(
@@ -4416,7 +3534,7 @@ mod tests {
     #[test]
     #[serial]
     fn get_counter_value_rejects_ids_that_are_not_counters() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
         let counters = aeron.counters_reader();
         let max = counters.max_counter_id();
 
@@ -4439,7 +3557,7 @@ mod tests {
     #[test]
     #[serial]
     fn counter_label_and_key_reject_ids_that_are_not_counters() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
         let counters = aeron.counters_reader();
         let max = counters.max_counter_id();
 
@@ -4468,40 +3586,20 @@ mod tests {
     #[test]
     #[serial]
     fn a_claims_reserved_value_reaches_the_subscriber() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
-        let publication = aeron
-            .add_publication(AERON_IPC_STREAM, 1952, Duration::from_secs(5))
-            .unwrap();
-        let subscription = aeron
-            .add_subscription(AERON_IPC_STREAM, 1952, Duration::from_secs(5))
-            .unwrap();
-        let start = Instant::now();
-        while !publication.is_connected() {
-            assert!(start.elapsed() < Duration::from_secs(5), "never connected");
-            sleep(Duration::from_millis(10));
-        }
+        let (aeron, driver, error_handler) = start_client();
+        let (publication, subscription) = connected_pair(&aeron, 1952);
+        let mut claim = eventually("the claim never succeeded", || publication.try_claim(8).ok());
+        claim.data().copy_from_slice(&7u64.to_le_bytes());
+        claim.set_reserved_value(42);
+        claim.commit();
 
-        let start = Instant::now();
-        loop {
-            assert!(start.elapsed() < Duration::from_secs(5), "the claim never succeeded");
-            if let Ok(mut claim) = publication.try_claim(8) {
-                claim.data().copy_from_slice(&7u64.to_le_bytes());
-                claim.set_reserved_value(42);
-                claim.commit();
-                break;
-            }
-            sleep(Duration::from_millis(1));
-        }
-
-        let mut seen = None;
-        let start = Instant::now();
-        while seen.is_none() {
-            assert!(start.elapsed() < Duration::from_secs(5), "nothing received");
-            subscription
-                .poll_fragments(|_, header| seen = Some(header.reserved_value()), 1)
-                .unwrap();
-        }
-        assert_eq!(seen, Some(42));
+        let seen = eventually("nothing received", || {
+            let mut seen = None;
+            let handler = |_: &[u8], header: &AeronHeader| seen = Some(header.reserved_value());
+            subscription.poll_fragments(handler, 1).unwrap();
+            seen
+        });
+        assert_eq!(seen, 42);
 
         drop(subscription);
         drop(publication);
@@ -4515,19 +3613,9 @@ mod tests {
     #[test]
     #[serial]
     fn counters_can_be_found_by_type_and_registration_id() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
-        let publisher = aeron
-            .add_publication(AERON_IPC_STREAM, 1951, Duration::from_secs(5))
-            .unwrap();
-        let subscription = aeron
-            .add_subscription(AERON_IPC_STREAM, 1951, Duration::from_secs(5))
-            .unwrap();
-        let start = Instant::now();
-        while !publisher.is_connected() && start.elapsed() < Duration::from_secs(5) {
-            sleep(Duration::from_millis(10));
-        }
-
+        let (publisher, subscription) = connected_pair(&aeron, 1951);
         let counters = aeron.counters_reader();
         let pub_registration_id = publisher.get_constants().unwrap().registration_id();
         let limit_counter = counters
@@ -4600,7 +3688,7 @@ mod tests {
         drop(publisher);
         drop(subscription);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// Checks that a cancelled subscription left no position counter in the driver, without
@@ -4614,20 +3702,7 @@ mod tests {
         registration_id: i64,
         message: &str,
     ) -> (AeronPublication, AeronSubscription) {
-        let publisher = aeron
-            .add_publication(AERON_IPC_STREAM, stream_id, Duration::from_secs(5))
-            .unwrap();
-        let live = aeron
-            .add_subscription(AERON_IPC_STREAM, stream_id, Duration::from_secs(5))
-            .unwrap();
-        let start = Instant::now();
-        while !publisher.is_connected() {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "the publication never connected"
-            );
-            sleep(Duration::from_millis(1));
-        }
+        let (publisher, live) = connected_pair(aeron, stream_id);
         let leaked_counter = aeron
             .counters_reader()
             .find_by_counter_type_and_stream_registration_id(AeronCounterTypeId::SubscriptionPosition, registration_id);
@@ -4638,7 +3713,7 @@ mod tests {
     #[test]
     #[serial]
     fn dropping_unpolled_async_subscription_does_not_leak_driver_counter() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let stream_id = 1901;
         let registration_id = {
@@ -4665,13 +3740,13 @@ mod tests {
         drop(live);
         drop(publisher);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     #[test]
     #[serial]
     fn async_add_subscription_cancel_is_explicit_and_idempotent() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let stream_id = 1902;
         let poller = aeron.async_add_subscription(AERON_IPC_STREAM, stream_id).unwrap();
@@ -4693,7 +3768,7 @@ mod tests {
         drop(live);
         drop(publisher);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// A poller that *did* resolve via `poll()` must never be cancelled afterwards.
@@ -4702,21 +3777,12 @@ mod tests {
     #[test]
     #[serial]
     fn async_add_subscription_cancel_after_resolved_poll_is_inert() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let stream_id = 1903;
         let poller = aeron.async_add_subscription(AERON_IPC_STREAM, stream_id).unwrap();
 
-        let subscription = {
-            let start = Instant::now();
-            loop {
-                if let Some(subscription) = poller.poll().unwrap() {
-                    break subscription;
-                }
-                assert!(start.elapsed() < Duration::from_secs(5), "poll() never resolved");
-                sleep(Duration::from_millis(10));
-            }
-        };
+        let subscription = eventually("poll() never resolved", || poller.poll().unwrap());
 
         // resolved: cancel must now be a no-op and must not close the live subscription
         poller
@@ -4730,7 +3796,22 @@ mod tests {
         );
         drop(subscription);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
+    }
+
+    /// Waits until a publication's limit counter is gone. Freeing an already-materialised
+    /// publication's counter goes through the same driver-side unlink+linger machinery as a normal
+    /// close, so (unlike the subscription-position counter, which never appears at all here because
+    /// nothing ever connects) give it a few seconds to disappear rather than expecting it to be
+    /// instantaneous.
+    #[track_caller]
+    fn wait_for_no_publisher_limit(aeron: &Aeron, registration_id: i64, problem: &str) {
+        let counters = aeron.counters_reader();
+        wait_for(problem, || {
+            counters
+                .find_by_counter_type_and_stream_registration_id(AeronCounterTypeId::PublisherLimit, registration_id)
+                .is_none()
+        });
     }
 
     /// Same drop-before-poll leak check as
@@ -4740,7 +3821,7 @@ mod tests {
     #[test]
     #[serial]
     fn dropping_unpolled_async_publication_does_not_leak_driver_counter() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let stream_id = 1910;
         let registration_id = {
@@ -4750,26 +3831,11 @@ mod tests {
             registration_id
         };
 
-        // Freeing an already-materialised publication's counter goes through the same
-        // driver-side unlink+linger machinery as a normal close, so (unlike the
-        // subscription-position counter, which never appears at all here because nothing
-        // ever connects) give it a few seconds to disappear rather than expecting
-        // it to be instantaneous.
-        let counters = aeron.counters_reader();
-        let start = Instant::now();
-        let mut leaked_counter = None;
-        while start.elapsed() < Duration::from_secs(5) {
-            leaked_counter = counters
-                .find_by_counter_type_and_stream_registration_id(AeronCounterTypeId::PublisherLimit, registration_id);
-            if leaked_counter.is_none() {
-                break;
-            }
-            sleep(Duration::from_millis(50));
-        }
-        assert!(
-            leaked_counter.is_none(),
-            "publication for registration_id={registration_id} is still registered with the \
-             driver even though the async poller was dropped before poll() ever resolved it"
+        wait_for_no_publisher_limit(
+            &aeron,
+            registration_id,
+            "the publication is still registered with the driver even though the async poller was \
+             dropped before poll() ever resolved it",
         );
 
         // client stays usable afterwards
@@ -4779,14 +3845,14 @@ mod tests {
         assert!(!publisher.get_inner().is_null());
         drop(publisher);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// Same drop-before-poll leak check, but for `AeronAsyncAddExclusivePublication`.
     #[test]
     #[serial]
     fn dropping_unpolled_async_exclusive_publication_does_not_leak_driver_counter() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let stream_id = 1911;
         let registration_id = {
@@ -4798,28 +3864,28 @@ mod tests {
             registration_id
         };
 
-        // Same rationale as the publication test above: give the driver-side unlink a
-        // few seconds instead of expecting it to be instantaneous.
-        let counters = aeron.counters_reader();
-        let start = Instant::now();
-        let mut leaked_counter = None;
-        while start.elapsed() < Duration::from_secs(5) {
-            leaked_counter = counters
-                .find_by_counter_type_and_stream_registration_id(AeronCounterTypeId::PublisherLimit, registration_id);
-            if leaked_counter.is_none() {
-                break;
-            }
-            sleep(Duration::from_millis(50));
-        }
-        assert!(
-            leaked_counter.is_none(),
-            "exclusive publication for registration_id={registration_id} is still registered \
-             with the driver even though the async poller was dropped before poll() ever \
-             resolved it"
+        wait_for_no_publisher_limit(
+            &aeron,
+            registration_id,
+            "the exclusive publication is still registered with the driver even though the async \
+             poller was dropped before poll() ever resolved it",
         );
 
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
+    }
+
+    /// Waits until no counter has this type and key. The driver can add the counter before the
+    /// cancel reaches it, so give it time to go
+    #[track_caller]
+    fn wait_for_no_counter(aeron: &Aeron, type_id: i32, key: &[u8], problem: &str) {
+        let counters = aeron.counters_reader();
+        wait_for(problem, || {
+            // the reader passes the whole 112-byte key region, so match the prefix
+            counters
+                .find_by_type_id(type_id, |stored| stored.starts_with(key))
+                .is_none()
+        });
     }
 
     /// Same drop-before-poll leak check, but for `AeronAsyncAddCounter`. A user counter's
@@ -4828,7 +3894,7 @@ mod tests {
     #[test]
     #[serial]
     fn dropping_unpolled_async_counter_does_not_leak_driver_counter() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let type_id = 987_654;
         let key_buffer = [0xABu8, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89];
@@ -4839,24 +3905,16 @@ mod tests {
             drop(poller); // never polled
         }
 
-        let counters = aeron.counters_reader();
-        let start = Instant::now();
-        // the reader passes the whole 112-byte key region, so match the prefix. The driver can
-        // add the counter before the cancel reaches it, so wait for it to go
-        let find = || counters.find_by_type_id(type_id, |key| key.starts_with(&key_buffer));
-        let mut leaked_counter = find();
-        while leaked_counter.is_some() && start.elapsed() < Duration::from_secs(5) {
-            sleep(Duration::from_millis(20));
-            leaked_counter = find();
-        }
-        assert!(
-            leaked_counter.is_none(),
+        wait_for_no_counter(
+            &aeron,
+            type_id,
+            &key_buffer,
             "user counter is still registered with the driver even though the async poller \
-             was dropped before poll() ever resolved it"
+             was dropped before poll() ever resolved it",
         );
 
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// Explicit `.cancel()` for `AeronAsyncAddPublication`, `AeronAsyncAddExclusivePublication`
@@ -4865,7 +3923,7 @@ mod tests {
     #[test]
     #[serial]
     fn async_add_publication_exclusive_publication_and_counter_cancel_is_explicit_idempotent_and_inert_after_resolve() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         {
             let stream_id = 1912;
@@ -4874,20 +3932,10 @@ mod tests {
             poller.cancel().expect("explicit cancel should succeed");
             poller.cancel().expect("second cancel must be a harmless no-op");
 
-            let counters = aeron.counters_reader();
-            let start = Instant::now();
-            let mut still_present = counters
-                .find_by_counter_type_and_stream_registration_id(AeronCounterTypeId::PublisherLimit, registration_id);
-            while still_present.is_some() && start.elapsed() < Duration::from_secs(5) {
-                sleep(Duration::from_millis(50));
-                still_present = counters.find_by_counter_type_and_stream_registration_id(
-                    AeronCounterTypeId::PublisherLimit,
-                    registration_id,
-                );
-            }
-            assert!(
-                still_present.is_none(),
-                "explicit .cancel() should release the pending publication registration"
+            wait_for_no_publisher_limit(
+                &aeron,
+                registration_id,
+                "explicit .cancel() should release the pending publication registration",
             );
             drop(poller); // must not re-cancel / panic after two explicit cancels
         }
@@ -4897,16 +3945,7 @@ mod tests {
             let poller = aeron
                 .async_add_exclusive_publication(AERON_IPC_STREAM, stream_id)
                 .unwrap();
-            let publication = {
-                let start = Instant::now();
-                loop {
-                    if let Some(publication) = poller.poll().unwrap() {
-                        break publication;
-                    }
-                    assert!(start.elapsed() < Duration::from_secs(5), "poll() never resolved");
-                    sleep(Duration::from_millis(10));
-                }
-            };
+            let publication = eventually("poll() never resolved", || poller.poll().unwrap());
             poller
                 .cancel()
                 .expect(".cancel() after a resolved poll() must be a harmless no-op");
@@ -4928,22 +3967,16 @@ mod tests {
             poller.cancel().expect("second cancel must be a harmless no-op");
             drop(poller);
 
-            let counters = aeron.counters_reader();
-            let find = || counters.find_by_type_id(type_id, |key| key.starts_with(&key_buffer));
-            let start = Instant::now();
-            let mut still_present = find();
-            while still_present.is_some() && start.elapsed() < Duration::from_secs(5) {
-                sleep(Duration::from_millis(20));
-                still_present = find();
-            }
-            assert!(
-                still_present.is_none(),
-                "explicit .cancel() should release the pending counter registration"
+            wait_for_no_counter(
+                &aeron,
+                type_id,
+                &key_buffer,
+                "explicit .cancel() should release the pending counter registration",
             );
         }
 
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// An invalid publication URI reports an error from `poll()`. Later polls do
@@ -4952,26 +3985,21 @@ mod tests {
     #[test]
     #[serial]
     fn async_add_publication_invalid_uri_fails_cleanly() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         // the driver rejects the port before resolving the host, so no DNS lookup slows this down
         let bad_uri = c"aeron:udp?endpoint=127.0.0.1:99999";
         match aeron.async_add_publication(bad_uri, 1622) {
             Err(_) => {} // rejected synchronously, which is fine
             Ok(poller) => {
-                let mut saw_error = false;
-                let start = Instant::now();
-                while start.elapsed() < Duration::from_secs(5) {
-                    match poller.poll() {
-                        Err(_) => {
-                            saw_error = true;
-                            break;
-                        }
-                        Ok(Some(_)) => panic!("publication must not be created for an invalid uri"),
-                        Ok(None) => sleep(Duration::from_millis(10)),
-                    }
-                }
-                assert!(saw_error, "poll should surface the async add error");
+                wait_for("poll should surface the async add error", || {
+                    let polled = poller.poll();
+                    assert!(
+                        !matches!(polled, Ok(Some(_))),
+                        "publication must not be created for an invalid uri"
+                    );
+                    polled.is_err()
+                });
                 // the C client freed the async struct on the errored poll; further polls
                 // must be inert, and the eventual drop must not re-cancel a freed pointer
                 assert!(matches!(poller.poll(), Ok(None)));
@@ -4987,7 +4015,7 @@ mod tests {
         assert!(!publisher.get_inner().is_null());
         drop(publisher);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// Builds a `control-mode=manual` (MDS/MDC) UDP channel string.
@@ -5091,7 +4119,7 @@ mod tests {
     #[test]
     #[serial]
     fn subscription_mds_add_and_remove_destination_gates_real_data_flow() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
         let stream_id = 1904;
 
         let subscription = aeron
@@ -5127,15 +4155,9 @@ mod tests {
             .poll_blocking(Duration::from_secs(5))
             .unwrap();
 
-        let start = Instant::now();
-        while (!publisher_a.is_connected() || !publisher_b.is_connected()) && start.elapsed() < Duration::from_secs(10)
-        {
-            sleep(Duration::from_millis(10));
-        }
-        assert!(
-            publisher_a.is_connected() && publisher_b.is_connected(),
-            "publishers did not connect through the MDS destinations"
-        );
+        wait_for("publishers did not connect through the MDS destinations", || {
+            publisher_a.is_connected() && publisher_b.is_connected()
+        });
 
         // Both feeds must reach the same subscription. Retry until the driver delivers
         // both messages, since is_connected() may precede delivery setup.
@@ -5200,13 +4222,13 @@ mod tests {
         drop(publisher_b);
         drop(subscription);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     #[test]
     #[serial]
     fn publication_mdc_add_and_remove_destination_gates_real_data_flow() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
         let stream_id = 1905;
 
         let publication = aeron
@@ -5243,26 +4265,14 @@ mod tests {
         // later, as a caller would drive this from their own event loop
         let add_b = publication.async_add_destination(&dest_b).unwrap();
         let dest_b_registration_id = add_b.get_registration_id();
-        let start = Instant::now();
-        while add_b.poll().unwrap().is_none() {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "add_destination(B) never resolved"
-            );
-            sleep(Duration::from_millis(5));
-        }
+        eventually("add_destination(B) never resolved", || add_b.poll().unwrap());
         let mut sub_b = aeron
             .add_subscription(&dest_b, stream_id, Duration::from_secs(5))
             .unwrap();
 
-        let start = Instant::now();
-        while !publication.is_connected() && start.elapsed() < Duration::from_secs(10) {
-            sleep(Duration::from_millis(10));
-        }
-        assert!(
-            publication.is_connected(),
-            "publication never connected to any MDC destination"
-        );
+        wait_for("publication never connected to any MDC destination", || {
+            publication.is_connected()
+        });
 
         // Retry until all three subscribers receive a message, since connection
         // notification may precede delivery setup.
@@ -5300,7 +4310,7 @@ mod tests {
         drop(sub_c);
         drop(publication);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// Checks MDC message delivery for [`AeronExclusivePublication`]. Destination
@@ -5309,7 +4319,7 @@ mod tests {
     #[test]
     #[serial]
     fn exclusive_publication_mdc_add_and_remove_destination_gates_real_data_flow() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
         let stream_id = 1906;
 
         let publication = aeron
@@ -5336,26 +4346,14 @@ mod tests {
 
         let add_b = publication.async_add_destination(&dest_b).unwrap();
         let dest_b_registration_id = add_b.get_registration_id();
-        let start = Instant::now();
-        while add_b.poll().unwrap().is_none() {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "add_destination(B) never resolved"
-            );
-            sleep(Duration::from_millis(5));
-        }
+        eventually("add_destination(B) never resolved", || add_b.poll().unwrap());
         let mut sub_b = aeron
             .add_subscription(&dest_b, stream_id, Duration::from_secs(5))
             .unwrap();
 
-        let start = Instant::now();
-        while !publication.is_connected() && start.elapsed() < Duration::from_secs(10) {
-            sleep(Duration::from_millis(10));
-        }
-        assert!(
-            publication.is_connected(),
-            "exclusive publication never connected to any MDC destination"
-        );
+        wait_for("exclusive publication never connected to any MDC destination", || {
+            publication.is_connected()
+        });
 
         assert_all_subs_eventually_receive(
             |b| publication.offer(b),
@@ -5383,7 +4381,7 @@ mod tests {
         drop(sub_b);
         drop(publication);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// Retained images are released back to the subscription automatically when the
@@ -5392,7 +4390,7 @@ mod tests {
     #[test]
     #[serial]
     fn retained_images_release_automatically_in_any_drop_order() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let publisher = aeron
             .add_publication(AERON_IPC_STREAM, 1901, Duration::from_secs(5))
@@ -5400,12 +4398,10 @@ mod tests {
         let subscription = aeron
             .add_subscription(AERON_IPC_STREAM, 1901, Duration::from_secs(5))
             .unwrap();
-        let start = Instant::now();
-        while subscription.image_count().unwrap_or(0) == 0 && start.elapsed() < Duration::from_secs(5) {
+        wait_for("the image never arrived", || {
             let _ = publisher.offer(b"image-wake");
-            sleep(Duration::from_millis(10));
-        }
-        assert!(subscription.image_count().unwrap() >= 1);
+            subscription.image_count().unwrap() >= 1
+        });
 
         // Aeron retains each image for the closure only
         let mut seen = 0;
@@ -5433,7 +4429,7 @@ mod tests {
 
         drop(publisher);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// A retained image that has become unavailable is still released when its handle
@@ -5444,25 +4440,19 @@ mod tests {
         unsafe extern "C" {
             fn aeron_image_refcnt_acquire(image: *mut aeron_image_t) -> i64;
         }
-        let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|ctx| {
+        let driver = EmbeddedDriver::launch_with(|ctx| {
             ctx.set_publication_linger_timeout_ns(Duration::from_millis(50).as_nanos() as u64)
                 .map(|_| ())
         })
         .unwrap();
-        let ctx = AeronContext::new().unwrap();
-        ctx.set_dir(&driver.dir().into_c_string()).unwrap();
-        let aeron = Aeron::new(&ctx).unwrap();
-        aeron.start().unwrap();
+        let aeron = Aeron::connect_dir(driver.dir()).unwrap();
         let publication = aeron
             .add_publication(AERON_IPC_STREAM, 1902, Duration::from_secs(5))
             .unwrap();
         let subscription = aeron
             .add_subscription(AERON_IPC_STREAM, 1902, Duration::from_secs(5))
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while subscription.image_count().unwrap_or(0) == 0 && Instant::now() < deadline {
-            sleep(Duration::from_millis(10));
-        }
+        wait_for("the image never arrived", || subscription.image_count().unwrap() >= 1);
         let first = subscription.image_at_index(0).expect("image at 0");
         let second = subscription.image_at_index(0).expect("image at 0");
         // SAFETY: `second` keeps the image retained for every read.
@@ -5511,15 +4501,12 @@ mod tests {
         unsafe extern "C" {
             fn aeron_image_refcnt_acquire(image: *mut aeron_image_t) -> i64;
         }
-        let driver = ergo_aeron::testing::EmbeddedDriver::launch_with(|ctx| {
+        let driver = EmbeddedDriver::launch_with(|ctx| {
             ctx.set_publication_linger_timeout_ns(Duration::from_millis(50).as_nanos() as u64)
                 .map(|_| ())
         })
         .unwrap();
-        let ctx = AeronContext::new().unwrap();
-        ctx.set_dir(&driver.dir().into_c_string()).unwrap();
-        let aeron = Aeron::new(&ctx).unwrap();
-        aeron.start().unwrap();
+        let aeron = Aeron::connect_dir(driver.dir()).unwrap();
 
         let retained = Arc::new(std::sync::atomic::AtomicPtr::new(std::ptr::null_mut::<aeron_image_t>()));
         let retain_result = Arc::new(std::sync::Mutex::new(None));
@@ -5548,11 +4535,7 @@ mod tests {
                 Duration::from_secs(5),
             )
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while subscription.image_count().unwrap_or(0) == 0 && Instant::now() < deadline {
-            sleep(Duration::from_millis(10));
-        }
-        assert!(subscription.image_count().unwrap() >= 1);
+        wait_for("the image never arrived", || subscription.image_count().unwrap() >= 1);
 
         drop(publication);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -5590,17 +4573,14 @@ mod tests {
     #[test]
     #[serial]
     fn retained_image_keeps_its_subscription_alive_until_drop() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
         let publication = aeron
             .add_publication(AERON_IPC_STREAM, 1903, Duration::from_secs(5))
             .unwrap();
         let subscription = aeron
             .add_subscription(AERON_IPC_STREAM, 1903, Duration::from_secs(5))
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while subscription.image_count().unwrap_or(0) == 0 && Instant::now() < deadline {
-            sleep(Duration::from_millis(10));
-        }
+        wait_for("the image never arrived", || subscription.image_count().unwrap() >= 1);
         let image = subscription.image_at_index(0).expect("image at 0");
 
         subscription.close().unwrap();
@@ -5609,7 +4589,7 @@ mod tests {
 
         drop(publication);
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// `close_now` is the unsafe escape hatch: the C close runs immediately.
@@ -5618,7 +4598,7 @@ mod tests {
     #[test]
     #[serial]
     fn close_now_allows_inactive_clones_to_be_dropped() {
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let clone = aeron.clone();
         unsafe {
@@ -5627,7 +4607,7 @@ mod tests {
         // The cached native pointer is invalid after this unsafe close. Dropping
         // an inactive clone only releases Rust ownership and must not close C again.
         drop(clone);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// `close_now` on a parent after all its children have dropped must not
@@ -5638,8 +4618,7 @@ mod tests {
     #[test]
     #[serial]
     fn close_now_after_all_children_dropped_is_safe() {
-        crate::test_logger::init(log::LevelFilter::Info);
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let pub1 = aeron
             .add_publication(AERON_IPC_STREAM, 1001, Duration::from_secs(5))
@@ -5672,7 +4651,7 @@ mod tests {
             );
         }
 
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// Documents the UB when a child survives `close_now()`. It is commented out
@@ -5687,8 +4666,7 @@ mod tests {
     #[serial]
     #[ignore = "this test WILL segfault - it documents the UB scenario"]
     fn close_now_with_surviving_children_is_ub_and_segfaults() {
-        crate::test_logger::init(log::LevelFilter::Info);
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let pub2 = aeron
             .add_publication(AERON_IPC_STREAM, 1001, Duration::from_secs(5))
@@ -5700,7 +4678,7 @@ mod tests {
 
         drop(pub2); // <-- BOOM: use-after-free
 
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     /// The client stores the raw context pointer in C for its entire life, so the
@@ -5711,18 +4689,11 @@ mod tests {
     #[serial]
     fn context_drop_while_client_alive_is_safe() {
         crate::test_logger::init(log::LevelFilter::Info);
-
-        let media_driver_ctx = AeronDriverContext::new().unwrap();
-        media_driver_ctx.set_dir_delete_on_shutdown(true).unwrap();
-        media_driver_ctx.set_dir_delete_on_start(true).unwrap();
-        media_driver_ctx
-            .set_dir(&unique_dir(&media_driver_ctx).into_c_string())
-            .unwrap();
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone()).unwrap();
+        let driver = EmbeddedDriver::launch().unwrap();
 
         let aeron = {
             let ctx = AeronContext::new().unwrap();
-            ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string()).unwrap();
+            ctx.set_dir(&driver.dir().into_c_string()).unwrap();
             let aeron = Aeron::new(&ctx).unwrap();
             drop(ctx); // user's handle gone; the client's clone keeps the C context alive
             aeron
@@ -5737,35 +4708,20 @@ mod tests {
             .unwrap();
 
         let payload = b"ctx-dropped-roundtrip";
-        let start = Instant::now();
-        let mut sent = false;
-        while start.elapsed() < Duration::from_secs(5) {
-            if publisher.offer_raw(payload) >= payload.len() as i64 {
-                sent = true;
-                break;
-            }
-            sleep(Duration::from_millis(10));
-        }
-        assert!(sent);
+        wait_for("the offer never succeeded", || {
+            publisher.offer_raw(payload) >= payload.len() as i64
+        });
+        let mut received = 0;
+        wait_for("the message never arrived", || {
+            let handler = |buffer: &[u8], _: &AeronHeader| {
+                assert_eq!(buffer, payload);
+                received += 1;
+            };
+            subscription.poll_fragments(handler, 16).unwrap() > 0
+        });
+        assert_eq!(1, received);
 
-        let received = Arc::new(AtomicUsize::new(0));
-        let received_copy = received.clone();
-        let read_start = Instant::now();
-        while received.load(Ordering::SeqCst) == 0 && read_start.elapsed() < Duration::from_secs(5) {
-            subscription
-                .poll_fragments(
-                    |buffer, _| {
-                        assert_eq!(buffer, payload);
-                        received_copy.fetch_add(1, Ordering::SeqCst);
-                    },
-                    16,
-                )
-                .unwrap();
-            sleep(Duration::from_millis(10));
-        }
-        assert_eq!(1, received.load(Ordering::SeqCst));
-
-        driver.stop_and_join().unwrap();
+        driver.stop().unwrap();
     }
 
     /// Media driver dies mid-flight: the client must report the failure through
@@ -5775,18 +4731,11 @@ mod tests {
     #[serial]
     fn media_driver_shutdown_surfaces_errors_and_client_stays_safe() {
         crate::test_logger::init(log::LevelFilter::Info);
-
-        let media_driver_ctx = AeronDriverContext::new().unwrap();
-        media_driver_ctx.set_dir_delete_on_shutdown(true).unwrap();
-        media_driver_ctx.set_dir_delete_on_start(true).unwrap();
-        media_driver_ctx
-            .set_dir(&unique_dir(&media_driver_ctx).into_c_string())
-            .unwrap();
-        let driver = ergo_aeron::AeronDriver::launch_embedded(media_driver_ctx.clone()).unwrap();
+        let driver = EmbeddedDriver::launch().unwrap();
 
         let errors = Arc::new(AtomicUsize::new(0));
         let ctx = AeronContext::new().unwrap();
-        ctx.set_dir(&media_driver_ctx.get_dir_owned().into_c_string()).unwrap();
+        ctx.set_dir(&driver.dir().into_c_string()).unwrap();
         // short keepalive so the driver loss is detected quickly
         ctx.set_driver_timeout_ms(2_000).unwrap();
         let errors_cb = errors.clone();
@@ -5810,7 +4759,7 @@ mod tests {
             sleep(Duration::from_millis(10));
         }
 
-        driver.stop_and_join().unwrap();
+        driver.stop().unwrap();
 
         let pending = aeron.async_add_publication(AERON_IPC_STREAM, 1702);
 
@@ -5853,7 +4802,7 @@ mod tests {
     #[test]
     #[serial]
     fn handler_dependency_tracking() {
-        let driver = ergo_aeron::testing::EmbeddedDriver::launch().unwrap();
+        let driver = EmbeddedDriver::launch().unwrap();
         let context = AeronContext::new().unwrap();
         context.set_dir(&driver.dir().into_c_string()).unwrap();
         let handler = SharedHandler::new_shared(|_: i32, _: &str| {});
@@ -5883,8 +4832,7 @@ mod tests {
     #[test]
     #[serial]
     fn subscription_handler_dependency_tracking() {
-        crate::test_logger::init(log::LevelFilter::Info);
-        let (aeron, driver, _error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, _error_handler) = start_client();
 
         let avail_handler = SharedHandler::new_shared(
             move |subscription: &AeronSubscriptionLent<'_>, image: &AeronImageLent<'_>| {
@@ -5922,14 +4870,13 @@ mod tests {
             "the client must release the handler when it drops"
         );
 
-        teardown_aeron_after_uaf_test(driver, _error_handler);
+        stop_without_errors(driver, _error_handler);
     }
 
     #[test]
     #[serial]
     fn handler_dependencies_on_client_grow_linearly_and_never_shrink_until_client_drops() {
-        crate::test_logger::init(log::LevelFilter::Info);
-        let (aeron, driver, error_handler) = setup_aeron_for_uaf_test();
+        let (aeron, driver, error_handler) = start_client();
 
         let baseline = aeron.inner.dependency_len();
 
@@ -5969,20 +4916,20 @@ mod tests {
         );
 
         drop(aeron);
-        teardown_aeron_after_uaf_test(driver, error_handler);
+        stop_without_errors(driver, error_handler);
     }
 
     #[test]
     #[serial]
     fn invoker_mode_on_available_image_fires_safely_around_close() -> Result<(), AeronCError> {
         crate::test_logger::init(log::LevelFilter::Info);
-        let driver = ergo_aeron::testing::EmbeddedDriver::launch().unwrap();
+        let driver = EmbeddedDriver::launch().unwrap();
 
         let ctx = AeronContext::new().unwrap();
         ctx.set_dir(&driver.dir().into_c_string()).unwrap();
         // SAFETY: this thread drives the client and owns the subscription through close.
         unsafe { ctx.set_use_conductor_agent_invoker(true)? };
-        let error_handler = SharedHandler::new_shared(TestErrorCount::default());
+        let error_handler = SharedHandler::new_shared(ErrorCount::default());
         ctx.set_error_handler(Some(error_handler.clone())).unwrap();
 
         let aeron = Aeron::new(&ctx).unwrap();
@@ -6087,7 +5034,7 @@ mod tests {
     #[test]
     #[serial]
     fn invoker_mode_blocking_adds_drive_the_conductor() -> Result<(), Box<dyn std::error::Error>> {
-        let driver = ergo_aeron::testing::EmbeddedDriver::launch()?;
+        let driver = EmbeddedDriver::launch()?;
         let ctx = AeronContext::new()?;
         ctx.set_dir(&driver.dir().into_c_string())?;
         // SAFETY: all blocking adds, conductor work and resource drops stay on this thread.
@@ -6212,9 +5159,8 @@ mod tests {
                 signal(SIGBUS, uaf_sigbus_handler);
                 signal(SIGSEGV, uaf_sigbus_handler);
 
-                let (aeron, driver, error_handler) = setup_aeron_for_uaf_test_with(|ctx| {
-                    ctx.set_dir(&dir.display().to_string().into_c_string()).map(|_| ())
-                });
+                let (aeron, driver, error_handler) =
+                    start_client_with(|ctx| ctx.set_dir(&dir.display().to_string().into_c_string()).map(|_| ()));
                 let publisher = aeron
                     .add_publication(AERON_IPC_STREAM, 1006, Duration::from_secs(5))
                     .unwrap();
