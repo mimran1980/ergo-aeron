@@ -77,22 +77,15 @@ mod tests {
     #[test]
     fn system_counter_enum_uses_native_constants_and_preserves_variant_names() {
         let constants = [
-            Arg {
-                name: "AERON_SYSTEM_COUNTER_ID_BYTES_SENT".into(),
-                c_type: "u32".into(),
-                processing: ArgProcessing::Default,
-            },
-            Arg {
-                name: "AERON_SYSTEM_COUNTER_ID_PUBLICATIONS_REVOKED".into(),
-                c_type: "u32".into(),
-                processing: ArgProcessing::Default,
-            },
-            Arg {
-                name: "AERON_UNRELATED".into(),
-                c_type: "u32".into(),
-                processing: ArgProcessing::Default,
-            },
-        ];
+            "AERON_SYSTEM_COUNTER_ID_BYTES_SENT",
+            "AERON_SYSTEM_COUNTER_ID_PUBLICATIONS_REVOKED",
+            "AERON_UNRELATED",
+        ]
+        .map(|name| Arg {
+            name: name.into(),
+            c_type: "u32".into(),
+            processing: ArgProcessing::Default,
+        });
         let syntax = syn::parse2::<syn::File>(system_counter_enum(&constants)).unwrap();
         let syn::Item::Enum(counter) = &syntax.items[0] else {
             panic!()
