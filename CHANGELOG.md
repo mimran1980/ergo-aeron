@@ -10,10 +10,11 @@
 - **The docs left out what these do.**
   - Each start of a media driver deletes its whole directory: keep nothing else in `AERON_DIR`.
   - `Aeron::main_idle_strategy` sleeps for 16 ms by default: do not call it in a trading loop.
-  - `tether=false` drops a slow reader only after 10 to 12 seconds.
-    It comes back 10 seconds later, unless you add `rejoin=false`.
+  - `tether=false` drops a slow reader only after 10 to 12 seconds by default.
+    By default it comes back 10 seconds later, unless you add `rejoin=false`.
   - The driver never takes back a claim on an `AeronExclusivePublication`.
-  - A client that runs as another user than its driver fails with `CnC file not created`.
+  - By default a client that runs as another user than its driver fails with
+    `CnC file not created`.
 
 ## 0.1.1+aeron.1.54.4 - 2026-12-24
 
