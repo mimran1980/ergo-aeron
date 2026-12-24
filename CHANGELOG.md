@@ -4,8 +4,9 @@
 
 ### Fixed
 
-- A listing that the Archive refuses now gives the Archive's error code, such as `ActiveListing`, also from a
-  descriptor poller's `poll`. Before, the code was `Unknown`, and only the message told what had happened.
+- **A listing that the Archive refuses gives the Archive's error code,** such as `ActiveListing`.
+  - It was `Unknown`, and only the message said what had happened.
+  - This also holds for the `poll` of a descriptor poller.
 
 ## 0.1.1+aeron.1.54.4 - 2026-12-24
 
