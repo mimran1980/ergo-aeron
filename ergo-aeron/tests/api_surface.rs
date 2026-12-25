@@ -440,7 +440,8 @@ fn a_zero_timeout_still_polls_once() {
     assert_eq!(publication.stream_id(), 9108);
 }
 
-/// The names that three or more examples use come with the prelude
+/// The names that three or more examples use come with the prelude. Two kinds do not: those of `testing`,
+/// and `SessionId`, which a program's own messages can have too
 #[cfg(all(feature = "archive", feature = "media-driver"))]
 mod prelude_only {
     use ergo_aeron::prelude::*;
@@ -448,6 +449,11 @@ mod prelude_only {
     #[test]
     fn has_the_names_that_examples_use() {
         fn named<T: ?Sized>() {}
+        let port = 40123;
+        let channel = cformat!("aeron:udp?endpoint=localhost:{port}");
+        assert_eq!(channel.as_c_str(), c"aeron:udp?endpoint=localhost:40123");
+        named::<ControlMode>();
+        named::<SourceLocation>();
         named::<AeronFragmentClosureAssembler>();
         named::<AeronUriStringBuilder>();
         named::<AeronImageLent<'static>>();
