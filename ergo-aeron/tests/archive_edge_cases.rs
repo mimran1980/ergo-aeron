@@ -480,6 +480,102 @@ fn waiting_for_a_recording_says_why_there_is_none() {
     assert!(error.to_string().contains("cannot extend recording"), "{error}");
 }
 
+#[allow(dead_code)]
+#[path = "../examples/continue_recording.rs"]
+mod continue_recording;
+
+#[test]
+#[serial]
+fn a_stopped_recording_goes_on_with_a_new_publication() {
+    let running = start_archive();
+    let (archive, aeron) = (&running.archive, &running.aeron);
+    let recording_id = continue_recording::run(aeron, archive).unwrap();
+
+    let messages = archive
+        .start_replay(recording_id, c"aeron:ipc", 7460, &replay_from(0))
+        .unwrap();
+    let channel = cformat!("aeron:ipc?session-id={}", messages.image_session_id());
+    let subscription = aeron.add_subscription(&channel, 7460, TIMEOUT).unwrap();
+    let mut seen = Vec::new();
+    eventually("both messages", || {
+        subscription
+            .poll_fragments(|message, _| seen.push(message.to_vec()), 10)
+            .unwrap();
+        (seen.len() >= 2).then_some(())
+    });
+    assert_eq!(seen, [&b"before"[..], b"after"]);
+}
+
+/// Sends two terms of messages while `reader` takes them. `false` when the publisher stands still
+fn flows(publication: &AeronExclusivePublication, reader: &AeronSubscription) -> bool {
+    let end = publication.position() + 2 * 64 * 1024;
+    let mut moved = Instant::now();
+    while publication.position() < end {
+        reader.poll_fragments(|_, _| {}, 100).unwrap();
+        match publication.offer(&[0; 1024]) {
+            Ok(_) => moved = Instant::now(),
+            Err(error) => assert!(error.is_retryable(), "{error}"),
+        }
+        if moved.elapsed() > Duration::from_secs(1) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The Archive refuses to extend a recording when the stream has moved on. With `Disabled` it keeps its
+/// subscription to the stream and never reads it
+#[test]
+#[serial]
+fn a_refused_extension_can_stop_the_publisher() {
+    let running = start_archive();
+    let (archive, aeron) = (&running.archive, &running.aeron);
+    let [port] = find_unused_udp_ports(17700).unwrap();
+    let udp = cformat!("aeron:udp?endpoint=localhost:{port}|term-length=64k");
+    let streams = [
+        (7450, c"aeron:ipc?term-length=64k", SourceLocation::Local),
+        (7451, udp.as_c_str(), SourceLocation::Local),
+        (7452, udp.as_c_str(), SourceLocation::Remote),
+    ];
+    for (stream_id, channel, location) in streams {
+        let reader = aeron.add_subscription(channel, stream_id, TIMEOUT).unwrap();
+        let publication = aeron.add_exclusive_publication(channel, stream_id, TIMEOUT).unwrap();
+        let started = archive
+            .start_recording(channel, stream_id, location, AutoStop::Enabled)
+            .unwrap();
+        let recording = eventually("the recording", || {
+            archive.poll_for_recording(stream_id, publication.session_id()).unwrap()
+        });
+        let recording_id = recording.recording_id();
+        archive.stop_recording_subscription(started).unwrap();
+        eventually("the recording to stop", || {
+            archive.get_stop_position(recording_id).unwrap()
+        });
+        assert!(flows(&publication, &reader), "nothing records {channel:?}");
+
+        let extend = |auto_stop| archive.extend_recording(recording_id, channel, stream_id, location, auto_stop);
+        let refusal = || {
+            let error = eventually("the refusal", || archive.do_work().err());
+            AeronArchiveErrorCode::from_native_code(error.native_code().unwrap())
+        };
+        let gone = extend(AutoStop::Enabled).unwrap();
+        assert_eq!(refusal(), AeronArchiveErrorCode::InvalidExtension);
+        assert!(flows(&publication, &reader), "{channel:?} after a refusal with Enabled");
+        assert!(!archive.try_stop_recording_subscription(gone).unwrap());
+
+        let left = extend(AutoStop::Disabled).unwrap();
+        assert_eq!(refusal(), AeronArchiveErrorCode::InvalidExtension);
+        assert!(
+            !flows(&publication, &reader),
+            "the Archive reads {channel:?}, or has let go of it"
+        );
+        let again = extend(AutoStop::Enabled).unwrap_err();
+        assert_eq!(again.code, AeronArchiveErrorCode::ActiveSubscription);
+        assert!(archive.try_stop_recording_subscription(left).unwrap());
+        assert!(flows(&publication, &reader), "{channel:?} after the stop");
+    }
+}
+
 #[test]
 #[serial]
 fn waiting_for_a_recording_needs_a_client_of_the_archives_driver() {

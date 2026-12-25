@@ -86,7 +86,7 @@ it before the loop.
 | --- | --- |
 | `poll_for_recording` returns `the Archive is not on this client's media driver ..` | Your client uses another driver than the Archive, the Archive is older than 1.49, or the connection has ended |
 | `poll_for_recording` returns `recordings .. and .. both have session ..` | Two channels use the same stream ID and session ID. Look by recording ID |
-| `do_work` returns an error from the Archive, such as `cannot extend recording ..` | The Archive accepted your request, and could not record. If the Archive context has an error handler, that gets the error |
+| `do_work` returns an error from the Archive, such as `cannot extend recording ..` | The Archive accepted your request, and could not record. If the Archive context has an error handler, that gets the error. [Stop the request's subscription](archive.md#if-the-archive-refuses-or-fails-to-record), or the publisher can stand still |
 | The signals `Start` and `Stop`, from `do_work` | The recording has started and stopped again. To get signals, call `set_recording_signal_consumer` on the context before you connect |
 | Nothing, until your deadline | You did not call `start_recording`, or its channel or stream ID is not the publication's |
 
@@ -225,22 +225,12 @@ These errors mean that your start position was not recorded. Start from a positi
 | `must be less than the limit position` | The recording ends before the start position. |
 | `does not point to a valid frame` | New messages of another size have taken the position. |
 
-To continue a recording that stopped:
-
-1. Read `stop_position` from its `RecordingDescriptor`. If it is `None`, the Archive is still recording. Try later.
-2. Add an exclusive publication with the recording's session ID. Give its channel that position with
-   `AeronUriStringBuilder::set_initial_position`, and the recording's MTU with `mtu_length`. The error
-   `existing publication has clashing sessionId` means that the old publication is not gone yet. Try again.
-3. Call `archive.extend_recording`.
-4. Send nothing until `archive.poll_for_recording_id` [has found the recording](#waiting-for-a-recording).
-
-The writer of the [`failure_recovery` example](failure-recovery.md#the-writer) does this.
-
 If only the Archive crashes, your client and the live stream keep running, but nothing is recorded:
 
 - By default, `RecordingProgress::check` returns `Stopped` after about 10 seconds. Until then, an IPC publisher gets
   back pressure once its window is full.
-- The publisher must then close its publication and continue the recording with a new one.
+- The publisher must then close its publication, and [continue the recording with a new
+  one](archive.md#stop-a-recording-and-continue-it).
 - The restarted Archive has a new counter, and a new ID unless you set `aeron.archive.id`. Publisher and consumer must
   connect to it again and look the counter up again.
 
@@ -285,7 +275,9 @@ the second.
 An error can also arrive after you stopped waiting for it. If you hold an Archive connection, call `archive.do_work()`
 now and then on its thread:
 
-- It passes late errors to the context's error handler. Without a handler it returns them.
+- It returns late errors, if the context has no error handler. That is the simplest way to see them.
+- With a handler, only the handler gets them. Print them there with `eprintln!`, or set `AeronErrorHandlerLogger`, which
+  writes to the `log` crate at `error` level. If your program installs no logger, that shows nothing.
 - Without a handler, the next request drops a late error. After `start_recording` or `extend_recording`, [look for the
   recording](#waiting-for-a-recording) before you make any other request. `archive.do_work()` then returns the error of an
   Archive that refuses when it sees the publication. A recording that fails later, for example because the disk is full, stops:

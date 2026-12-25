@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Added
+
+- **The prelude also has** `cformat!`, `SourceLocation` and `ControlMode`.
+- **The [`continue_recording`][continue_recording] example** stops a recording and continues it.
+
+### Changed
+
+- **`AeronErrorHandlerLogger` writes to the log at `error` level.** It was `info`.
+
+### Fixed
+
+- **The docs left out what these do.**
+  - After the Archive refuses or fails to record, it can stay subscribed and never read.
+    The publisher then stands still. `archive.try_stop_recording_subscription(id)` ends that.
+  - With an error handler on the Archive context, `archive.do_work()` returns no late errors.
+  - A subscriber that is killed can hold an IPC publisher for 10 seconds.
+  - Aeron ignores a channel setting that it does not know.
+
+[continue_recording]: https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/continue_recording.rs
+
 ## 0.1.2+aeron.1.54.4 - 2026-12-25
 
 ### Added

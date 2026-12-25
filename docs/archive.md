@@ -70,6 +70,8 @@ Your client needs a media driver on its own host. Here it shares the driver that
 - After a [reconnect](client-guide.md#driver-failure-and-reconnecting), call `context.set_aeron(&client)?` with
   the new client before you connect to the Archive again.
 - If the server checks credentials, declare the context with `let mut` and call `context.set_credentials(bytes)`.
+- **This sample sets no error handler, so `archive.do_work()?` returns late errors**, such as a refusal to record. If you
+  set one, only the handler gets them. [Print or store them there](archive-guide.md#errors).
 
 ## Record and replay a stream
 
@@ -97,7 +99,7 @@ This example does one thing after the other, as a tool can. **The loop of a serv
 - Start the recording first. The Archive records from the moment that it joins the stream.
 - With `AutoStop::Enabled`, the Archive stops when the first publication that it records has closed, **even if others
   still send on the stream**. For several publishers use `Disabled`, and pass the ID that `start_recording` returned
-  to `stop_recording_subscription`.
+  to `stop_recording_subscription`, also [when the recording fails](#if-the-archive-refuses-or-fails-to-record).
 - `SourceLocation::Local` is for a publication on the Archive's own driver. For a stream from another host, use
   `Remote`. The Archive joins that one over the network, and another receiver can be faster. If you send before you have
   found the recording, the first messages can be missing from it.
@@ -140,6 +142,48 @@ messages again.
   gives you no message: to read up to its stop position, compare that with the image's `position()`.
 - To start part-way, pass a saved position to `.position(..)`. [Replay limits](archive-guide.md#replay-limits) set the
   end.
+
+## Stop a recording and continue it
+
+`archive.stop_recording_subscription(id)` stops a recording. `id` is what `start_recording` returned. With
+`AutoStop::Enabled`, a recording also stops when its publication closes.
+
+**Did the publisher go on in the meantime? Then record it with `start_recording` again.** That makes a second recording,
+with an ID of its own. Neither has the messages in between.
+
+One recording has no gaps. To continue it, the publisher must stop too, and come back with a new publication that starts
+exactly where the recording ends. This function, from the
+[continue_recording example](../ergo-aeron/examples/continue_recording.rs), adds that publication and records it. It waits,
+so call it before your loop:
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/continue_recording.rs:continue_recording}}
+```
+
+- **If the publisher is another program,** send it the text of `channel`. It does step 3, and the recorder does the rest.
+- Until the old publication has gone, step 3 fails with `existing publication has clashing sessionId`.
+- For the loop of a service, copy [the writer of `failure_recovery`](failure-recovery.md#the-writer). It does not wait.
+
+### If the Archive refuses or fails to record
+
+`start_recording` and `extend_recording` return `Ok` before the Archive has seen the publication. It can still refuse then,
+and `archive.do_work()` returns the reason. Here the publisher had gone on after the recording stopped:
+
+```text
+cannot extend recording 7 image.joinPosition=787776 != rec.stopPosition=363200
+```
+
+**Then call `archive.try_stop_recording_subscription(id)?`** with the ID that the request returned. Otherwise the Archive can
+stay subscribed to the stream and never read it. Once its window is full, the publisher gets `BackPressured` until the
+Archive ends, even if your Archive client has long gone. The window of IPC is 32 MiB by default, so you may see this much
+later than the refusal.
+
+- Also call it when a recording fails later, for example because the disk is full. Its `check()` then returns `Stopped`.
+- With `AutoStop::Enabled`, only a refused `start_recording` needs it. In the other cases the Archive cleans up, and the call
+  returns `false`.
+- It ends all recordings of that request, also those of other publishers.
+- It waits for the answer. In a loop, send `archive.proxy().stop_recording(..)` with the channel and stream ID of the
+  request instead.
 
 ## Follow a recording into live messages
 
