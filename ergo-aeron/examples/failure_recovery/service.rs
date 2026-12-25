@@ -244,10 +244,7 @@ impl ClientLevel {
         match self {
             Self::NoDriver => {
                 // Creating a client blocks while no driver runs, so look first
-                if !Aeron::is_driver_active(&settings.aeron_dir, settings.timeout / 2) {
-                    let error = format!("no media driver runs in {:?}", settings.aeron_dir);
-                    return Err(Failure::Again(error.into()));
-                }
+                Aeron::check_driver(&settings.aeron_dir, settings.timeout / 2)?;
                 let context = AeronContext::new()?;
                 context.set_dir(&settings.aeron_dir)?;
                 context.set_driver_timeout(settings.timeout)?;

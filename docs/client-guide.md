@@ -266,7 +266,8 @@ To reconnect:
 1. Drop the client and everything made from it.
 2. Create a new client. **Without a running driver, this blocks** for the driver timeout, and then returns an error. So
    first call `Aeron::is_driver_active(dir, Duration::from_secs(3))` on each pass, until it returns `true`. It looks once
-   and never waits. Try again, but not for ever: a wrong setting fails every time.
+   and never waits. Try again, but not for ever: a wrong setting fails every time. `Aeron::check_driver` takes the same
+   arguments, and its error says why no driver runs there.
 3. Connect to the Archive again, with `async_connect` and `poll`.
 4. Create your publications and subscriptions again, with the `async_add_` calls and `poll`.
 
@@ -433,6 +434,9 @@ To look at a running driver, start with [Debug and monitor](debug-and-monitor.md
 data from your own program:
 
 - `Aeron::is_driver_active(dir, timeout)` says whether a driver runs there. It needs no client, and never waits.
+- `Aeron::check_driver(dir, timeout)?` does the same, and its error says why not. `ClientErrorDriverTimeout` means that
+  none runs there now, so look again later. Any other error stays until somebody acts: your process may not read the
+  driver's files, or the driver is an incompatible version.
 - `AeronCnc::read(dir, closure)` opens the driver's file for one look. It needs no client.
 - `AeronCnc::open(dir)?` keeps it open. Read its counters and `driver_heartbeat_ms()` as often as you like. The
   heartbeat is `None` after a clean stop of the driver.

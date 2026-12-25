@@ -643,6 +643,64 @@ fn is_driver_active_tells_a_running_driver_from_a_killed_one() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+#[test]
+fn check_driver_says_why_no_driver_runs() -> Result<(), Box<dyn std::error::Error>> {
+    const EINVAL: i32 = 22;
+    const EACCES: i32 = 13;
+    let long = Duration::from_secs(60);
+    let directory = std::env::temp_dir().join(format!("ergo-aeron-check-driver-{}", Aeron::nano_clock()));
+    let (dir, file) = (directory.to_string_lossy().into_c_string(), directory.join("cnc.dat"));
+    let refused = |timeout: Duration, kind: AeronErrorType, text: &str| {
+        let started = Instant::now();
+        let error = Aeron::check_driver(&dir, timeout).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1), "it waited");
+        assert_eq!(error.kind(), kind, "{error}");
+        assert!(error.message().unwrap().contains(text), "{error}");
+    };
+    let not_yet = AeronErrorType::ClientErrorDriverTimeout;
+    let named = file.display().to_string();
+    refused(long, not_yet, &format!("no media driver has made {named}"));
+
+    let driver = EmbeddedDriver::launch_with(|context| {
+        context.set_dir(&dir)?;
+        context.set_dir_delete_on_shutdown(false)?;
+        Ok(())
+    })?;
+    Aeron::check_driver(&dir, long)?;
+    driver.stop()?;
+    refused(long, not_yet, "has stopped");
+
+    // As a driver that was killed
+    let other_driver = self::driver();
+    std::fs::copy(std::path::Path::new(other_driver.dir()).join("cnc.dat"), &file)?;
+    Aeron::check_driver(&dir, long)?;
+    std::thread::sleep(Duration::from_millis(2));
+    refused(Duration::ZERO, not_yet, "ms old");
+
+    // The file starts with the version, and the driver writes that last
+    let mut content = std::fs::read(&file)?;
+    content[..4].copy_from_slice(&[0; 4]);
+    std::fs::write(&file, &content)?;
+    refused(long, not_yet, &format!("is starting, and has not finished {named}"));
+    // SAFETY: the call only packs its arguments into an integer.
+    let version = unsafe { bindings::aeron_semantic_version_compose(99, 0, 0) };
+    content[..4].copy_from_slice(&version.to_ne_bytes());
+    std::fs::write(&file, &content)?;
+    refused(long, AeronErrorType::Native(EINVAL), "version not compatible");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))?;
+        // The mode bits do not stop root
+        if std::fs::File::open(&file).is_err() {
+            refused(long, AeronErrorType::Native(EACCES), &format!("cannot read {named}"));
+        }
+    }
+    std::fs::remove_dir_all(&directory)?;
+    Ok(())
+}
+
 /// A monitoring sidecar mounts the driver's directory read-only. `AeronCnc` and
 /// `Aeron::is_driver_active` work there. A client does not
 #[test]

@@ -9,6 +9,9 @@
 - **`header.flags()`** reads the flags in place, without the copy that `get_values()` makes.
 - **`client.error_count()`** says how many errors the client has reported.
   - A loop that remembers the count sees new errors, and needs no error handler.
+- **`Aeron::check_driver(dir, timeout)`** says why no media driver runs in a directory.
+  - No driver yet, or an old heartbeat: the kind is `ClientErrorDriverTimeout`, so look again later.
+  - A file that you may not read, or another version: any other kind. Waiting does not help.
 - **`AeronCError::driver_code()`** says why the media driver refused a request.
   - For example `UnknownHost` or `StorageSpace`.
 

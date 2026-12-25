@@ -30,6 +30,7 @@ your code uses. Read the [migration guide](migrating_from_rusteron.md) first. It
 | `async_remove_publication(&self, i64, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | `async_remove_publication(&self, i64, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | Use an owned handle. |
 | `async_remove_subscription(&self, i64, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | `async_remove_subscription(&self, i64, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | Use an owned handle. |
 | `bind(socket, &Sockaddr, address length) -> Result<i32, AeronCError>` | unsafe | `socket_bind(socket, &Sockaddr) -> Result<i32, AeronCError>` | safe | Needs `internals`. The wrapper supplies the address size. The size is fixed to sizeof(sockaddr). No length for larger address structures. |
+| — | — | `check_driver(&CStr, Duration) -> Result<(), AeronCError>` | safe | Looks once. The error says why no driver runs. |
 | — | — | `check_open(&self) -> Result<(), AeronCError>` | safe | For your loop. An error means that the client has closed. |
 | `connect(Option<&str>) -> Result<Aeron, AeronCError>` | safe | `connect_dir(&str) -> Result<Aeron, AeronCError>` | safe | For the default directory use connect_default. |
 | `err_append(&CStr, &CStr, c_int, &CStr)` | unsafe | `err_append(&CStr, &CStr, c_int, &CStr)` | safe | Needs `internals`. Pass literal text. Percent signs are literal. |

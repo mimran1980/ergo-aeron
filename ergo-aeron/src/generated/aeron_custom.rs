@@ -884,14 +884,77 @@ impl Aeron {
     /// at once.
     ///
     /// `false` can also mean that this process may not read the driver's files, or that the driver is an
-    /// incompatible version. [`AeronCnc::read`] returns the error.
+    /// incompatible version. [`Self::check_driver`] returns the reason.
     ///
     /// Cost: it maps the driver's `cnc.dat` and closes it again.
     pub fn is_driver_active(aeron_dir: &std::ffi::CStr, timeout: std::time::Duration) -> bool {
-        // C's function of this name waits for a driver that is starting, and needs to write to the file
+        Self::check_driver(aeron_dir, timeout).is_ok()
+    }
+
+    /// [`Self::is_driver_active`] that says why no driver runs in `aeron_dir`. It looks once, never waits,
+    /// and needs no client.
+    ///
+    /// ```no_run
+    /// # use ergo_aeron::*;
+    /// # use std::time::Duration;
+    /// # fn pass(client: &mut Option<Aeron>) -> Result<(), AeronCError> {
+    /// if client.is_none() {
+    ///     match Aeron::check_driver(c"/dev/shm/aeron-app", Duration::from_secs(3)) {
+    ///         Ok(()) => *client = Some(Aeron::connect_dir("/dev/shm/aeron-app")?),
+    ///         // Look again on the next pass
+    ///         Err(error) if error.kind() == AeronErrorType::ClientErrorDriverTimeout => {}
+    ///         Err(error) => return Err(error),
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// A client must also be able to write to the driver's files. This does not check that, because a
+    /// monitor only reads.
+    ///
+    /// # Errors
+    ///
+    /// The message names the file or the age of the heartbeat.
+    ///
+    /// - [`AeronErrorType::ClientErrorDriverTimeout`]: no driver has started there, it is still starting, it
+    ///   has stopped, or its last heartbeat is older than `timeout`. Look again later.
+    /// - Any other: waiting does not help. This process may not read the driver's files, or the driver is
+    ///   an incompatible version.
+    pub fn check_driver(aeron_dir: &std::ffi::CStr, timeout: std::time::Duration) -> Result<(), AeronCError> {
+        // C's `aeron_is_driver_active` waits for a driver that is starting, and needs to write to the file
         let mut heartbeat = None;
-        let _ = AeronCnc::read(aeron_dir, |cnc| heartbeat = cnc.driver_heartbeat_ms());
-        heartbeat.is_some_and(|heartbeat| Self::epoch_clock() - heartbeat <= duration_to_millis(timeout) as i64)
+        AeronCnc::read(aeron_dir, |cnc| heartbeat = cnc.driver_heartbeat_ms()).map_err(|error| {
+            if error.kind() == AeronErrorType::ClientErrorDriverTimeout {
+                Self::why_no_cnc(aeron_dir)
+            } else {
+                error
+            }
+        })?;
+        let reason = match heartbeat.map(|heartbeat| Self::epoch_clock() - heartbeat) {
+            Some(age) if age <= duration_to_millis(timeout) as i64 => return Ok(()),
+            Some(age) => format!("the last heartbeat of the media driver is {age} ms old"),
+            None => "the media driver has stopped".into(),
+        };
+        Err(AeronCError::with_message(
+            AeronErrorType::ClientErrorDriverTimeout.code(),
+            reason,
+        ))
+    }
+
+    /// Why C finds no complete `cnc.dat`. It takes a file that it may not read for a missing one.
+    #[cold]
+    fn why_no_cnc(aeron_dir: &std::ffi::CStr) -> AeronCError {
+        let file = std::path::Path::new(&*aeron_dir.to_string_lossy()).join("cnc.dat");
+        let reason = match std::fs::File::open(&file) {
+            Ok(_) => "a media driver is starting, and has not finished",
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "no media driver has made",
+            Err(error) => {
+                let cause = error.raw_os_error().unwrap_or_default();
+                return AeronCError::native(-1, cause, format!("cannot read {}: {error}", file.display()));
+            }
+        };
+        let message = format!("{reason} {}", file.display());
+        AeronCError::with_message(AeronErrorType::ClientErrorDriverTimeout.code(), message)
     }
 
     /// Create a `Aeron` client struct and initialize from the `AeronContext` struct.

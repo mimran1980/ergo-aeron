@@ -28,7 +28,7 @@
 //!
 //! Only creating the client can take some milliseconds, and it blocks while no driver runs. The
 //! example does it before the loop. A service that connects again does it in the loop, once
-//! `Aeron::is_driver_active` says that a driver runs: see the `failure_recovery` example.
+//! `Aeron::check_driver` finds a driver: see the `failure_recovery` example.
 //!
 //! Needs `java` on `PATH`. Outside the repository, set `ERGO_AERON_ARCHIVE_JAR` to an `aeron-all` jar.
 //!
