@@ -12,6 +12,9 @@
 - **`Aeron::check_driver(dir, timeout)`** says why no media driver runs in a directory.
   - No driver yet, or an old heartbeat: the kind is `ClientErrorDriverTimeout`, so look again later.
   - A file that you may not read, or another version: any other kind. Waiting does not help.
+- **`client.do_work()`** runs the conductor of a client in invoker mode.
+  - With a conductor thread it only looks whether the client is open, so one loop serves both.
+  - When the client has closed, its error says why.
 - **`AeronCError::driver_code()`** says why the media driver refused a request.
   - For example `UnknownHost` or `StorageSpace`.
 

@@ -252,6 +252,12 @@ fn rows() -> Vec<Row> {
         "client main_do_work", 0 => 0, +0 "", |r, sum|
             c { sum += u64::from(aeron_main_do_work(r.invoker.get_inner()) < 0); }
             rust { sum += u64::from(r.invoker.main_do_work().is_err()); }
+        "client do_work, invoker mode", 0 => 0, +0 "", |r, sum|
+            c { sum += u64::from(aeron_context_get_use_conductor_agent_invoker(aeron_context(r.invoker.get_inner())) && aeron_main_do_work(r.invoker.get_inner()) < 0); }
+            rust { sum += u64::from(r.invoker.do_work().is_err()); }
+        "client do_work, conductor thread", 0 => 0, +0 "", |r, sum|
+            c { sum += u64::from(aeron_context_get_use_conductor_agent_invoker(aeron_context(r.client.get_inner())) || aeron_is_closed(r.client.get_inner())); }
+            rust { sum += u64::from(r.client.do_work().is_err()); }
     }
 }
 

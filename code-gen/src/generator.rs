@@ -4738,17 +4738,16 @@ pub(crate) fn generate_wrapper(
                 pub fn poll_blocking(&self, timeout: std::time::Duration) -> Result<#main_class_name, AeronCError> {
                     let mut idle = BackoffIdleStrategy::new();
                     let mut wait = RegistrationWait::new(timeout, &mut idle);
-                    let invoker = self.agent_invoker_client();
-                    wait.wait(invoker.as_ref(), || self.poll())
+                    let client = self.client_to_drive();
+                    wait.wait(client.as_ref(), || self.poll())
                 }
 
-                #[doc = r"The client a blocking poll must drive, as nothing else runs its agent-invoker conductor."]
+                #[doc = r"The client a blocking poll must drive, as nothing else runs an agent-invoker conductor."]
                 #[inline]
-                fn agent_invoker_client(&self) -> Option<Aeron> {
+                fn client_to_drive(&self) -> Option<Aeron> {
                     self.inner
                         .get_handle_dependency::<Aeron>()
                         #owner_client_fallback
-                        .filter(Aeron::uses_agent_invoker)
                 }
             }
                         }

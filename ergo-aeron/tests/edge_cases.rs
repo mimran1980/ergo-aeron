@@ -802,6 +802,40 @@ fn a_late_invoker_client_names_its_own_timeout_and_not_the_drivers() -> Result<(
     Ok(())
 }
 
+/// One loop serves both kinds of client. Nothing else runs the conductor of the second one
+#[test]
+fn do_work_drives_a_client_of_either_mode_and_says_why_it_closed() -> Result<(), AeronCError> {
+    for invoker in [false, true] {
+        let driver = driver();
+        let context = context_for(&driver);
+        // SAFETY: this thread makes every client call and drops the client.
+        unsafe { context.set_use_conductor_agent_invoker(invoker)? };
+        let client = Aeron::new(&context)?;
+        client.start()?;
+        assert_eq!(client.main_do_work().is_ok(), invoker);
+        let pending = client.async_add_publication(c"aeron:ipc", 9119)?;
+        let _publication = eventually("the driver's answer", || {
+            let work = client.do_work().unwrap();
+            assert!(invoker || work == 0, "{work}");
+            pending.poll().unwrap()
+        });
+
+        driver.stop()?;
+        let error = eventually("the reason", || {
+            // A conductor thread closes the client just before it reports why
+            let error = client.do_work().err()?;
+            (error.kind() != AeronErrorType::ClientErrorClientIllegalState).then_some(error)
+        });
+        assert_eq!(error.kind(), AeronErrorType::ClientErrorDriverTimeout, "{error}");
+        assert!(
+            error.message().unwrap().contains("MediaDriver has been shutdown"),
+            "{error}"
+        );
+        assert_eq!(client.do_work(), Err(error), "every later call says the same");
+    }
+    Ok(())
+}
+
 /// The client never starts, so this test is the only one that reports errors, as C's conductor does
 #[test]
 fn the_error_count_says_how_many_errors_came_since_the_last_look() {

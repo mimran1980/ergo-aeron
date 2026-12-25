@@ -33,6 +33,7 @@ your code uses. Read the [migration guide](migrating_from_rusteron.md) first. It
 | — | — | `check_driver(&CStr, Duration) -> Result<(), AeronCError>` | safe | Looks once. The error says why no driver runs. |
 | — | — | `check_open(&self) -> Result<(), AeronCError>` | safe | For your loop. An error means that the client has closed. |
 | `connect(Option<&str>) -> Result<Aeron, AeronCError>` | safe | `connect_dir(&str) -> Result<Aeron, AeronCError>` | safe | For the default directory use connect_default. |
+| — | — | `do_work(&self) -> Result<i32, AeronCError>` | safe | For a loop that is given a client of either mode. |
 | `err_append(&CStr, &CStr, c_int, &CStr)` | unsafe | `err_append(&CStr, &CStr, c_int, &CStr)` | safe | Needs `internals`. Pass literal text. Percent signs are literal. |
 | `err_set(c_int, &CStr, &CStr, c_int, &CStr)` | unsafe | `err_set(c_int, &CStr, &CStr, c_int, &CStr)` | safe | Needs `internals`. Pass literal text. Percent signs are literal. |
 | `errcode() -> Result<i32, AeronCError>` | safe | `errcode() -> c_int` | safe |  |

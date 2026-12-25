@@ -852,6 +852,48 @@ impl Aeron {
         }
     }
 
+    /// Runs the conductor of a client in agent-invoker mode, and returns how much work it did. For a
+    /// client with a conductor thread, it only does what [`Self::check_open`] does.
+    ///
+    /// Call it on each pass of a loop that is given a client and does not know its mode:
+    ///
+    /// ```no_run
+    /// # use ergo_aeron::*;
+    /// # fn on_message(_message: &[u8], _header: &AeronHeader) {}
+    /// # fn pass(client: &Aeron, subscription: &AeronSubscription) -> Result<i32, AeronCError> {
+    /// let fragments = subscription.poll_fragments(on_message, 10)?;
+    /// Ok(fragments + client.do_work()?)
+    /// # }
+    /// ```
+    ///
+    /// In agent-invoker mode, call it only from the thread that makes every other call on this client.
+    ///
+    /// Cost: two short calls into C more than [`Self::main_do_work`], which is for a loop that knows that
+    /// its client is in agent-invoker mode.
+    ///
+    /// # Errors
+    ///
+    /// The client has closed. The error names the cause, as for [`Self::check_open`].
+    #[inline]
+    pub fn do_work(&self) -> Result<i32, AeronCError> {
+        // SAFETY: this handle keeps the client open, and the client its context.
+        if !unsafe { aeron_context_get_use_conductor_agent_invoker(aeron_context(self.get_inner())) } {
+            return if self.is_closed() {
+                Err(self.why_closed())
+            } else {
+                Ok(0)
+            };
+        }
+        self.main_do_work().map_err(|error| self.why_no_work(error))
+    }
+
+    // Out of line, so that the compiler still inlines `do_work` into the loop around it
+    #[cold]
+    #[inline(never)]
+    fn why_no_work(&self, error: AeronCError) -> AeronCError {
+        self.check_open().err().unwrap_or(error)
+    }
+
     #[cold]
     #[inline(never)]
     fn why_closed(&self) -> AeronCError {
@@ -1444,17 +1486,14 @@ impl<'a> RegistrationWait<'a> {
     /// Checks the time before every attempt but the first, so a zero timeout still tries once
     fn wait<T>(
         &mut self,
-        invoker: Option<&Aeron>,
+        client: Option<&Aeron>,
         mut attempt: impl FnMut() -> Result<Option<T>, AeronCError>,
     ) -> Result<T, AeronCError> {
         loop {
             if let Some(value) = attempt()? {
                 return Ok(value);
             }
-            let work = match invoker {
-                Some(client) => client.main_do_work()?,
-                None => 0,
-            };
+            let work = client.map_or(Ok(0), Aeron::do_work)?;
             self.idle.idle(work);
             if self.start.elapsed() >= self.timeout {
                 return Err(AeronErrorType::TimedOut.into());
@@ -1473,7 +1512,7 @@ impl<'a> RegistrationWait<'a> {
             return Err(AeronErrorType::TimedOut.into());
         }
         let mut pending = None;
-        self.wait(client.uses_agent_invoker().then_some(client), || {
+        self.wait(Some(client), || {
             let result = match &pending {
                 None => submit().map(|request| {
                     pending = Some(request);
@@ -1517,15 +1556,6 @@ impl AeronAsyncDestination {
         let outcome = AeronCError::check_status(result);
         owner.mark_resource_released();
         outcome.map(|_| Some(()))
-    }
-}
-
-impl<S: ResourceStorage<aeron_t>> Aeron<S> {
-    /// Whether the calling thread drives the conductor. In this mode blocking
-    /// helpers must call [`Self::main_do_work`] while they wait.
-    #[inline]
-    fn uses_agent_invoker(&self) -> bool {
-        self.context().get_use_conductor_agent_invoker()
     }
 }
 
