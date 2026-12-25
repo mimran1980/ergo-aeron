@@ -42560,6 +42560,8 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
         }
     }
     #[inline]
+    #[doc = ""]
+    #[doc = "Whether the last clone of this context deletes the directory as it closes. It deletes only a directory that its own driver made, also if that driver never started. A context whose driver was refused, or that never had one, leaves the directory alone."]
     pub fn set_dir_delete_on_shutdown(&self, value: bool) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]

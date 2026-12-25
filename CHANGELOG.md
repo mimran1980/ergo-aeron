@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- **A refused media driver could delete the directory of the driver that still runs.**
+  - It happened after `AeronDriver::new` failed with `set_dir_delete_on_shutdown(true)`.
+  - A context now deletes only a directory that its own driver made.
+
 ## 0.1.2+aeron.1.54.4 - 2026-12-25
 
 ### Added
