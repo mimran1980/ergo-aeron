@@ -36,7 +36,7 @@ that. It then shows how far it has recorded in a counter, which clients of the s
 
 **In a service, look once on each pass of your loop.** None of these calls waits:
 
-1. Call `archive.do_work()?`. It returns the error of an Archive that accepted your request and then could not record.
+1. Call `archive.do_work()?`. It returns an error if the Archive took your request but cannot record.
 2. Call `archive.poll_for_recording(stream_id, session_id)?`. If you know the recording ID, call
    `archive.poll_for_recording_id(id)?`. `None` means that the Archive does not record now: not yet, or no longer.
    Look again on the next pass, until a deadline of yours.
@@ -278,10 +278,8 @@ now and then on its thread:
 - It returns late errors, if the context has no error handler. That is the simplest way to see them.
 - With a handler, only the handler gets them. Print them there with `eprintln!`, or set `AeronErrorHandlerLogger`, which
   writes to the `log` crate at `error` level. If your program installs no logger, that shows nothing.
-- Without a handler, the next request drops a late error. After `start_recording` or `extend_recording`, [look for the
-  recording](#waiting-for-a-recording) before you make any other request. `archive.do_work()` then returns the error of an
-  Archive that refuses when it sees the publication. A recording that fails later, for example because the disk is full, stops:
-  `check()` then returns `Stopped`, and `archive.do_work()` returns the error.
+- Without a handler, your next request throws a late error away. So after `start_recording` or `extend_recording`, make no
+  other request until you have [found the recording](#waiting-for-a-recording).
 - It passes recording signals, such as start and stop, to the context's signal consumer.
 - It returns an error when the connection is lost, before your next request finds out.
 
@@ -291,12 +289,11 @@ change one later, keep the `SharedHandler` that the setter returned, and change 
 
 ### When the Archive goes away
 
-After a crash, it takes the client some 10 seconds, by default, to find the Archive's connection gone. Until then a
-request can fail with a timeout or a connection error, after waiting up to 10 seconds. Then one call returns
-`NotConnected`, and later calls on that connection return `IllegalState`. If a request times out or fails to connect, take
-the Archive as gone and follow the steps below. To look without a request, call
-`archive.check_open()?` on each pass, as you call `client.check_open()?`. It never waits, and fails with `NotConnected` from
-the same moment on. Call `archive.do_work()` every few seconds on a connection that you keep: the Archive can close one that nobody reads.
+After a crash, the client needs about 10 seconds to notice, by default. Until then, a request waits for up to 10 seconds, and
+fails with a timeout or a connection error. After that, one call fails with `NotConnected`, and later ones with
+`IllegalState`. If a request times out or fails to connect, take the Archive as gone and follow the steps below. To look
+without a request, call `archive.check_open()?` on each pass, as you call `client.check_open()?`. It never waits, and fails
+with `NotConnected` from the same moment on. Call `archive.do_work()` every few seconds on a connection that you keep: the Archive can close one that nobody reads.
 
 1. Drop the connection, its clones and the contexts from `retain_archive_context()`.
 2. Call `client.check_open()`. If the client has closed too, [create everything

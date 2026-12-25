@@ -18,7 +18,7 @@ that never arrives.
 ```text
 client                                    gone when its media driver has gone
  |-- Archive connection                   gone when the Archive has gone
- |    `-- publication and its recording   gone when either of the two has ended
+ |    `-- publication and its recording   if one ends, make both again
  `-- persistent subscription              gone when it fails, or loses the live stream
 ```
 
@@ -59,7 +59,7 @@ Look with `archive.check_open()` on each pass. It never waits, and takes no answ
 | `archive.check_open()` fails, and goes on failing | The Archive connection, the publication and the recording | The client | The Archive has gone. `do_work()` returns `NotConnected`, and later `IllegalState` | 10 seconds over IPC, 12 over UDP. After a clean stop, 1 second |
 | `check()` returns `Stopped`, and `archive.check_open()` works | The publication. [Continue the recording](archive.md#stop-a-recording-and-continue-it) with it | The client, the Archive connection | Only this recording has stopped. Or the Archive has gone, and the row above follows up to 2 seconds later | At once |
 | `poll` of `async_connect` fails with a timeout | The Archive connection | The client | No Archive runs yet, or it has another stream ID | Your message timeout |
-| `do_work()` returns an error of the Archive, such as `InvalidExtension` or `MaxRecordings` | The publication, a moment later. First [stop the request's subscription](archive.md#if-the-archive-refuses-or-fails-to-record), which can hold the stream for ever | The client, the Archive connection | The Archive refuses to record | At once |
+| `do_work()` returns an error of the Archive, such as `InvalidExtension`. Ignore `UnknownSubscription` after a stop | The publication, a moment later. First [stop the request](archive.md#if-the-archive-refuses-or-fails-to-record), or the Archive can block the publisher for ever | The client, the Archive connection | The Archive refuses to record | At once |
 | No answer to a request before your deadline | The Archive connection, the publication and the recording. First look at the recordings, because the request may have worked | The client | The Archive is slow, or dead. The old connection can refuse to be asked again | Your deadline |
 
 ### Sending
@@ -69,7 +69,7 @@ Look with `archive.check_open()` on each pass. It never waits, and takes no answ
 | `offer` returns `NotConnected` | Nothing | All | Nobody listens now | At once |
 | `offer` returns `BackPressured` or `AdminAction` | Nothing. Stop when no message was recorded for too long | All | A subscriber is slow. Or it was killed: over IPC, [that lasts up to 10 seconds](client-guide.md#closing). Or it is the start of something worse. [One that never reads again](#a-subscriber-that-never-reads-again) holds the stream for ever | At once |
 | `offer` returns `Closed` | See [the client](#the-client) | – | The client has gone, and closed the publication | – |
-| Adding the publication fails with `clashing sessionId` | The publication, a moment later | The client, the Archive connection | The driver still has the old one. This ends by itself, once every subscriber has read it to its end | Some seconds after a crash |
+| Adding the publication fails with `clashing sessionId` | The publication, a moment later | The client, the Archive connection | The driver still has the old one. This ends by itself, unless a [failed request](archive.md#if-the-archive-refuses-or-fails-to-record) holds it | Some seconds after a crash |
 | `offer` returns `MessageTooLong` | Nothing. Stop | – | It never fits. Split the message | At once |
 | `offer` returns `MaxPositionExceeded` | Nothing. Stop | – | The stream is used up. With the shortest term, 64 KiB, that takes 128 TiB | At once |
 
@@ -96,8 +96,8 @@ it stays in the replay. When no new message comes for longer than the limit, tha
 session ID ends by itself, a wrong channel does not, and both have the same error code. So try again after each, with a
 pause and a limit.
 
-- **Count the failures until a new message arrives or is recorded.** Connecting ends nothing, and neither do repeats: a
-  service can do both and fail again for ever. The time in between, in which all is well, does not count.
+- **Count the failures until a new message arrives or is recorded.** A new connection or a repeated message does not
+  reset the count, because a service can get both and still fail for ever. Time without a failure does not count.
 - **Count the waiting when something must come and nothing moves:** an answer, a replay, or the recording of a message that
   you have sent. It ends as soon as something moves. A long replay of old messages moves, and a service with nothing to
   do does not wait.

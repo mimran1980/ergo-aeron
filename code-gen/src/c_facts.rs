@@ -200,9 +200,9 @@ const LOCAL_SOCKADDRS: &str = "C writes each address and a NUL into an iovec's `
 // The Archive keeps the subscription after `startRecordingSession` refuses an image. Without auto stop,
 // it also does so in `extendRecordingSession` and after a write error, in `closeRecordingSession`
 // (ArchiveConductor.java). Nothing polls the image then, so the driver holds the publisher
-const RECORDING_REQUEST: &str = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then: [`Self::do_work`] returns that refusal, or the context's error handler gets it if you set one. So call `do_work` and [`Self::poll_for_recording`] on each pass of your loop, before any other request.
+const RECORDING_REQUEST: &str = "`Ok` means that the Archive took the request. It starts to record when it sees the publication, and can still refuse at that point. [`Self::do_work`] then returns the reason, or the context's error handler gets it if you set one. So call `do_work` and [`Self::poll_for_recording`] on each pass of your loop, before any other request.
 
-**After such a refusal, and when the recording fails later, call [`Self::try_stop_recording_subscription`]** with the ID that this call returned. Otherwise the Archive can stay subscribed to the stream and never read it. The publisher then gets back pressure and stands still.";
+**After such a refusal, and when the recording fails later, call [`Self::try_stop_recording_subscription`]** with the ID that this call returned. Otherwise the Archive can stay a subscriber that never reads, and the publisher gets back pressure.";
 
 const REPLAY_CHANNEL: &str = "Keep the context open throughout the borrow, including inside the closure.
 
@@ -286,7 +286,7 @@ The Archive refuses a publication that went on in the meantime. Record that one 
 
 @param subscription_id_p out param set to the ID of this request, for [`Self::stop_recording_subscription`]
 @param recording_id the recording to continue, from [`Self::find_recording`]
-@param recording_channel the channel of the publication
+@param recording_channel the channel of the publication, with its `session-id`. Without that, the Archive also tries the other publishers of the stream and refuses them, which ends this recording (`Enabled`) or stops those publishers (`Disabled`)
 @param recording_stream_id the stream ID of the publication
 @param source_location `Local` for a publication on the Archive's own driver, else `Remote`
 @param auto_stop use `Enabled`: the Archive then also ends this request when it refuses the publication",
