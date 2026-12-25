@@ -38,8 +38,11 @@ You need these words to start:
 - The **media driver** moves the messages. Each host runs one, as its own program or inside yours.
 - The **Archive** is an optional server that records streams to disk and replays them.
 
-**ergo-aeron is an independent fork of [rusteron](https://github.com/gsrxyz/rusteron)**, by its [original
-author](#history). Most method names and signatures are the same.
+**ergo-aeron is an independent fork of [rusteron](https://github.com/gsrxyz/rusteron), by its main developer.** I started
+rusteron as a personal project and stayed its main developer while I worked at GSR. I now continue that work here,
+independently of GSR ([history](#history)).
+
+Most method names and signatures are the same.
 If rusteron works for you and building with CMake and Java is no trouble, you can stay on it.
 [Compare the two](https://mimran1980.github.io/ergo-aeron/docs/migrating_from_rusteron.html#should-you-move).
 
