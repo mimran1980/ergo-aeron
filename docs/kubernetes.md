@@ -46,15 +46,10 @@ It runs without root and meets the `restricted` Pod Security Standard. Put your 
   that you trust.
 - **Statistics.** `kubectl exec my-app -c aeronmd -- aeron-stat` prints the driver's counters, errors and losses.
 
-This makes the flag that SIGTERM clears:
-
-```rust,ignore
-{{#include ../ergo-aeron/tests/book_snippets.rs:stop_on_sigterm}}
-```
-
-Check it in your message loop, also while the program [connects again](failure-recovery.md). If
-the driver is down, creating a client blocks for the driver timeout, 10 seconds by default, and delays the stop. So first
-check that `Aeron::is_driver_active` returns `true`, as the `failure_recovery` example does.
+To stop on SIGTERM, use [the flag that the signal turns off](client-guide.md#closing). Check it in your message loop, also
+while the program [connects again](failure-recovery.md). If the driver is down, creating a client blocks for the driver
+timeout, 10 seconds by default, and delays the stop. So first check that `Aeron::is_driver_active` returns `true`, as the
+`failure_recovery` example does.
 
 If you use only `aeron:ipc`, the sender and receiver have nothing to do. Set `AERON_THREADING_MODE=SHARED`, leave out the
 `AFFINITY` and `IDLE_STRATEGY` settings, and give the driver `cpu: "1"`.

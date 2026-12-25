@@ -29,7 +29,9 @@ cargo install ergo-aeron-driver
 aeronmd
 ```
 
-Then run a client in another. This is the start of the [`ipc_hello` example](../ergo-aeron/examples/ipc_hello.rs).
+It prints nothing. To see that it runs, run `aeron-stat` in another terminal.
+
+Then run a client there. This is the start of the [`ipc_hello` example](../ergo-aeron/examples/ipc_hello.rs).
 The two functions that it calls are below.
 
 ```rust,ignore
@@ -81,8 +83,8 @@ the Archive may not have written it. If an order still does not go out at your d
 - The limit is `publication.max_message_length()?`. It is an eighth of a term, and never more than 16 MiB. A log has three
   equal parts, and each is a [term](media_driver_configuration_and_backpressure_guide.md#choose-the-buffers).
 
-Compare the length with the limit before your retry loop. Aeron checks for back pressure first, so it can
-answer `BackPressured` to a message that is too long and will never fit.
+Compare the length with the limit before your retry loop. Aeron looks at the length last, so it can answer
+`NotConnected` or `BackPressured` to a message that is too long and will never fit.
 
 ### Other ways to send
 
@@ -226,7 +228,10 @@ starts with the long sleep of the last one.
 With port 0, the system chooses a free port, and `subscription.local_addresses()?` returns it.
 
 Write a fixed channel as `c"aeron:ipc"` and a computed one as `cformat!("aeron:udp?endpoint={host}:40123")`.
-For more settings, use the [channel builder](client-guide.md#building-channel-uris).
+
+**Aeron ignores a setting that it does not know, and tells nobody.** `aeron:ipc?term-lenght=64k` works, with the default
+term length. So for more settings use the [channel builder](client-guide.md#building-channel-uris), which has a method for
+each.
 
 ## Examples
 

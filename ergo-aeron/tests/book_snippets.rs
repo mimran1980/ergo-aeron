@@ -303,7 +303,7 @@ fn run(
 // ANCHOR_END: pin_threads
 
 // ANCHOR: stop_on_sigterm
-/// A flag that turns false on SIGTERM. Check it in every loop.
+/// A flag that turns false on Ctrl-C and SIGTERM. Check it in every loop.
 fn running_until_sigterm() -> Result<Arc<AtomicBool>, ctrlc::Error> {
     let running = Arc::new(AtomicBool::new(true));
     let on_signal = Arc::clone(&running);
