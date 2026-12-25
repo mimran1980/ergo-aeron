@@ -1217,6 +1217,23 @@ impl<S: ResourceStorage<aeron_header_t>> AeronHeader<S> {
     pub fn term_offset(&self) -> i32 {
         self.frame_values().term_offset
     }
+
+    /// Flags of this fragment. [`bindings::AERON_DATA_HEADER_BEGIN_FLAG`] marks the first fragment of a
+    /// message, and [`bindings::AERON_DATA_HEADER_END_FLAG`] the last. A message in one fragment, or from
+    /// an assembler, has both.
+    #[inline]
+    pub fn flags(&self) -> u8 {
+        self.frame_values().frame_header.flags
+    }
+
+    /// Where this fragment starts in the stream. [`Self::position`] is where it ends. From an
+    /// assembler, both are of the whole message.
+    ///
+    /// Store this position to read the message again, for example with a replay that starts here.
+    #[inline]
+    pub fn start_position(&self) -> i64 {
+        self.position() - i64::from(self.next_term_offset() - self.term_offset())
+    }
 }
 
 impl AeronCncMetadata {

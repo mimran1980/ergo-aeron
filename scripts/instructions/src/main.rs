@@ -86,6 +86,24 @@ unsafe extern "C-unwind" fn c_position(sum: *mut c_void, _: *const u8, length: u
     unsafe { *sum.cast::<u64>() += length as u64 + u64::from(aeron_header_position(header) < 0) };
 }
 
+/// The whole message is one fragment, so its header has both flags
+const ONLY: u8 = AERON_DATA_HEADER_UNFRAGMENTED;
+unsafe extern "C-unwind" fn c_flags(sum: *mut c_void, _: *const u8, length: usize, header: *mut aeron_header_t) {
+    let mut values = std::mem::MaybeUninit::<aeron_header_values_t>::uninit();
+    unsafe {
+        aeron_header_values(header, values.as_mut_ptr());
+        *sum.cast::<u64>() += length as u64 + u64::from(values.assume_init_ref().frame.flags != ONLY);
+    }
+}
+unsafe extern "C-unwind" fn c_start(sum: *mut c_void, _: *const u8, length: usize, header: *mut aeron_header_t) {
+    let mut values = std::mem::MaybeUninit::<aeron_header_values_t>::uninit();
+    unsafe {
+        aeron_header_values(header, values.as_mut_ptr());
+        let taken = aeron_header_next_term_offset(header) - values.assume_init_ref().frame.term_offset;
+        *sum.cast::<u64>() += length as u64 + u64::from(aeron_header_position(header) - i64::from(taken) < 0);
+    }
+}
+
 /// Writes the two loops of each row as functions of their own, so that neither shares code
 macro_rules! rows {
     ($($name:literal, $messages:literal => $expect:expr, +$allowance:literal $reason:expr,
@@ -210,6 +228,12 @@ fn rows() -> Vec<Row> {
         "poll, 10 messages and header positions", 10 => 10 * MESSAGE, +1 CAPTURE, |r, sum|
             c { c_poll!(sum, r.subscription, c_position, &raw mut sum, 10); }
             rust { add!(sum, r.subscription.poll_fragments(|m, h| sum += m.len() as u64 + u64::from(h.position() < 0), 10), count => count as u64); }
+        "poll, 10 messages and header flags", 10 => 10 * MESSAGE, +1 CAPTURE, |r, sum|
+            c { c_poll!(sum, r.subscription, c_flags, &raw mut sum, 10); }
+            rust { add!(sum, r.subscription.poll_fragments(|m, h| sum += m.len() as u64 + u64::from(h.flags() != ONLY), 10), count => count as u64); }
+        "poll, 10 messages and start positions", 10 => 10 * MESSAGE, +1 CAPTURE, |r, sum|
+            c { c_poll!(sum, r.subscription, c_start, &raw mut sum, 10); }
+            rust { add!(sum, r.subscription.poll_fragments(|m, h| sum += m.len() as u64 + u64::from(h.start_position() < 0), 10), count => count as u64); }
         "assembler, no message", 0 => 0, +3 PANIC, |r, sum|
             c { c_poll!(sum, r.subscription, transmute(aeron_fragment_assembler_handler as *const ()), r.c_assembler, 10); }
             rust { add!(sum, r.assembler.poll(&r.subscription, 10), count => count as u64); }

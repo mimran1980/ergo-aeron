@@ -197,8 +197,10 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_drive
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
+| — | — | `flags(&self) -> u8` | safe | Reads them in place. |
 | `reserved_value(&self) -> Option<i64>` | safe | `reserved_value(&self) -> i64` | safe |  |
 | `session_id(&self) -> Option<i32>` | safe | `session_id(&self) -> i32` | safe |  |
+| — | — | `start_position(&self) -> i64` | safe | Where the message starts. |
 | `stream_id(&self) -> Option<i32>` | safe | `stream_id(&self) -> i32` | safe |  |
 | `term_id(&self) -> Option<i32>` | safe | `term_id(&self) -> i32` | safe |  |
 | `term_offset(&self) -> Option<i32>` | safe | `term_offset(&self) -> i32` | safe |  |

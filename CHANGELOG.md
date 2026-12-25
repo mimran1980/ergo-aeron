@@ -4,6 +4,9 @@
 
 ### Added
 
+- **`header.start_position()`** is where a message starts. `position()` is where it ends.
+  - From an assembler, both are of the whole message.
+- **`header.flags()`** reads the flags in place, without the copy that `get_values()` makes.
 - **`AeronCError::driver_code()`** says why the media driver refused a request.
   - For example `UnknownHost` or `StorageSpace`.
 

@@ -155,6 +155,73 @@ fn the_image_position_follows_each_controlled_action() {
     assert!(scripted_poll(&[]).is_empty());
 }
 
+/// Single and fragmented messages over the ends of several terms, read as fragments and through an
+/// assembler. `get_values` is C's own copy of the header
+#[test]
+fn a_header_says_where_its_message_starts_and_which_fragment_it_is() {
+    use bindings::{AERON_DATA_HEADER_BEGIN_FLAG as BEGIN, AERON_DATA_HEADER_END_FLAG as END};
+    const TERM: i64 = 64 * 1024;
+
+    let driver = driver();
+    let client = client_for(&driver);
+    let add = |stream| client.add_subscription(c"aeron:ipc", stream, TIMEOUT).unwrap();
+    let (fragments, whole) = (add(9118), add(9118));
+    let publication = client
+        .add_publication(c"aeron:ipc?term-length=64k", 9118, TIMEOUT)
+        .unwrap();
+    eventually("both subscriptions to connect", || {
+        (fragments.is_connected() && whole.is_connected()).then_some(())
+    });
+
+    let mut assembler = AeronFragmentClosureAssembler::new().unwrap();
+    let (mut first_bytes, mut previous_end) = (Vec::new(), 0);
+    while previous_end < 3 * TERM {
+        let payload = vec![7; if first_bytes.len() % 2 == 0 { 24 } else { 5_000 }];
+        let end = publish(&publication, &payload);
+        let mut seen = Vec::new();
+        eventually("every fragment", || {
+            let handler = |_: &[u8], header: &AeronHeader| {
+                let values = header.get_values().unwrap();
+                let (frame, shift) = (values.frame(), values.position_bits_to_shift());
+                let start =
+                    logbuffer::compute_position(frame.term_id(), frame.term_offset(), shift, values.initial_term_id());
+                assert_eq!((header.start_position(), header.flags()), (start, frame.flags()));
+                seen.push((start, header.position(), header.flags()));
+            };
+            fragments.poll_fragments(handler, 10).unwrap();
+            seen.last().is_some_and(|last| last.1 == end).then_some(())
+        });
+        let mut message = None;
+        eventually("the whole message", || {
+            let handler = |data: &[u8], header: &AeronHeader| {
+                assert_eq!(data, payload);
+                message = Some((header.start_position(), header.position(), header.flags()));
+            };
+            assembler.poll(&whole, handler, 10).unwrap();
+            message
+        });
+
+        let start = seen[0].0;
+        assert_eq!(message, Some((start, end, BEGIN | END)));
+        let flags: Vec<u8> = seen.iter().map(|fragment| fragment.2).collect();
+        match flags[..] {
+            [only] => assert_eq!((payload.len(), only), (24, BEGIN | END)),
+            [first, ref middle @ .., last] => {
+                assert_eq!((payload.len(), first, last), (5_000, BEGIN, END));
+                assert!(middle.iter().all(|flags| *flags == 0), "{flags:?}");
+            }
+            [] => unreachable!(),
+        }
+        assert!(seen.windows(2).all(|pair| pair[0].1 == pair[1].0), "{seen:?}");
+        // Only the padding at the end of a term can lie between two messages
+        assert!(start == previous_end || start % TERM == 0, "{previous_end} {start}");
+        first_bytes.push(start);
+        previous_end = end;
+    }
+    let after_a_term = first_bytes.iter().filter(|start| *start % TERM == 0).count();
+    assert_eq!(after_a_term, 4, "the first message, and one after the end of each term");
+}
+
 #[test]
 fn an_offer_with_nobody_listening_is_retryable() {
     let driver = driver();
