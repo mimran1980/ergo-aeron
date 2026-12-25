@@ -670,7 +670,16 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
     ("aeron_subscription_block_poll", &[NeverFails, Unwinds]),
     ("aeron_subscription_channel_status", &[ConductorSafe]),
     ("aeron_subscription_constants", &[ConductorSafe]),
-    ("aeron_subscription_controlled_poll", &[NeverFails, Unwinds]),
+    (
+        "aeron_subscription_controlled_poll",
+        &[
+            NeverFails,
+            Unwinds,
+            Undocumented(
+                "`ABORT` and `BREAK` stop one image, which is the stream of one publisher. The same poll goes on with the next image, so return `ABORT` there too if you want to stop.",
+            ),
+        ],
+    ),
     ("aeron_subscription_image_count", &[NeverFails]),
     // Only increments the image's atomic reference count
     (
