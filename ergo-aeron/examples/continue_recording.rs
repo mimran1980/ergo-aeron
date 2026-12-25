@@ -12,6 +12,7 @@
 use ergo_aeron::testing::{EmbeddedArchiveMediaDriverProcess, find_unused_udp_ports};
 use ergo_aeron::*;
 use std::error::Error;
+use std::ffi::CStr;
 use std::time::{Duration, Instant};
 
 const STREAM_ID: i32 = 4201;
@@ -30,14 +31,14 @@ fn continue_recording(
         .ok_or("the Archive has no such recording")?;
     let end = old.stop_position.ok_or("the Archive still records")?;
 
-    // 2. Make a channel that starts there
-    let settings: AeronUriStringBuilder = old.channel.parse()?;
+    // 2. Make a channel that starts there. `old.channel` lacks some settings, such as `ssc`
+    let settings: AeronUriStringBuilder = old.original_channel.parse()?;
     settings.session_id(SessionId::Id(old.session_id))?;
     settings.set_initial_position(end, old.initial_term_id, old.term_buffer_length)?;
     settings.mtu_length(old.mtu_length)?;
     let channel = settings.build()?;
 
-    // 3. Add the publication. The driver refuses it while the old one is still there, for a second or two
+    // 3. Add the publication. The driver refuses it until the old one has gone, usually for a second or two
     let start = Instant::now();
     let mut idle = BackoffIdleStrategy::new();
     let publication = loop {
@@ -48,9 +49,9 @@ fn continue_recording(
         }
     };
 
-    // 4. Ask the Archive to record it. Send nothing until it does
+    // 4. Ask the Archive to record this session only. Send nothing until it does
     let (local, auto_stop) = (SourceLocation::Local, AutoStop::Enabled);
-    archive.extend_recording(recording_id, &channel, old.stream_id, local, auto_stop)?;
+    let request = archive.extend_recording(recording_id, &channel, old.stream_id, local, auto_stop)?;
     let start = Instant::now();
     loop {
         // Returns the reason if the Archive refuses
@@ -59,6 +60,7 @@ fn continue_recording(
             return Ok((publication, recording));
         }
         if start.elapsed() > TIMEOUT {
+            archive.try_stop_recording_subscription(request)?; // blocks: this function gives up here
             return Err("the Archive does not record the stream".into());
         }
         idle.idle(work);
@@ -99,10 +101,10 @@ fn send(
 }
 
 /// Returns the ID of the one recording that has both messages.
-pub fn run(client: &Aeron, archive: &AeronArchive) -> Result<i64, Box<dyn Error>> {
+pub fn run(client: &Aeron, archive: &AeronArchive, channel: &CStr) -> Result<i64, Box<dyn Error>> {
     let (local, auto_stop) = (SourceLocation::Local, AutoStop::Enabled);
-    archive.start_recording(c"aeron:ipc", STREAM_ID, local, auto_stop)?;
-    let publication = client.add_exclusive_publication(c"aeron:ipc", STREAM_ID, TIMEOUT)?;
+    archive.start_recording(channel, STREAM_ID, local, auto_stop)?;
+    let publication = client.add_exclusive_publication(channel, STREAM_ID, TIMEOUT)?;
     let recording = wait_for(|| {
         archive.do_work()?;
         Ok(archive.poll_for_recording(STREAM_ID, publication.session_id())?)
@@ -129,7 +131,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &format!("aeron:udp?endpoint=localhost:{events_port}"),
     )?;
     let (archive, client) = process.archive_connect()?;
-    let recording_id = run(&client, &archive)?;
+    let recording_id = run(&client, &archive, c"aeron:ipc")?;
     println!("recording {recording_id} has both messages");
     Ok(())
 }

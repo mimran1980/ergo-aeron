@@ -489,21 +489,27 @@ mod continue_recording;
 fn a_stopped_recording_goes_on_with_a_new_publication() {
     let running = start_archive();
     let (archive, aeron) = (&running.archive, &running.aeron);
-    let recording_id = continue_recording::run(aeron, archive).unwrap();
+    // Over UDP nobody but the Archive listens, so the new publication needs `ssc=true` as the old one did
+    let [port] = find_unused_udp_ports(17750).unwrap();
+    let udp = cformat!("aeron:udp?endpoint=localhost:{port}|ssc=true");
+    for channel in [c"aeron:ipc", &udp] {
+        let recording_id =
+            continue_recording::run(aeron, archive, channel).unwrap_or_else(|error| panic!("{channel:?}: {error}"));
 
-    let messages = archive
-        .start_replay(recording_id, c"aeron:ipc", 7460, &replay_from(0))
-        .unwrap();
-    let channel = cformat!("aeron:ipc?session-id={}", messages.image_session_id());
-    let subscription = aeron.add_subscription(&channel, 7460, TIMEOUT).unwrap();
-    let mut seen = Vec::new();
-    eventually("both messages", || {
-        subscription
-            .poll_fragments(|message, _| seen.push(message.to_vec()), 10)
+        let messages = archive
+            .start_replay(recording_id, c"aeron:ipc", 7460, &replay_from(0))
             .unwrap();
-        (seen.len() >= 2).then_some(())
-    });
-    assert_eq!(seen, [&b"before"[..], b"after"]);
+        let replay = cformat!("aeron:ipc?session-id={}", messages.image_session_id());
+        let subscription = aeron.add_subscription(&replay, 7460, TIMEOUT).unwrap();
+        let mut seen = Vec::new();
+        eventually("both messages", || {
+            subscription
+                .poll_fragments(|message, _| seen.push(message.to_vec()), 10)
+                .unwrap();
+            (seen.len() >= 2).then_some(())
+        });
+        assert_eq!(seen, [&b"before"[..], b"after"], "{channel:?}");
+    }
 }
 
 /// Sends two terms of messages while `reader` takes them. `false` when the publisher stands still
