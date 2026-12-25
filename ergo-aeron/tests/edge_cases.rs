@@ -642,7 +642,6 @@ fn resources_report_closed_once_the_driver_is_lost() -> Result<(), AeronCError> 
     let default_client = Aeron::connect_dir(driver.dir())?;
     assert!(default_client.last_error().is_none());
     let context = context_for(&driver);
-    context.set_driver_timeout_ms(1_000).unwrap();
     // The conductor reports the driver timeout here instead of printing it. The poll loop
     // reads the count with one atomic load, so it never waits on the handler's mutex
     let errors = Arc::new(AtomicUsize::new(0));
