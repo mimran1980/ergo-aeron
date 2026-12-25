@@ -3353,9 +3353,7 @@ impl<S: ResourceStorage<aeron_subscription_t>> AeronSubscription<S> {
 /// Synchronous diagnostic logger. Keep logging off the conductor by reading
 /// [`Aeron::last_error`] and logging from the application thread instead.
 ///
-/// Not to be confused with the generated [`AeronErrorHandlerLogger`], which is the
-/// codegen's generic callback tracer (info level, verbose per-call format, useful
-/// only behind `--features log-c-bindings`-style debugging).
+/// Writes to the `log` crate at `error` level, as [`AeronErrorHandlerLogger`] does, in a shorter form.
 pub struct AeronErrorLogger;
 impl AeronErrorHandlerCallback for AeronErrorLogger {
     #[cold]

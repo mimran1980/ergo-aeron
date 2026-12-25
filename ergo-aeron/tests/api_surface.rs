@@ -469,6 +469,29 @@ mod prelude_only {
     }
 }
 
+/// With a handler, nothing else tells a program of a late error. Most programs do not log below `warn`
+#[test]
+fn a_logged_error_shows_at_the_error_level() {
+    struct Seen(std::sync::Mutex<Vec<String>>);
+    impl log::Log for Seen {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            self.0.lock().unwrap().push(record.args().to_string());
+        }
+        fn flush(&self) {}
+    }
+    static SEEN: Seen = Seen(std::sync::Mutex::new(Vec::new()));
+    log::set_logger(&SEEN).unwrap();
+    log::set_max_level(log::LevelFilter::Error);
+
+    AeronErrorHandlerLogger.handle_aeron_error_handler(-209, "cannot extend recording 7");
+    let seen = SEEN.0.lock().unwrap();
+    let shown = |line: &String| line.contains("-209") && line.contains("cannot extend recording 7");
+    assert!(seen.iter().any(shown), "{seen:?}");
+}
+
 #[test]
 fn resolved_channel_grows_past_its_first_buffer() {
     let driver = driver();

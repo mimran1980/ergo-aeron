@@ -12,7 +12,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     context.set_aeron(&client)?;
     context.set_control_request_channel(c"aeron:udp?endpoint=localhost:8010")?;
     context.set_control_response_channel(c"aeron:udp?endpoint=localhost:0")?;
-    context.set_error_handler(Some(AeronErrorHandlerLogger))?;
     // Blocks until the Archive answers. That is fine at start-up, before your loop
     let archive = context.connect(Duration::from_secs(5))?;
 

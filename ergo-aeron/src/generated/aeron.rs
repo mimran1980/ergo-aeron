@@ -23239,6 +23239,8 @@ impl<S: ResourceStorage<aeron_uri_string_builder_t>> AeronUriStringBuilder<S> {
         )))
     }
     #[inline]
+    #[doc = ""]
+    #[doc = "Make a publication on this channel start at `position` instead of 0. To continue a stopped recording, take all three from its `RecordingDescriptor`: `stop_position`, `initial_term_id` and `term_buffer_length`. See `AeronArchive::extend_recording`."]
     pub fn set_initial_position(
         &self,
         position: i64,
@@ -25464,10 +25466,11 @@ pub trait AeronErrorHandlerCallback {
     }
     fn handle_aeron_error_handler(&mut self, errcode: ::std::os::raw::c_int, message: &str) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `error` level. If your program installs no logger, nothing shows."]
 pub struct AeronErrorHandlerLogger;
 impl AeronErrorHandlerCallback for AeronErrorHandlerLogger {
     fn handle_aeron_error_handler(&mut self, errcode: ::std::os::raw::c_int, message: &str) {
-        log::info!(
+        log::error!(
             "{}({}\n)",
             stringify!(handle_aeron_error_handler),
             [
@@ -25553,6 +25556,7 @@ pub trait AeronPublicationErrorFrameHandlerCallback {
         error_frame: &AeronPublicationErrorValues<Borrowed<aeron_publication_error_values_t>>,
     ) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronPublicationErrorFrameHandlerLogger;
 impl AeronPublicationErrorFrameHandlerCallback for AeronPublicationErrorFrameHandlerLogger {
     fn handle_aeron_publication_error_frame_handler(
@@ -25652,6 +25656,7 @@ unsafe extern "C" fn aeron_publication_error_frame_handler_t_callback<
 pub trait AeronNotificationCallback {
     fn handle_aeron_notification(&mut self) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronNotificationLogger;
 impl AeronNotificationCallback for AeronNotificationLogger {
     fn handle_aeron_notification(&mut self) {
@@ -25731,6 +25736,7 @@ pub trait AeronNewPublicationCallback {
         correlation_id: i64,
     ) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronNewPublicationLogger;
 impl AeronNewPublicationCallback for AeronNewPublicationLogger {
     fn handle_aeron_on_new_publication(&mut self, channel: &str, stream_id: i32, session_id: i32, correlation_id: i64) {
@@ -25861,6 +25867,7 @@ unsafe extern "C" fn aeron_on_new_publication_t_callback<F: AeronNewPublicationC
 pub trait AeronNewSubscriptionCallback {
     fn handle_aeron_on_new_subscription(&mut self, channel: &str, stream_id: i32, correlation_id: i64) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronNewSubscriptionLogger;
 impl AeronNewSubscriptionCallback for AeronNewSubscriptionLogger {
     fn handle_aeron_on_new_subscription(&mut self, channel: &str, stream_id: i32, correlation_id: i64) {
@@ -25968,6 +25975,7 @@ pub trait AeronAvailableImageCallback {
         image: &AeronImage<Lent<'_, aeron_image_t>>,
     ) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronAvailableImageLogger;
 impl AeronAvailableImageCallback for AeronAvailableImageLogger {
     fn handle_aeron_on_available_image(
@@ -26081,6 +26089,7 @@ pub trait AeronUnavailableImageCallback {
         image: &AeronImage<Lent<'_, aeron_image_t>>,
     ) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronUnavailableImageLogger;
 impl AeronUnavailableImageCallback for AeronUnavailableImageLogger {
     fn handle_aeron_on_unavailable_image(
@@ -26196,6 +26205,7 @@ pub trait AeronAvailableCounterCallback {
         counter_id: i32,
     ) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronAvailableCounterLogger;
 impl AeronAvailableCounterCallback for AeronAvailableCounterLogger {
     fn handle_aeron_on_available_counter(
@@ -26319,6 +26329,7 @@ pub trait AeronUnavailableCounterCallback {
         counter_id: i32,
     ) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronUnavailableCounterLogger;
 impl AeronUnavailableCounterCallback for AeronUnavailableCounterLogger {
     fn handle_aeron_on_unavailable_counter(
@@ -26434,6 +26445,7 @@ unsafe extern "C" fn aeron_on_unavailable_counter_t_callback<F: AeronUnavailable
 pub trait AeronCloseClientCallback {
     fn handle_aeron_on_close_client(&mut self) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronCloseClientLogger;
 impl AeronCloseClientCallback for AeronCloseClientLogger {
     fn handle_aeron_on_close_client(&mut self) {
@@ -26499,6 +26511,7 @@ unsafe extern "C" fn aeron_on_close_client_t_callback<F: AeronCloseClientCallbac
 pub trait AeronAgentStartFuncCallback {
     fn handle_aeron_agent_on_start_func(&mut self, role_name: &str) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronAgentStartFuncLogger;
 impl AeronAgentStartFuncCallback for AeronAgentStartFuncLogger {
     fn handle_aeron_agent_on_start_func(&mut self, role_name: &str) {
@@ -26588,6 +26601,7 @@ pub trait AeronCountersReaderForeachCounterFuncCallback {
         label: &str,
     ) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronCountersReaderForeachCounterFuncLogger;
 impl AeronCountersReaderForeachCounterFuncCallback for AeronCountersReaderForeachCounterFuncLogger {
     fn handle_aeron_counters_reader_foreach_counter_func(
@@ -26981,6 +26995,7 @@ pub trait AeronFragmentHandlerCallback {
     }
     fn handle_aeron_fragment_handler(&mut self, buffer: &[u8], header: &AeronHeader<Borrowed<aeron_header_t>>) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronFragmentHandlerLogger;
 impl AeronFragmentHandlerCallback for AeronFragmentHandlerLogger {
     fn handle_aeron_fragment_handler(&mut self, buffer: &[u8], header: &AeronHeader<Borrowed<aeron_header_t>>) {
@@ -27799,6 +27814,7 @@ pub trait AeronBlockHandlerCallback {
     const RESUMES_CAUGHT_PANIC: bool = false;
     fn handle_aeron_block_handler(&mut self, buffer: &[u8], session_id: i32, term_id: i32) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronBlockHandlerLogger;
 impl AeronBlockHandlerCallback for AeronBlockHandlerLogger {
     fn handle_aeron_block_handler(&mut self, buffer: &[u8], session_id: i32, term_id: i32) {
@@ -28199,6 +28215,7 @@ pub trait AeronErrorLogReaderFuncCallback {
         error: &str,
     ) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronErrorLogReaderFuncLogger;
 impl AeronErrorLogReaderFuncCallback for AeronErrorLogReaderFuncLogger {
     fn handle_aeron_error_log_reader_func(
@@ -28464,6 +28481,7 @@ pub trait AeronLossReporterReadEntryFuncCallback {
         source: &str,
     ) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronLossReporterReadEntryFuncLogger;
 impl AeronLossReporterReadEntryFuncCallback for AeronLossReporterReadEntryFuncLogger {
     fn handle_aeron_loss_reporter_read_entry_func(
@@ -28857,6 +28875,7 @@ unsafe extern "C" fn aeron_loss_reporter_read_entry_func_t_callback_for_once_clo
 pub trait AeronIdleStrategyFuncCallback {
     fn handle_aeron_idle_strategy_func(&mut self, work_count: ::std::os::raw::c_int) -> ();
 }
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronIdleStrategyFuncLogger;
 impl AeronIdleStrategyFuncCallback for AeronIdleStrategyFuncLogger {
     fn handle_aeron_idle_strategy_func(&mut self, work_count: ::std::os::raw::c_int) {
@@ -29111,6 +29130,7 @@ pub trait AeronStrToPtrHashMapForEachFuncCallback {
     fn handle_aeron_str_to_ptr_hash_map_for_each_func(&mut self, key: &str, value: *mut ::std::os::raw::c_void) -> ();
 }
 #[cfg(feature = "internals")]
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronStrToPtrHashMapForEachFuncLogger;
 #[cfg(feature = "internals")]
 impl AeronStrToPtrHashMapForEachFuncCallback for AeronStrToPtrHashMapForEachFuncLogger {
@@ -30040,7 +30060,7 @@ impl AeronArchiveContext<CResource<aeron_archive_context_t>> {
     #[inline]
     #[doc = "Specify the callback to which errors are dispatched while executing archive client commands."]
     #[doc = ""]
-    #[doc = "Do not send an Archive request from this callback: the program can hang."]
+    #[doc = "With a handler, [`AeronArchive::do_work`] no longer returns late errors, such as a refusal to record. Only the handler gets them, so print or store them there.\n\nDo not send an Archive request from this callback: the program can hang."]
     #[doc = ""]
     #[doc = "Replaces this context's handler after a successful registration. Existing connections keep the handler they copied when connecting. Do not call this from the handler it replaces, because that frees the running handler."]
     #[doc = "Dropping the handler does not unregister the callback."]
@@ -37160,7 +37180,7 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[doc = " \n - `source_location` the source location of the publication to be recorded"]
     #[doc = " \n - `auto_stop` should the recording be automatically stopped when complete"]
     #[doc = ""]
-    #[doc = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then: [`Self::do_work`] returns that refusal, or the context's error handler gets it if you set one. So call `do_work` and [`Self::poll_for_recording`] on each pass of your loop, before any other request."]
+    #[doc = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then: [`Self::do_work`] returns that refusal, or the context's error handler gets it if you set one. So call `do_work` and [`Self::poll_for_recording`] on each pass of your loop, before any other request.\n\n**After such a refusal, and when the recording fails later, call [`Self::try_stop_recording_subscription`]** with the ID that this call returned. Otherwise the Archive can stay subscribed to the stream and never read it. The publisher then gets back pressure and stands still."]
     pub fn start_recording(
         &self,
         recording_channel: &std::ffi::CStr,
@@ -38514,24 +38534,24 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
         }
     }
     #[inline]
-    #[doc = "Extend an existing, non-active recording for a channel and stream pairing."]
-    #[doc = " \n"]
-    #[doc = " The channel must be configured with the initial position from which it will be extended."]
-    #[doc = " This can be done with aeron_uri_string_builder_set_initial_position."]
-    #[doc = " The details required to initialize can be found by calling aeron_archive_list_recording."]
+    #[doc = "Continue a recording that has stopped."]
+    #[doc = ""]
+    #[doc = "It continues only with a publication that starts where the recording ends, and has its session ID, term length and MTU. Set these on the channel of that **publication**, the position with [`AeronUriStringBuilder::set_initial_position`]. The `continue_recording` example shows it."]
+    #[doc = ""]
+    #[doc = "The Archive refuses a publication that went on in the meantime. Record that one with [`Self::start_recording`], as a new recording."]
     #[doc = ""]
     #[doc = ""]
     #[doc = "Blocks the thread until the Archive answers. It gives up after the message timeout of the Archive context, 10 seconds by default. Call it before your loop starts, or on a thread that may wait. A loop can send a request through [`AeronArchive::proxy`] instead, which does not wait for the answer."]
     #[doc = ""]
-    #[doc = "\n \n \n# Return\nthe subscription id of the recording"]
-    #[doc = " \n # Parameters
-- `recording_id` the id of the existing recording"]
-    #[doc = " \n - `recording_channel` the channel of the publication to be recorded"]
-    #[doc = " \n - `recording_stream_id` the stream id of the publication to be recorded"]
-    #[doc = " \n - `source_location` the source location of the publication to be recorded"]
-    #[doc = " \n - `auto_stop` should the recording be automatically stopped when complete"]
+    #[doc = "\n\n \n# Return\nthe ID of this request, for [`Self::stop_recording_subscription`]"]
+    #[doc = "\n # Parameters
+- `recording_id` the recording to continue, from [`Self::find_recording`]"]
+    #[doc = "\n - `recording_channel` the channel of the publication"]
+    #[doc = "\n - `recording_stream_id` the stream ID of the publication"]
+    #[doc = "\n - `source_location` `Local` for a publication on the Archive's own driver, else `Remote`"]
+    #[doc = "\n - `auto_stop` use `Enabled`: the Archive then also ends this request when it refuses the publication"]
     #[doc = ""]
-    #[doc = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then: [`Self::do_work`] returns that refusal, or the context's error handler gets it if you set one. So call `do_work` and [`Self::poll_for_recording`] on each pass of your loop, before any other request."]
+    #[doc = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then: [`Self::do_work`] returns that refusal, or the context's error handler gets it if you set one. So call `do_work` and [`Self::poll_for_recording`] on each pass of your loop, before any other request.\n\n**After such a refusal, and when the recording fails later, call [`Self::try_stop_recording_subscription`]** with the ID that this call returned. Otherwise the Archive can stay subscribed to the stream and never read it. The publisher then gets back pressure and stands still."]
     pub fn extend_recording(
         &self,
         recording_id: i64,
@@ -39581,6 +39601,7 @@ pub trait AeronArchiveCredentialsFreeFuncCallback {
     ) -> ();
 }
 #[cfg(feature = "archive")]
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronArchiveCredentialsFreeFuncLogger;
 #[cfg(feature = "archive")]
 impl AeronArchiveCredentialsFreeFuncCallback for AeronArchiveCredentialsFreeFuncLogger {
@@ -39689,6 +39710,7 @@ pub trait AeronArchiveDelegatingInvokerFuncCallback {
     fn handle_aeron_archive_delegating_invoker_func(&mut self) -> ();
 }
 #[cfg(feature = "archive")]
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronArchiveDelegatingInvokerFuncLogger;
 #[cfg(feature = "archive")]
 impl AeronArchiveDelegatingInvokerFuncCallback for AeronArchiveDelegatingInvokerFuncLogger {
@@ -39775,6 +39797,7 @@ pub trait AeronArchiveRecordingDescriptorConsumerFuncCallback {
     ) -> ();
 }
 #[cfg(feature = "archive")]
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronArchiveRecordingDescriptorConsumerFuncLogger;
 #[cfg(feature = "archive")]
 impl AeronArchiveRecordingDescriptorConsumerFuncCallback for AeronArchiveRecordingDescriptorConsumerFuncLogger {
@@ -39975,6 +39998,7 @@ pub trait AeronArchiveRecordingSubscriptionDescriptorConsumerFuncCallback {
     ) -> ();
 }
 #[cfg(feature = "archive")]
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronArchiveRecordingSubscriptionDescriptorConsumerFuncLogger;
 #[cfg(feature = "archive")]
 impl AeronArchiveRecordingSubscriptionDescriptorConsumerFuncCallback
@@ -40202,6 +40226,7 @@ pub trait AeronArchiveRecordingSignalConsumerFuncCallback {
     ) -> ();
 }
 #[cfg(feature = "archive")]
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronArchiveRecordingSignalConsumerFuncLogger;
 #[cfg(feature = "archive")]
 impl AeronArchiveRecordingSignalConsumerFuncCallback for AeronArchiveRecordingSignalConsumerFuncLogger {
@@ -55826,6 +55851,7 @@ pub trait AeronDriverTerminationHookFuncCallback {
     fn handle_aeron_driver_termination_hook_func(&mut self) -> ();
 }
 #[cfg(feature = "media-driver")]
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronDriverTerminationHookFuncLogger;
 #[cfg(feature = "media-driver")]
 impl AeronDriverTerminationHookFuncCallback for AeronDriverTerminationHookFuncLogger {
@@ -55910,6 +55936,7 @@ pub trait AeronCountersReaderForeachMetadataFuncCallback {
     ) -> ();
 }
 #[cfg(feature = "media-driver")]
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronCountersReaderForeachMetadataFuncLogger;
 #[cfg(feature = "media-driver")]
 impl AeronCountersReaderForeachMetadataFuncCallback for AeronCountersReaderForeachMetadataFuncLogger {
@@ -56171,6 +56198,7 @@ pub trait AeronDutyCycleTrackerUpdateFuncCallback {
     fn handle_aeron_duty_cycle_tracker_update_func(&mut self, now_ns: i64) -> ();
 }
 #[cfg(feature = "media-driver")]
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronDutyCycleTrackerUpdateFuncLogger;
 #[cfg(feature = "media-driver")]
 impl AeronDutyCycleTrackerUpdateFuncCallback for AeronDutyCycleTrackerUpdateFuncLogger {
@@ -56257,6 +56285,7 @@ pub trait AeronDutyCycleTrackerMeasureAndUpdateFuncCallback {
     fn handle_aeron_duty_cycle_tracker_measure_and_update_func(&mut self, now_ns: i64) -> ();
 }
 #[cfg(feature = "media-driver")]
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronDutyCycleTrackerMeasureAndUpdateFuncLogger;
 #[cfg(feature = "media-driver")]
 impl AeronDutyCycleTrackerMeasureAndUpdateFuncCallback for AeronDutyCycleTrackerMeasureAndUpdateFuncLogger {
@@ -56463,6 +56492,7 @@ pub trait AeronPortManagerFreeManagedPortFuncCallback {
     ) -> ();
 }
 #[cfg(feature = "media-driver")]
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronPortManagerFreeManagedPortFuncLogger;
 #[cfg(feature = "media-driver")]
 impl AeronPortManagerFreeManagedPortFuncCallback for AeronPortManagerFreeManagedPortFuncLogger {
@@ -56569,6 +56599,7 @@ pub trait AeronSendChannelLossSupplierFuncCallback {
 }
 #[cfg(feature = "media-driver")]
 #[cfg(feature = "internals")]
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronSendChannelLossSupplierFuncLogger;
 #[cfg(feature = "media-driver")]
 #[cfg(feature = "internals")]
@@ -56663,6 +56694,7 @@ pub trait AeronReceiveChannelLossSupplierFuncCallback {
     ) -> ();
 }
 #[cfg(feature = "media-driver")]
+#[doc = "Writes each call to the `log` crate, at `info` level. If your program installs no logger, nothing shows."]
 pub struct AeronReceiveChannelLossSupplierFuncLogger;
 #[cfg(feature = "media-driver")]
 impl AeronReceiveChannelLossSupplierFuncCallback for AeronReceiveChannelLossSupplierFuncLogger {
