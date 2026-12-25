@@ -403,6 +403,96 @@ fn malformed_channels_fail_before_the_timeout() {
     assert!(started.elapsed() < TIMEOUT / 2);
 }
 
+/// The driver closes an address when its last subscription has gone, and refuses a new one until its
+/// receiver thread has let go. That thread stands still here, so the address stays in that state.
+#[test]
+fn an_address_that_the_driver_still_closes_is_tried_again_until_the_timeout() -> Result<(), AeronCError> {
+    struct Held(Arc<AtomicBool>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let hold = Arc::new(AtomicBool::new(false));
+    let holds = Arc::new(AtomicBool::new(false));
+    let (asked, answer) = (Arc::clone(&hold), Arc::clone(&holds));
+    let receiver = move |_: i32| {
+        while asked.load(Ordering::Acquire) {
+            answer.store(true, Ordering::Release);
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+    };
+    let strategies = DriverIdleStrategies::default().with(IdleStrategyRole::Receiver, receiver);
+    let context = AeronDriverContext::with_idle_strategies(strategies)?;
+    context.set_threading_mode(AeronThreadingMode::Dedicated)?;
+    let driver = EmbeddedDriver::launch_with_context(context)?;
+    let client = client_for(&driver);
+    let port = ergo_aeron::testing::find_unused_udp_port(24300).unwrap();
+    let channel = format!("aeron:udp?endpoint=127.0.0.1:{port}").into_c_string();
+    let first = client.add_subscription(&channel, 9117, TIMEOUT)?;
+
+    hold.store(true, Ordering::Release);
+    let held = Held(hold);
+    eventually("the receiver thread to stand still", || {
+        holds.load(Ordering::Acquire).then_some(())
+    });
+    drop(first);
+    let pending = client.async_add_subscription(&channel, 9117)?;
+    let refused = eventually("the refusal", || pending.poll().err());
+    assert_eq!(
+        refused.driver_code(),
+        Some(AeronDriverErrorCode::ResourceTemporarilyUnavailable),
+        "{refused:?}"
+    );
+    assert!(refused.is_retryable() && !refused.is_unrecoverable(), "{refused:?}");
+
+    // A connection to an Archive adds a subscription for the answers, here on the same address
+    let archive = AeronArchiveContext::new()?;
+    archive.set_aeron(&client)?;
+    archive.set_control_request_channel(c"aeron:ipc")?;
+    archive.set_control_response_channel(&channel)?;
+    let timeout = Duration::from_millis(200);
+    let add = || client.add_subscription(&channel, 9117, timeout).err();
+    let connect = || archive.connect(timeout).err();
+    for call in [&add as &dyn Fn() -> Option<AeronCError>, &connect] {
+        let started = Instant::now();
+        let error = call().unwrap();
+        let waited = started.elapsed();
+        assert_eq!(error.kind(), AeronErrorType::TimedOut, "{error:?}");
+        // A loaded host can stall this thread for a second
+        assert!((timeout..TIMEOUT / 2).contains(&waited), "{waited:?}");
+    }
+
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+    });
+    client.add_subscription(&channel, 9117, TIMEOUT)?;
+    release.join().unwrap();
+    Ok(())
+}
+
+/// Only this answer of the driver is worth another try. An `errno` of the same number is another error.
+#[test]
+fn a_driver_code_is_one_that_the_driver_sent() {
+    use AeronDriverErrorCode::*;
+    let native = |code| AeronCError::from(AeronErrorType::Native(code));
+    let closing = native(-ResourceTemporarilyUnavailable.code());
+    assert_eq!(closing.driver_code(), Some(ResourceTemporarilyUnavailable));
+    assert!(closing.is_retryable());
+    for code in [InvalidChannel, UnknownHost, StorageSpace, GenericError] {
+        assert_eq!(native(-code.code()).driver_code(), Some(code));
+        assert!(!native(-code.code()).is_retryable(), "{code:?}");
+    }
+    let client_error = AeronErrorType::ClientErrorDriverBufferFull.code();
+    for code in [1, ResourceTemporarilyUnavailable.code(), 0, client_error, i32::MIN] {
+        assert_eq!(native(code).driver_code(), None, "{code}");
+        assert_eq!(native(code).is_retryable(), code == client_error, "{code}");
+    }
+    assert_eq!(AeronCError::from_code(-1).driver_code(), None);
+    assert_eq!(AeronCError::with_message(-1, "from Rust").driver_code(), None);
+}
+
 #[test]
 fn resources_report_closed_once_the_driver_is_lost() -> Result<(), AeronCError> {
     let driver = driver();

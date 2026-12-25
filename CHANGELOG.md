@@ -2,11 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- **`AeronCError::driver_code()`** says why the media driver refused a request.
+  - For example `UnknownHost` or `StorageSpace`.
+
 ### Fixed
 
 - **A refused media driver could delete the directory of the driver that still runs.**
   - It happened after `AeronDriver::new` failed with `set_dir_delete_on_shutdown(true)`.
   - A context now deletes only a directory that its own driver made.
+- **A stream could not be added just after the last one on its address had gone.**
+  - The driver needs some milliseconds to close an address, and refuses it until then.
+  - `add_subscription` and the other calls that wait now try again until their timeout.
+    So does `AeronArchiveContext::connect`.
+  - `is_retryable()` is now `true` for this error, so a loop that asks it needs a deadline.
 
 ## 0.1.2+aeron.1.54.4 - 2026-12-25
 

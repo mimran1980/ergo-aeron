@@ -52,6 +52,10 @@ To run the conductor's work on your own thread, see [invoker mode](thread-safety
 - `error.kind()` names the cause. Match on it. A missing driver is `ClientErrorDriverTimeout`.
 - `error.native_code()` is Aeron's number for the cause, or the operating system's. `error.message()` is Aeron's text.
   Both return an `Option`, because an error from a Rust check has no number.
+- `error.driver_code()` says why the media driver refused a request, such as `UnknownHost` or `StorageSpace`.
+- `error.is_retryable()` is true if the same call can work a moment later. Set a deadline for your retries. One case is a
+  new subscription on an address whose last one has just gone: the driver needs some milliseconds to close it.
+  `add_subscription` and the other calls that wait retry this for you. After an `async_` call, you do it.
 
 `offer` and `try_claim` return an [`AeronOfferError`](client.md#send). Archive requests return an
 [`AeronArchiveError`](archive-guide.md#errors).

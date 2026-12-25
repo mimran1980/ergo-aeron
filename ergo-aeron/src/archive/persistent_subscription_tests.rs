@@ -150,7 +150,7 @@ mod tests {
         archive_context_reconnect
             .set_recording_events_channel(&archive_context.get_recording_events_channel_owned().into_c_string())?;
 
-        let archive_reconnected = reconnect(&archive_context_reconnect)?;
+        let archive_reconnected = archive_context_reconnect.connect(valgrind_timeout(30))?;
         let mut found_recording = false;
         archive_reconnected.list_recordings_fn(0, i32::MAX, |desc| {
             found_recording |= desc.recording_id() == recording_id;

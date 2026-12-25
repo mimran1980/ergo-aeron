@@ -1354,11 +1354,8 @@ impl<'a> RegistrationWait<'a> {
                 Some(request) => poll(request),
             };
             match result {
-                Err(error) if matches!(error.kind(),
-                    AeronErrorType::ClientErrorBufferFull | AeronErrorType::ClientErrorDriverBufferFull) =>
-                {
-                    // A rejected command never reached the driver. A failed poll
-                    // consumed the request, so retry with a fresh registration.
+                // A failed poll consumed the request, so this sends a new one
+                Err(error) if error.is_retryable() => {
                     pending = None;
                     Ok(None)
                 }
@@ -3933,12 +3930,17 @@ mod aeron_custom_tests {
     }
 }
 
-// Native(_), the bare code -1 and Unknown(_) are intentionally neither retryable nor unrecoverable:
-// they could mean anything, so the caller must decide (treat as fatal if unsure).
+// Any other Native(_), the bare code -1 and Unknown(_) are intentionally neither retryable nor
+// unrecoverable: they could mean anything, so the caller must decide (treat as fatal if unsure).
 impl AeronErrorType {
-    /// Transient. Retry the operation (back off first): back-pressure, admin action, a full
-    /// client buffer, or a polling timeout.
+    /// Transient. Retry the operation until a deadline of yours, and back off first:
+    ///
+    /// - Back-pressure, an admin action, a full client buffer, or a polling timeout.
+    /// - [`AeronDriverErrorCode::ResourceTemporarilyUnavailable`]: the media driver is still closing
+    ///   the address that you ask for. That takes some milliseconds after its last user has gone. A
+    ///   call that sends a request and waits, such as [`Aeron::add_subscription`], retries it for you.
     pub fn is_retryable(&self) -> bool {
+        const STILL_CLOSING: i32 = -AERON_ERROR_CODE_RESOURCE_TEMPORARILY_UNAVAILABLE;
         matches!(
             self,
             Self::PublicationBackPressured
@@ -3946,12 +3948,13 @@ impl AeronErrorType {
                 | Self::ClientErrorBufferFull
                 | Self::ClientErrorDriverBufferFull
                 | Self::TimedOut
+                | Self::Native(STILL_CLOSING)
         )
     }
 
     /// Definitively terminal, so retrying will not help. The publication is closed / exhausted /
     /// errored, or the driver or client has timed out (effectively dead). Not exhaustive: an
-    /// ambiguous code (`Native` / `Unknown`) is neither retryable nor unrecoverable.
+    /// ambiguous code (most `Native` ones, and `Unknown`) is neither retryable nor unrecoverable.
     #[allow(deprecated)] // the bare code -6 is a failed publish too
     pub fn is_unrecoverable(&self) -> bool {
         matches!(
@@ -3979,6 +3982,32 @@ impl AeronCError {
     /// Not exhaustive: ambiguous codes are neither retryable nor unrecoverable.
     pub fn is_unrecoverable(&self) -> bool {
         self.kind().is_unrecoverable()
+    }
+
+    /// Why the media driver refused a request, such as [`AeronDriverErrorCode::UnknownHost`], or
+    /// `None` if the error is not one of the driver's.
+    ///
+    /// ```no_run
+    /// # use ergo_aeron::*;
+    /// # fn add(client: &Aeron, channel: &std::ffi::CStr) -> Result<AeronPublication, AeronCError> {
+    /// let added = client.add_publication(channel, 1001, std::time::Duration::from_secs(5));
+    /// if let Err(error) = &added
+    ///     && error.driver_code() == Some(AeronDriverErrorCode::StorageSpace)
+    /// {
+    ///     eprintln!("the driver's shared memory is full");
+    /// }
+    /// # added }
+    /// ```
+    ///
+    /// After an Archive request, `InvalidChannel` can also mean that the request was not sent. Aeron
+    /// has one number for both, so read [`Self::message`].
+    pub fn driver_code(&self) -> Option<AeronDriverErrorCode> {
+        // C's client negates the driver's code, which tells it from an `errno`
+        let code = self.native_code().filter(|code| *code < 0)?.checked_neg()?;
+        match AeronDriverErrorCode::from_code(code) {
+            AeronDriverErrorCode::Unknown(_) => None,
+            known => Some(known),
+        }
     }
 }
 
