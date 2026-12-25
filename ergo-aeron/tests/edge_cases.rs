@@ -82,6 +82,82 @@ fn counter_lookups_accept_the_last_id_and_reject_the_ones_either_side() {
     assert!(past_the_end.is_err());
 }
 
+/// C writes the label of a stream's counter from the same values as its key:
+/// `<name>: <registration ID> <session ID> <stream ID> <channel>`. So a type that is missing from the
+/// list, or is in it by mistake, shows here
+#[test]
+fn a_stream_counter_key_has_the_ids_that_the_counters_label_shows() {
+    use AeronCounterTypeId::*;
+
+    let driver = driver();
+    let client = client_for(&driver);
+    let [control, endpoint] = ergo_aeron::testing::find_unused_udp_ports(24400).unwrap();
+    // This flow control and this congestion control add counters of their own
+    let channel = format!("aeron:udp?control=127.0.0.1:{control}|control-mode=dynamic");
+    let publisher = format!("{channel}|fc=min").into_c_string();
+    let subscriber = format!("{channel}|endpoint=127.0.0.1:{endpoint}|cc=cubic").into_c_string();
+    let subscription = client.add_subscription(&subscriber, 9120, TIMEOUT).unwrap();
+    let publication = client.add_publication(&publisher, 9120, TIMEOUT).unwrap();
+    let (_ipc_publication, _ipc_subscription) = connected_pair(&client, 9121);
+    let _own = client.add_counter(9101, &[1; 32], "mine: 1 2 3 4", TIMEOUT).unwrap();
+    eventually("the UDP stream to connect", || {
+        (subscription.is_connected() && publication.is_connected()).then_some(())
+    });
+
+    let mut seen = Vec::new();
+    client
+        .counters_reader()
+        .foreach_typed_counter_fn(|_, _, counter_type, key, label| {
+            let ids = label.split_once(": ").map_or("", |(_, ids)| ids);
+            let mut words = ids.split(' ');
+            let shown = (|| {
+                Some(StreamCounterKey {
+                    registration_id: words.next()?.parse().ok()?,
+                    session_id: words.next()?.parse().ok()?,
+                    stream_id: words.next()?.parse().ok()?,
+                })
+            })();
+            let shown = shown.filter(|_| counter_type != Unknown(9101));
+            let from_key = StreamCounterKey::from_key(counter_type, key);
+            assert_eq!(from_key, shown, "{counter_type:?}: {label}");
+            if from_key.is_some() {
+                assert_eq!(
+                    StreamCounterKey::from_key(counter_type, &key[..15]),
+                    None,
+                    "a key that is cut off"
+                );
+                seen.push(counter_type);
+            }
+        });
+    for counter_type in [
+        PublisherLimit,
+        SenderPosition,
+        ReceiverHwm,
+        SubscriptionPosition,
+        ReceiverPosition,
+        SenderLimit,
+        PerImage,
+        PublisherPosition,
+        SenderBpe,
+        FcNumReceivers,
+        SenderNaksReceived,
+        ReceiverNaksSent,
+    ] {
+        assert!(seen.contains(&counter_type), "{counter_type:?} is missing: {seen:?}");
+    }
+
+    let own_limit = StreamCounterKey {
+        registration_id: publication.original_registration_id().unwrap(),
+        session_id: publication.session_id(),
+        stream_id: 9120,
+    };
+    let found = client.counters_reader().find_by_counter_type(PublisherLimit, |key| {
+        StreamCounterKey::from_key(PublisherLimit, key) == Some(own_limit)
+    });
+    let limit_id = publication.get_constants().unwrap().publication_limit_counter_id();
+    assert_eq!(found, Some(limit_id));
+}
+
 #[test]
 fn a_dropped_counter_gives_its_record_back_to_the_driver() {
     let driver = driver();

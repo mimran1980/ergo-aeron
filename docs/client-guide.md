@@ -454,6 +454,9 @@ The reader returns plain numbers for types and states. Convert them to names:
 {{#include ../ergo-aeron/tests/book_snippets.rs:inspect_counter}}
 ```
 
+A counter that Aeron keeps for a stream has the stream in its key. `StreamCounterKey::from_key(counter_type, key)` gives you
+the session ID, the stream ID and the registration ID. It returns `None` for any other counter.
+
 ### Counters of your own
 
 `client.add_counter(..)` adds a counter that lives as long as your handle. `client.add_static_counter(..)` adds

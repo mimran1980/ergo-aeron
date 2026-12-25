@@ -15,6 +15,8 @@
 - **`client.do_work()`** runs the conductor of a client in invoker mode.
   - With a conductor thread it only looks whether the client is open, so one loop serves both.
   - When the client has closed, its error says why.
+- **`StreamCounterKey::from_key(counter_type, key)`** reads which stream a counter belongs to.
+  - It gives the session ID, the stream ID and the registration ID.
 - **`AeronCError::driver_code()`** says why the media driver refused a request.
   - For example `UnknownHost` or `StorageSpace`.
 

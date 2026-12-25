@@ -238,6 +238,7 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_drive
 | `get_counter_label(&self, i32, usize) -> Result<String, AeronCError>` | safe | `get_counter_label(&self, i32, usize) -> Result<&str, AeronCError>` | unsafe | For a copy use get_counter_label_owned. |
 | — | — | `get_counter_label_owned(&self, i32, usize) -> Result<String, AeronCError>` | safe |  |
 | — | — | `local_addresses(&self, i32) -> Result<Vec<SocketAddr>, AeronCError>` | safe |  |
+| — | — | `StreamCounterKey::from_key(AeronCounterTypeId, &[u8]) -> Option<StreamCounterKey>` | safe | The session ID, stream ID and registration ID in a key. |
 | — | — | `with_counter_key(&self, i32, impl FnOnce(&[u8]) -> R) -> Result<R, AeronCError>` | safe |  |
 | — | — | `with_counter_key_str(&self, i32, impl FnOnce(&str) -> R) -> Result<R, AeronCError>` | safe |  |
 | — | — | `with_counter_label(&self, i32, usize, impl FnOnce(&str) -> R) -> Result<R, AeronCError>` | safe |  |
