@@ -69,7 +69,8 @@ latest one:
 
 - `client.check_open()` returns it once the client has closed. Call it when a poll returns 0 in a receive loop that
   runs for ever. [Send loops and loops with a time limit do not need it](client.md#when-to-call-check_open).
-- `client.last_error()` returns it even if the client is still open. It takes a lock, so keep it out of the poll loop.
+- `client.last_error()` returns it even if the client is still open. `client.error_count()` says how many there were, so a
+  loop can see new ones, and how many it missed. Both take a lock, so call them now and then, not on each poll.
 
 ```rust,ignore
 {{#include ../ergo-aeron/tests/book_snippets.rs:client_error}}

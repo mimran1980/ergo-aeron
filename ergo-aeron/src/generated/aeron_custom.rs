@@ -528,6 +528,11 @@ impl LatestError {
         self.generation.store(generation + 2, Release);
     }
 
+    fn count(&self) -> u64 {
+        // `record` adds one before it writes and one after
+        self.generation.load(std::sync::atomic::Ordering::Acquire) / 2
+    }
+
     fn read(&self) -> Option<AeronCError> {
         use std::sync::atomic::Ordering::Acquire;
         loop {
@@ -806,6 +811,32 @@ impl Aeron {
     /// this one.
     pub fn last_error(&self) -> Option<AeronCError> {
         self.inner.get_dependency::<ResourceRef<LatestError>>()?.read()
+    }
+
+    /// How many errors the conductor has reported, including those delivered to a custom handler.
+    ///
+    /// A loop that remembers the count sees new errors without a handler of its own:
+    ///
+    /// ```no_run
+    /// # use ergo_aeron::*;
+    /// fn report_errors(client: &Aeron, seen: &mut u64) {
+    ///     let count = client.error_count();
+    ///     if count != *seen {
+    ///         let latest = client.last_error().map(|error| error.to_string());
+    ///         eprintln!("{} new Aeron errors, the latest: {latest:?}", count - *seen);
+    ///         *seen = count;
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Only the latest text is kept, so the count also says how many you missed. Aeron reports some
+    /// faults twice, such as a driver that was killed, and both reports count.
+    ///
+    /// Cost: every call takes a mutex. Call it now and then, not on each pass of a busy loop.
+    pub fn error_count(&self) -> u64 {
+        self.inner
+            .get_dependency::<ResourceRef<LatestError>>()
+            .map_or(0, |latest| latest.count())
     }
 
     /// Check for client loss on an idle cycle. C marks the client closed just

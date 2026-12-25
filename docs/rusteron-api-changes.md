@@ -36,6 +36,7 @@ your code uses. Read the [migration guide](migrating_from_rusteron.md) first. It
 | `err_set(c_int, &CStr, &CStr, c_int, &CStr)` | unsafe | `err_set(c_int, &CStr, &CStr, c_int, &CStr)` | safe | Needs `internals`. Pass literal text. Percent signs are literal. |
 | `errcode() -> Result<i32, AeronCError>` | safe | `errcode() -> c_int` | safe |  |
 | `errmsg() -> &str` | unsafe | `errmsg_owned() -> String` | safe | Copies the message. Use with_errmsg for a closure. |
+| — | — | `error_count(&self) -> u64` | safe | How many errors the client has reported. |
 | `error_log_exists(&[u8]) -> bool` | safe | `error_log_exists(&[u8]) -> bool` | unsafe | Trusts the lengths in the buffer. Read a running driver's log with AeronCnc::error_log_read. |
 | `error_log_read(&[u8], &Handler<F, P>, i64) -> usize` | safe | `error_log_read(&[u8], &Handler<F, P>, i64) -> usize` | unsafe | Trusts the lengths in the buffer. Read a running driver's log with AeronCnc::error_log_read. |
 | `error_log_read_fn(&[u8], F, i64) -> usize` | safe | `error_log_read_fn(&[u8], F, i64) -> usize` | unsafe | Trusts the lengths in the buffer. Read a running driver's log with AeronCnc::error_log_read_fn. |

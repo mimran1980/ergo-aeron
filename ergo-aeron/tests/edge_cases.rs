@@ -740,7 +740,39 @@ fn a_late_invoker_client_names_its_own_timeout_and_not_the_drivers() -> Result<(
     assert_eq!(error.kind(), AeronErrorType::ClientErrorConductorServiceTimeout);
     let service_timeout = bindings::AERON_CLIENT_ERROR_CONDUCTOR_SERVICE_TIMEOUT;
     assert_eq!(*codes.lock().unwrap(), [0, service_timeout]);
+    assert_eq!(client.error_count(), 2);
     Ok(())
+}
+
+/// The client never starts, so this test is the only one that reports errors, as C's conductor does
+#[test]
+fn the_error_count_says_how_many_errors_came_since_the_last_look() {
+    let driver = driver();
+    let context = context_for(&driver);
+    let handled = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&handled);
+    let count = move |_: i32, _: &str| _ = counted.fetch_add(1, Ordering::Relaxed);
+    context.set_error_handler(Some(count)).unwrap();
+    let client = Aeron::new(&context).unwrap();
+    let report = |message: &std::ffi::CStr| {
+        let native = context.get_inner();
+        // SAFETY: the context is live, and its handler gets its own client data and a C string.
+        unsafe {
+            let handler = bindings::aeron_context_get_error_handler(native).unwrap();
+            let clientd = bindings::aeron_context_get_error_handler_clientd(native);
+            handler(clientd, bindings::AERON_ERROR_CODE_GENERIC_ERROR, message.as_ptr());
+        }
+    };
+    let latest = || client.last_error().and_then(|error| error.message().map(str::to_owned));
+
+    assert_eq!((client.error_count(), latest()), (0, None));
+    report(c"first");
+    assert_eq!((client.error_count(), latest().as_deref()), (1, Some("first")));
+    report(c"second");
+    report(c"third");
+    assert_eq!((client.error_count(), latest().as_deref()), (3, Some("third")));
+    assert_eq!(client.clone().error_count(), 3, "a look changes nothing");
+    assert_eq!(handled.load(Ordering::Relaxed), 3);
 }
 
 #[test]

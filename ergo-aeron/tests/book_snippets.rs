@@ -104,11 +104,16 @@ fn count_errors(ctx: &AeronContext) -> Result<Arc<AtomicUsize>, AeronCError> {
 
 #[allow(dead_code)]
 // ANCHOR: client_error
-fn report_failure(client: &Aeron) {
-    // Inspect the snapshot on the application thread, outside the callback.
-    if let Some(error) = client.last_error() {
-        eprintln!("client {:?} ({:?}): {}", error.kind(), error.native_code(), error);
+/// Reports the errors since the last call. `seen` starts at 0.
+fn report_errors(client: &Aeron, seen: &mut u64) {
+    let count = client.error_count();
+    if count == *seen {
+        return;
     }
+    if let Some(error) = client.last_error() {
+        eprintln!("{} new errors, the latest: {:?} {error}", count - *seen, error.kind());
+    }
+    *seen = count;
 }
 // ANCHOR_END: client_error
 
