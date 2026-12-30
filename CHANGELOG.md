@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.3+aeron.1.54.4 - 2026-12-30
+
 ### Added
 
 - **`header.start_position()`** is where a message starts. `position()` is where it ends.
