@@ -128,7 +128,7 @@ for the CPU of the build machine.
 >
 > **Columns:** "default" is C code for any CPU of that architecture, and "native" is C code for the CPU of the machine that
 > built it. Each cell has the lowest, the median and the highest time. Compare default with native, not x86-64 with Arm.
-> Do not compare these times with the [mean time per call](#mean-time-per-call-ns) either: the machines are different.
+> Do not compare these times with the [mean time per operation](#mean-time-per-operation-ns) either: the machines are different.
 
 Nanoseconds for each call, lowest / median / highest, with messages of 32 bytes:
 
@@ -343,13 +343,13 @@ nanoseconds, both hosts together:
 |B-open-rust-huge|16|80000000|180|443|675|1952|6139|176100|a/B-open-rust-huge-1 [4683915] unexplained|429–453|160.000|-|
 |B-open-rust-shm|16|80000000|181|551|866|2613|6877|158903|a/B-open-rust-shm-2 [2354023] unexplained|546–563|160.000|-|
 
-### Mean time per call (ns)
+### Mean time per operation (ns)
 
 > **What this test is:** the average time of one ergo-aeron operation. One thread sends 1,024 messages of 32 bytes over shared
 > memory (IPC), then reads them back. Each batch is timed as a whole and divided by the number of messages (or, for `header/read`,
 > of reads), so this is not the latency of a message. Lower is better. There is no row for C.
 >
-> **What each row is:** one call in one build.
+> **What each row is:** one operation in one build.
 >
 > - `rust`: the compiler optimises across the Rust code only. `cross`: across Rust and Aeron's C code together.
 > - `offer`: copies a message into the log. `try_claim+commit`: reserves room in the log, writes the
