@@ -123,7 +123,8 @@ for the CPU of the build machine.
 > **What this test is:** the time of one ergo-aeron call, with Aeron's C code compiled in two ways. Lower is better.
 >
 > **What each row is:** one call. "Exclusive" means on an `AeronExclusivePublication`, which one thread has for itself. The
-> others are on an `AeronPublication`, which threads can share. "No message" is a poll that finds nothing.
+> other send calls are on an `AeronPublication`, which threads can share. The `poll_fragments` rows are on an
+> `AeronSubscription`. "No message" is a poll that finds nothing.
 >
 > **Columns:** "default" is C code for any CPU of that architecture, and "native" is C code for the CPU of the machine that
 > built it. Each cell has the lowest, the median and the highest time. Compare default with native, not x86-64 with Arm.
@@ -200,8 +201,8 @@ Release run for 0.1.0 on 22 December 2026, on two AWS `c7a.2xlarge` hosts (AMD E
 > - C, LTO: link-time optimisation (LTO) treats the C program and Aeron's C code as one.
 > - ergo-aeron, cross-language LTO: the same for the Rust program and Aeron's C code.
 >
-> **Columns:** `n` is the number of round trips. `p50` is the median. One round trip in 100 took longer than `p99`, and one
-> in 10,000 longer than `p99.99`.
+> **Columns:** `n` is the number of round trips. `p50` is the median. At most one round trip in 100 took longer than `p99`, and
+> at most one in 10,000 longer than `p99.99`.
 
 <a id="round-trip-code"></a>
 
@@ -271,7 +272,8 @@ nanoseconds, both hosts together:
   closed loop and without LTO, on one host on another day. ergo-aeron took 445 ns against 434 for C on huge pages, and
   560 against 550 on 4 KiB pages. Do not compare those figures with the ones above: the host and the day differ. All tables
   on this page are from before the correction.
-- **Huge pages** took about 100 ns off the median round trip of profile B, and nothing off profile A.
+- **Huge pages** took about 100 ns off the median round trip of profile B at a steady rate (85 to 113 ns), 50 to 130 ns
+  in the closed loop, and nothing off profile A.
 - **The maxima** come from hosts that AWS shares with other customers. `interrupt` means that an interrupt overlapped the
   slowest round trip, which does not prove the cause. `unexplained` means that nothing recorded did.
 - **Noise:** two runs of the same program differed by up to 10 ns at the median.
@@ -343,16 +345,16 @@ nanoseconds, both hosts together:
 
 ### Mean time per call (ns)
 
-> **What this test is:** the average time of one ergo-aeron call. One thread sends 1,024 messages of 32 bytes over shared
-> memory (IPC), then reads them back. Each batch is timed as a whole and divided by the number of calls, so this is not the
-> latency of a message. Lower is better. There is no row for C.
+> **What this test is:** the average time of one ergo-aeron operation. One thread sends 1,024 messages of 32 bytes over shared
+> memory (IPC), then reads them back. Each batch is timed as a whole and divided by the number of messages (or, for `header/read`,
+> of reads), so this is not the latency of a message. Lower is better. There is no row for C.
 >
 > **What each row is:** one call in one build.
 >
 > - `rust`: the compiler optimises across the Rust code only. `cross`: across Rust and Aeron's C code together.
 > - `offer`: copies a message into the log. `try_claim+commit`: reserves room in the log, writes the
 >   message there and commits it.
-> - `poll/fragment`: receives one message.
+> - `poll/fragment`: the time to receive, per message: a batch of polls divided by its 1,024 messages.
 > - `header/read`: reads one field of a message's header. It is the difference between two timed polls, so a result just
 >   below zero means that the read is too short to measure.
 >
