@@ -568,28 +568,42 @@ fn an_address_that_the_driver_still_closes_is_tried_again_until_the_timeout() ->
     let strategies = DriverIdleStrategies::default().with(IdleStrategyRole::Receiver, receiver);
     let context = AeronDriverContext::with_idle_strategies(strategies)?;
     context.set_threading_mode(AeronThreadingMode::Dedicated)?;
+    // The conductor retires closed endpoints from the tag lookup on its timer.
+    context.set_timer_interval(Duration::from_millis(10))?;
+    // The driver resolves the name of each request once, so the second time is the retry. Client
+    // callbacks cannot count requests: a cancelled one can be gone before the client sees it.
+    // One call uses each name, so a late request from a timeout does not count.
+    let release = Arc::clone(&hold);
+    let (mut adds, mut connects) = (0, 0);
+    context.set_name_resolver_fn(move |name, _, again| {
+        if name == c"add.invalid" && !again {
+            adds += 1;
+            if adds == 2 {
+                release.store(false, Ordering::Release);
+            }
+        }
+        if name == c"connect.invalid" && !again {
+            connects += 1;
+            if connects == 2 {
+                return Err(AeronCError::with_message(-1, "the retry arrived"));
+            }
+        }
+        Ok(std::net::Ipv4Addr::LOCALHOST.into())
+    })?;
     let driver = EmbeddedDriver::launch_with_context(context)?;
-    // Each Archive connection attempt registers a fresh exclusive publication for requests.
-    // No other operation in this test creates one.
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&attempts);
-    let context = context_for(&driver);
-    context.set_on_new_exclusive_publication(Some(move |_: &str, _: i32, _: i32, _: i64| {
-        count.fetch_add(1, Ordering::Release);
-    }))?;
-    let client = Aeron::new(&context)?;
-    client.start()?;
-    let port = ergo_aeron::testing::find_unused_udp_port(24300).unwrap();
-    let channel = format!("aeron:udp?endpoint=127.0.0.1:{port}").into_c_string();
-    let first = client.add_subscription(&channel, 9117, TIMEOUT)?;
+    let client = client_for(&driver);
+    // Port zero lets the OS choose a free port at each bind. The tag makes all attempts
+    // find the same endpoint while it is closing, including the Archive's response channel.
+    let channel = c"aeron:udp?endpoint=127.0.0.1:0|tags=9117";
+    let first = client.add_subscription(channel, 9117, TIMEOUT)?;
 
     hold.store(true, Ordering::Release);
-    let held = Held(hold);
+    let _held = Held(Arc::clone(&hold));
     eventually("the receiver thread to stand still", || {
         holds.load(Ordering::Acquire).then_some(())
     });
     drop(first);
-    let pending = client.async_add_subscription(&channel, 9117)?;
+    let pending = client.async_add_subscription(channel, 9117)?;
     let refused = eventually("the refusal", || pending.poll().err());
     assert_eq!(
         refused.driver_code(),
@@ -602,9 +616,10 @@ fn an_address_that_the_driver_still_closes_is_tried_again_until_the_timeout() ->
     let archive = AeronArchiveContext::new()?;
     archive.set_aeron(&client)?;
     archive.set_control_request_channel(c"aeron:ipc")?;
-    archive.set_control_response_channel(&channel)?;
+    archive.set_control_response_channel(channel)?;
+
     let timeout = Duration::from_millis(200);
-    let add = || client.add_subscription(&channel, 9117, timeout).err();
+    let add = || client.add_subscription(channel, 9117, timeout).err();
     let connect = || archive.connect(timeout).err();
     for call in [&add as &dyn Fn() -> Option<AeronCError>, &connect] {
         let started = Instant::now();
@@ -614,18 +629,18 @@ fn an_address_that_the_driver_still_closes_is_tried_again_until_the_timeout() ->
         // A loaded host can stall this thread for a second
         assert!((timeout..TIMEOUT / 2).contains(&waited), "{waited:?}");
     }
-    let submitted = attempts.load(Ordering::Acquire);
+
+    // Same tag and loopback address, so the driver refuses the first request of each call.
+    // The connect ends with the resolver's error, which only its second request gets.
+    archive.set_control_response_channel(c"aeron:udp?endpoint=connect.invalid:0|tags=9117")?;
+    let error = archive.connect(TIMEOUT).err().unwrap();
     assert!(
-        submitted >= 2,
-        "Archive connect submitted {submitted} request publications"
+        error.message().is_some_and(|text| text.contains("the retry arrived")),
+        "{error:?}"
     );
 
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
-        drop(held);
-    });
-    client.add_subscription(&channel, 9117, TIMEOUT)?;
-    release.join().unwrap();
+    client.add_subscription(c"aeron:udp?endpoint=add.invalid:0|tags=9117", 9117, TIMEOUT)?;
+    assert!(!hold.load(Ordering::Acquire), "the add succeeded before the retry");
     Ok(())
 }
 
