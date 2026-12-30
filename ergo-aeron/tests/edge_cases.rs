@@ -569,7 +569,16 @@ fn an_address_that_the_driver_still_closes_is_tried_again_until_the_timeout() ->
     let context = AeronDriverContext::with_idle_strategies(strategies)?;
     context.set_threading_mode(AeronThreadingMode::Dedicated)?;
     let driver = EmbeddedDriver::launch_with_context(context)?;
-    let client = client_for(&driver);
+    // Each Archive connection attempt registers a fresh exclusive publication for requests.
+    // No other operation in this test creates one.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let context = context_for(&driver);
+    context.set_on_new_exclusive_publication(Some(move |_: &str, _: i32, _: i32, _: i64| {
+        count.fetch_add(1, Ordering::Release);
+    }))?;
+    let client = Aeron::new(&context)?;
+    client.start()?;
     let port = ergo_aeron::testing::find_unused_udp_port(24300).unwrap();
     let channel = format!("aeron:udp?endpoint=127.0.0.1:{port}").into_c_string();
     let first = client.add_subscription(&channel, 9117, TIMEOUT)?;
@@ -605,6 +614,11 @@ fn an_address_that_the_driver_still_closes_is_tried_again_until_the_timeout() ->
         // A loaded host can stall this thread for a second
         assert!((timeout..TIMEOUT / 2).contains(&waited), "{waited:?}");
     }
+    let submitted = attempts.load(Ordering::Acquire);
+    assert!(
+        submitted >= 2,
+        "Archive connect submitted {submitted} request publications"
+    );
 
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
@@ -612,6 +626,30 @@ fn an_address_that_the_driver_still_closes_is_tried_again_until_the_timeout() ->
     });
     client.add_subscription(&channel, 9117, TIMEOUT)?;
     release.join().unwrap();
+    Ok(())
+}
+
+/// A local parse failure uses the same number as a driver's refusal.
+#[test]
+fn a_local_uri_error_has_no_driver_code() -> Result<(), Box<dyn std::error::Error>> {
+    let driver = driver();
+    let client = client_for(&driver);
+    let channel = c"aeron:ipc?session-id=42";
+    let _first = client.add_exclusive_publication(channel, 9118, TIMEOUT)?;
+    let refused = client
+        .add_exclusive_publication(channel, 9118, TIMEOUT)
+        .err()
+        .ok_or("accepted a duplicate session")?;
+    assert_eq!(refused.native_code(), Some(-1));
+    assert_eq!(refused.driver_code(), Some(AeronDriverErrorCode::InvalidChannel));
+
+    let error = "aeron:udp?endpoint="
+        .parse::<AeronUriStringBuilder>()
+        .err()
+        .ok_or("accepted an empty endpoint")?;
+    assert_eq!(error.native_code(), Some(-1));
+    assert_eq!(error.driver_code(), None, "{error:?}");
+    assert!(!error.is_retryable());
     Ok(())
 }
 
@@ -634,6 +672,44 @@ fn a_driver_code_is_one_that_the_driver_sent() {
     }
     assert_eq!(AeronCError::from_code(-1).driver_code(), None);
     assert_eq!(AeronCError::with_message(-1, "from Rust").driver_code(), None);
+}
+
+/// C closes its own context on an invalid port range, before Rust gets a handle.
+/// Run in a child so no other test sees these environment settings.
+#[test]
+fn failed_context_init_leaves_the_driver_directory_intact() -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "ERGO_AERON_TEST_FAILED_CONTEXT";
+    if std::env::var_os(CHILD).is_some() {
+        let error = AeronDriverContext::new()
+            .err()
+            .ok_or("accepted an invalid port range")?;
+        assert!(
+            std::path::Path::new(&std::env::var_os("AERON_DIR").ok_or("missing directory")?)
+                .join("cnc.dat")
+                .exists(),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("set_dir_delete_on_shutdown"), "{error:?}");
+        return Ok(());
+    }
+    let live = EmbeddedDriver::launch()?;
+    for value in ["true", "1", "on"] {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "failed_context_init_leaves_the_driver_directory_intact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("AERON_DIR", live.dir())
+            .env("AERON_DIR_DELETE_ON_SHUTDOWN", value)
+            .env("AERON_SENDER_WILDCARD_PORT_RANGE", "invalid")
+            .status()?;
+        assert!(status.success(), "{value}: {status}");
+        let client = Aeron::connect_dir(live.dir())?;
+        client.add_publication(c"aeron:ipc", 9119, TIMEOUT)?;
+    }
+    Ok(())
 }
 
 #[test]

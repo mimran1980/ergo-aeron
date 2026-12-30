@@ -91,9 +91,13 @@ is shared memory. It is `aeron-<user name>` in `$TMPDIR` on macOS and in `%TEMP%
 Two settings delete the directory in more cases:
 
 - `aeron.dir.delete.on.start` does not check for a running driver. Use it only if no other driver can use the directory.
-- `aeron.dir.delete.on.shutdown` deletes it after a clean stop. `media_driver` and a driver in your own program delete
-  only a directory that they made. `aeronmd` also deletes it when it fails to start, even if another driver is running
-  there, so with `aeronmd` the same warning applies.
+- `aeron.dir.delete.on.shutdown` deletes it after a clean stop. `media_driver` applies the setting after it creates
+  the context. It deletes only a directory that its driver made. `aeronmd` also deletes it when it fails to start,
+  even if another driver is running there, so with `aeronmd` the same warning applies.
+
+In your own program, leave `AERON_DIR_DELETE_ON_SHUTDOWN` off and call `context.set_dir_delete_on_shutdown(true)?`
+after creating the context. The constructor refuses the environment setting because C can delete the directory
+before it returns an error. The setter limits deletion to a directory that your driver made.
 
 ## Embed the driver
 

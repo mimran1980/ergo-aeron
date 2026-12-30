@@ -953,6 +953,9 @@ impl From<AeronErrorType> for AeronCError {
             return Self::with_message(value.code(), "deadline elapsed");
         }
         if let AeronErrorType::Native(code) = value {
+            if code < 0 {
+                return Self::with_detail(code, ErrorOrigin::Supplied(code), Some("native error".into()));
+            }
             return Self::native(code, code, "native error");
         }
         if value == AeronErrorType::Validation {
@@ -1047,6 +1050,8 @@ enum ErrorOrigin {
     Raw,
     Validation,
     Native(i32),
+    #[doc = " A caller supplied a native number without the diagnostic of a failed call."]
+    Supplied(i32),
 }
 #[derive(Clone)]
 struct ErrorDetail {
@@ -1156,7 +1161,7 @@ impl AeronCError {
     #[doc = " Rust validation and deadline errors have no native code."]
     pub fn native_code(&self) -> Option<i32> {
         match self.detail().origin {
-            ErrorOrigin::Native(code) => Some(code),
+            ErrorOrigin::Native(code) | ErrorOrigin::Supplied(code) => Some(code),
             ErrorOrigin::Raw | ErrorOrigin::Validation => None,
         }
     }
@@ -1182,9 +1187,11 @@ impl AeronCError {
     }
     pub fn kind(&self) -> AeronErrorType {
         match self.detail().origin {
-            ErrorOrigin::Native(code @ 1000..=1006) => AeronErrorType::from_code(-code),
-            ErrorOrigin::Native(code @ -1006..=-1000) => AeronErrorType::from_code(code),
-            ErrorOrigin::Native(code) => AeronErrorType::Native(code),
+            ErrorOrigin::Native(code) | ErrorOrigin::Supplied(code) => match code {
+                1000..=1006 => AeronErrorType::from_code(-code),
+                -1006..=-1000 => AeronErrorType::from_code(code),
+                _ => AeronErrorType::Native(code),
+            },
             ErrorOrigin::Validation => AeronErrorType::Validation,
             ErrorOrigin::Raw => AeronErrorType::from_code(self.code),
         }
@@ -38529,7 +38536,9 @@ impl<S: ResourceStorage<aeron_archive_t>> AeronArchive<S> {
     #[inline]
     #[doc = "Continue a recording that has stopped."]
     #[doc = ""]
-    #[doc = "It continues only with a publication that starts where the recording ends, and has its session ID, term length and MTU. Set these on the channel of that **publication**, the position with [`AeronUriStringBuilder::set_initial_position`]. The `continue_recording` example shows it."]
+    #[doc = "On the new **publication**, call [`AeronUriStringBuilder::set_initial_position`] with the recording's stop position, initial term ID and term length. Keep the same MTU with [`AeronUriStringBuilder::mtu_length`]."]
+    #[doc = ""]
+    #[doc = "The new publication can have a fresh session ID. Use that publication's session ID in this request, as in the `continue_recording` example."]
     #[doc = ""]
     #[doc = "The Archive refuses a publication that went on in the meantime. Record that one with [`Self::start_recording`], as a new recording."]
     #[doc = ""]
@@ -42040,8 +42049,19 @@ impl AeronDriverContext<CResource<aeron_driver_context_t>> {
     #[inline]
     #[doc = "Create a `AeronDriverContext` struct and initialize with default values."]
     #[doc = ""]
+    #[doc = ""]
+    #[doc = "Leave `AERON_DIR_DELETE_ON_SHUTDOWN` off. This call refuses it because a failed initialisation in C can delete a live driver's directory. Call [`Self::set_dir_delete_on_shutdown`] on the new context instead."]
     pub fn new() -> Result<Self, AeronCError> {
         crate::log_build();
+        if std::env::var_os("AERON_DIR_DELETE_ON_SHUTDOWN").is_some_and(|value| {
+            let bytes = value.as_encoded_bytes();
+            bytes.starts_with(b"1") || bytes.starts_with(b"on") || bytes.starts_with(b"true")
+        }) {
+            return Err(AeronCError::with_message(
+                -1,
+                "unset AERON_DIR_DELETE_ON_SHUTDOWN and call set_dir_delete_on_shutdown(true) after context creation",
+            ));
+        }
         let resource_constructor = ManagedCResource::<aeron_driver_context_t>::new(
             move |ctx_field| unsafe {
                 #[cfg(feature = "log-c-bindings")]

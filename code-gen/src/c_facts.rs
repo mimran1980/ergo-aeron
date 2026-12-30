@@ -67,6 +67,8 @@ pub(crate) enum FnFact {
     /// It replaces the addresses in the mapping record that it gets before it uses them. It may read
     /// the requested length, but never follows the previous address
     SetsAddresses,
+    /// C closes its partial context on failure and can delete another driver's directory
+    DeletesDirectoryOnInitFailure,
     /// Safe on the client conductor thread while another thread polls. Image callbacks lend their
     /// subscription and image to that thread, and any other safe method of a lent type exists only
     /// on the owning handle: polls and `reject` read the subscriber position without
@@ -280,7 +282,9 @@ Do not send an Archive request from this callback: the program can hang.",
             WrongDocs(
                 "Continue a recording that has stopped.
 
-It continues only with a publication that starts where the recording ends, and has its session ID, term length and MTU. Set these on the channel of that **publication**, the position with [`AeronUriStringBuilder::set_initial_position`]. The `continue_recording` example shows it.
+On the new **publication**, call [`AeronUriStringBuilder::set_initial_position`] with the recording's stop position, initial term ID and term length. Keep the same MTU with [`AeronUriStringBuilder::mtu_length`].
+
+The new publication can have a fresh session ID. Use that publication's session ID in this request, as in the `continue_recording` example.
 
 The Archive refuses a publication that went on in the meantime. Record that one with [`Self::start_recording`], as a new recording.
 
@@ -430,6 +434,15 @@ The Archive refuses a publication that went on in the meantime. Record that one 
     (
         "aeron_driver_context_get_resolver_bootstrap_resolution_interval_ns",
         &[MisleadingName("get_resolver_bootstrap_neighbor_resolution_interval_ns")],
+    ),
+    (
+        "aeron_driver_context_init",
+        &[
+            DeletesDirectoryOnInitFailure,
+            Undocumented(
+                "Leave `AERON_DIR_DELETE_ON_SHUTDOWN` off. This call refuses it because a failed initialisation in C can delete a live driver's directory. Call [`Self::set_dir_delete_on_shutdown`] on the new context instead.",
+            ),
+        ],
     ),
     // Logs the driver's settings at start-up
     ("aeron_driver_context_print_configuration", &[ForPrograms]),

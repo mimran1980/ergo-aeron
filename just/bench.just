@@ -55,7 +55,6 @@ benchmark-ipc-throughput-java:
 [group('bench')]
 benchmark-ipc-throughput-rust:
   AERON_DIR_DELETE_ON_START=true \
-  AERON_DIR_DELETE_ON_SHUTDOWN=true \
   AERON_PRINT_CONFIGURATION=true \
   AERON_THREADING_MODE=SHARED \
   AERON_CONDUCTOR_IDLE_STRATEGY=spin \
@@ -92,7 +91,6 @@ benchmark-embedded-ping-pong-java:
 [group('bench')]
 benchmark-embedded-ping-pong-rust:
   AERON_DIR_DELETE_ON_START=true \
-  AERON_DIR_DELETE_ON_SHUTDOWN=true \
   AERON_PRINT_CONFIGURATION=true \
   AERON_THREADING_MODE=DEDICATED \
   AERON_CONDUCTOR_IDLE_STRATEGY=spin \

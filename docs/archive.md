@@ -160,11 +160,14 @@ service, do it as [the writer of `failure_recovery`](failure-recovery.md#the-wri
 {{#include ../ergo-aeron/examples/continue_recording.rs:continue_recording}}
 ```
 
-- **Step 2 knows only the channel that you gave `start_recording`.** Add the publisher's other settings, such as `ssc=true`.
-- **If the publisher is another program,** send it the text of `channel`. It does step 3, and sends nothing until you say
-  that the recording runs. If it is on another host, use `SourceLocation::Remote` in step 4.
-- Step 3 fails with `existing publication has clashing sessionId` for a second or two, or some 10 seconds after a
-  crash. If it goes on, a [failed request](#if-the-archive-refuses-or-fails-to-record) still holds the old publication.
+- **Step 2 starts with the channel you gave `start_recording`.** Add the publisher's other settings, such as `ssc=true`.
+  Keep the initial term ID, term length and MTU. The new publication can use a fresh session ID.
+- **If the publisher is another program,** send it the text of `channel`. It does step 3 and replies with its session ID
+  for step 4. It sends no messages until you say that the recording runs. If it is on another host, use
+  `SourceLocation::Remote` in step 4.
+- If you set the old session ID explicitly, step 3 can fail with `existing publication has clashing sessionId` for a
+  second or two, or some 10 seconds after a crash. If it goes on, a
+  [failed request](#if-the-archive-refuses-or-fails-to-record) can still hold the old publication.
 
 ### If the Archive refuses or fails to record
 
@@ -182,8 +185,11 @@ ends. Closing your Archive client does not help.
 - Do the same when a recording fails later, such as on a full disk. `check()` then returns `Stopped`.
 - The call returns `false` if the Archive has cleaned up. With `Enabled` it always does, except after a refused
   `start_recording`.
-- The call waits. In a loop, send `archive.proxy().stop_recording(..)` with the channel and stream ID of the request. If
-  nothing is left to stop, `do_work()` later returns `UnknownSubscription`. Ignore that one.
+- The call waits. In a loop, use `archive.proxy().stop_recording_subscription(correlation_id, id)` with a fresh
+  correlation ID and the **subscription ID returned by the original request**. If it returns `false`, try again on
+  the next pass. A stop by channel and stream can stop a replacement recording if the Archive has already cleaned up.
+  In that case a stop by ID reports `UnknownSubscription` through `do_work()` or your error handler. Ignore that
+  error only for this cleanup request.
 
 ## Follow a recording into live messages
 

@@ -1049,6 +1049,10 @@ impl From<AeronErrorType> for AeronCError {
             return Self::with_message(value.code(), "deadline elapsed");
         }
         if let AeronErrorType::Native(code) = value {
+            // A caller can supply a negated driver code without a registration diagnostic.
+            if code < 0 {
+                return Self::with_detail(code, ErrorOrigin::Supplied(code), Some("native error".into()));
+            }
             return Self::native(code, code, "native error");
         }
         if value == AeronErrorType::Validation {
@@ -1155,6 +1159,8 @@ enum ErrorOrigin {
     Raw,
     Validation,
     Native(i32),
+    /// A caller supplied a native number without the diagnostic of a failed call.
+    Supplied(i32),
 }
 
 #[derive(Clone)]
@@ -1286,7 +1292,7 @@ impl AeronCError {
     /// Rust validation and deadline errors have no native code.
     pub fn native_code(&self) -> Option<i32> {
         match self.detail().origin {
-            ErrorOrigin::Native(code) => Some(code),
+            ErrorOrigin::Native(code) | ErrorOrigin::Supplied(code) => Some(code),
             ErrorOrigin::Raw | ErrorOrigin::Validation => None,
         }
     }
@@ -1316,10 +1322,12 @@ impl AeronCError {
     pub fn kind(&self) -> AeronErrorType {
         match self.detail().origin {
             // The conductor reports positive client constants, TLS reports their negatives.
-            ErrorOrigin::Native(code @ 1000..=1006) => AeronErrorType::from_code(-code),
-            ErrorOrigin::Native(code @ -1006..=-1000) => AeronErrorType::from_code(code),
-            // Negative driver codes overlap the publication sentinels.
-            ErrorOrigin::Native(code) => AeronErrorType::Native(code),
+            ErrorOrigin::Native(code) | ErrorOrigin::Supplied(code) => match code {
+                1000..=1006 => AeronErrorType::from_code(-code),
+                -1006..=-1000 => AeronErrorType::from_code(code),
+                // Negative driver codes overlap the publication sentinels.
+                _ => AeronErrorType::Native(code),
+            },
             ErrorOrigin::Validation => AeronErrorType::Validation,
             ErrorOrigin::Raw => AeronErrorType::from_code(self.code),
         }

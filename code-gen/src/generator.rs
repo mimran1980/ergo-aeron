@@ -2614,6 +2614,21 @@ impl CWrapper {
                 let init_fn = format_ident!("{}", method.fn_name);
                 // A program creates a context before anything else of Aeron
                 let log_build = family::is_context(&self.type_name).then(|| quote! { crate::log_build(); });
+                // C can close the context itself before returning it. Other threads may be
+                // reading the environment, so leave it alone. Match aeron_parse_bool's prefixes.
+                let check_directory = method.has(FnFact::DeletesDirectoryOnInitFailure).then(|| {
+                    quote! {
+                        if std::env::var_os("AERON_DIR_DELETE_ON_SHUTDOWN").is_some_and(|value| {
+                            let bytes = value.as_encoded_bytes();
+                            bytes.starts_with(b"1") || bytes.starts_with(b"on") || bytes.starts_with(b"true")
+                        }) {
+                            return Err(AeronCError::with_message(
+                                -1,
+                                "unset AERON_DIR_DELETE_ON_SHUTDOWN and call set_dir_delete_on_shutdown(true) after context creation",
+                            ));
+                        }
+                    }
+                });
 
                 // `_add_destination` and `_remove_destination[_by_id]` are constructor-style
                 // (double-mut-pointer output) with no C close counterpart. Each is a standalone
@@ -2788,6 +2803,7 @@ impl CWrapper {
                         #constructor_safety_docs
                         #visibility #constructor_unsafety fn #fn_name #where_clause(#(#new_args),*) -> Result<Self, AeronCError> {
                             #log_build
+                            #check_directory
                             #freeze_context
                             #(#handler_keeps)*
                             #(#lets)*

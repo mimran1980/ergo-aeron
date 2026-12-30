@@ -124,6 +124,15 @@ fn idle_strategies() -> DriverIdleStrategies {
 
 /// Runs the driver until a signal or a client's termination request, and returns the exit status.
 fn run_driver() -> i32 {
+    // All properties have been loaded and no other thread has started. Defer directory
+    // deletion until C has returned a context, even if a later setting is invalid.
+    let delete_on_shutdown = std::env::var_os("AERON_DIR_DELETE_ON_SHUTDOWN").is_some_and(|value| {
+        let bytes = value.as_encoded_bytes();
+        bytes.starts_with(b"1") || bytes.starts_with(b"on") || bytes.starts_with(b"true")
+    });
+    if delete_on_shutdown && Aeron::properties_buffer_load(c"aeron.dir.delete.on.shutdown=false\n").is_err() {
+        return report("deferring directory cleanup");
+    }
     let exit_status = Arc::new(AtomicI32::new(RUNNING));
 
     let on_signal = Arc::clone(&exit_status);
@@ -136,6 +145,9 @@ fn run_driver() -> i32 {
     let Ok(context) = AeronDriverContext::with_idle_strategies(idle_strategies()) else {
         return report("context init");
     };
+    if delete_on_shutdown && context.set_dir_delete_on_shutdown(true).is_err() {
+        return report("context set delete on shutdown");
+    }
     // The driver is dropped (closed) inside `run_with_context`, then the context here.
     run_with_context(&context, &exit_status)
 }

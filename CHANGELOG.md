@@ -19,17 +19,25 @@
   - It gives the session ID, the stream ID and the registration ID.
 - **`AeronCError::driver_code()`** says why the media driver refused a request.
   - For example `UnknownHost` or `StorageSpace`.
+  - A local URI parse error has no driver code, even when its native code is `-1`.
 - **The prelude also has** `cformat!`, `SourceLocation` and `ControlMode`.
 - **The [`continue_recording`][continue_recording] example** stops a recording and continues it.
+  - A fresh session can continue at the stop position with the same initial term ID, term length
+    and MTU.
+  - The example retries only transient failures and a session ID clash.
 
 ### Changed
 
 - **`AeronErrorHandlerLogger` writes to the log at `error` level.** It was `info`.
+- **Embedded drivers refuse `AERON_DIR_DELETE_ON_SHUTDOWN` when enabled.**
+  - Unset it and call `context.set_dir_delete_on_shutdown(true)?` after creating the context.
+  - The `media_driver` program still accepts the setting and applies it after context creation.
 
 ### Fixed
 
 - **A refused media driver could delete the directory of the driver that still runs.**
   - It happened after `AeronDriver::new` failed with `set_dir_delete_on_shutdown(true)`.
+  - A bad setting could also trigger deletion while C was creating the context.
   - A context now deletes only a directory that its own driver made.
 - **A stream could not be added just after the last one on its address had gone.**
   - The driver needs some milliseconds to close an address, and refuses it until then.
@@ -39,6 +47,8 @@
 - **The docs left out what these do.**
   - After the Archive refuses or fails to record, it can stay subscribed and never read.
     The publisher then stands still. `archive.try_stop_recording_subscription(id)` ends that.
+  - In a loop, use `archive.proxy().stop_recording_subscription(correlation_id, id)`.
+    The original subscription ID protects a replacement recording on the same stream.
   - With an error handler on the Archive context, `archive.do_work()` returns no late errors.
   - A subscriber that is killed can hold an IPC publisher for 10 seconds.
   - Aeron ignores a channel setting that it does not know.

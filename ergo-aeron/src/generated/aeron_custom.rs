@@ -4285,11 +4285,21 @@ impl AeronCError {
     /// # added }
     /// ```
     ///
-    /// After an Archive request, `InvalidChannel` can also mean that the request was not sent. Aeron
-    /// has one number for both, so read [`Self::message`].
+    /// Local errors can have the same number. For a failed call this requires the client's
+    /// registration error. If you construct the error from [`AeronErrorType::Native`] yourself,
+    /// this decodes the supplied number as a negated driver code.
     pub fn driver_code(&self) -> Option<AeronDriverErrorCode> {
-        // C's client negates the driver's code, which tells it from an `errno`
         let code = self.native_code().filter(|code| *code < 0)?.checked_neg()?;
+        if matches!(self.detail().origin, ErrorOrigin::Native(_)) {
+            // Aeron 1.54 writes the originating call first, before the driver's message and
+            // any appended Archive frames. Only the errored registration case negates the reply.
+            let origin = self.message()?.lines().nth(1)?;
+            if !origin.starts_with("[aeron_client_conductor_async_resource_poll, ")
+                || !origin.ends_with(" registration error")
+            {
+                return None;
+            }
+        }
         match AeronDriverErrorCode::from_code(code) {
             AeronDriverErrorCode::Unknown(_) => None,
             known => Some(known),

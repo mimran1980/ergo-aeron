@@ -12,6 +12,21 @@ use std::time::Duration;
 const BINARY: &str = env!("CARGO_BIN_EXE_media_driver");
 
 #[test]
+fn invalid_driver_properties_leave_the_directory_intact() -> TestResult {
+    let live = ergo_aeron::testing::EmbeddedDriver::launch()?;
+    let args = [
+        &format!("-Daeron.dir={}", live.dir()),
+        "-Daeron.dir.delete.on.shutdown=true",
+        "-Daeron.sender.wildcard.port.range=invalid",
+    ];
+    let (status, _, stderr) = run(BINARY, &args)?;
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(Path::new(live.dir()).join("cnc.dat").exists(), "{stderr}");
+    assert!(stderr.contains("sender wildcard port range"), "{stderr}");
+    Ok(())
+}
+
+#[test]
 fn sigterm_stops_the_driver_after_a_client_has_used_it() -> TestResult {
     let mut driver = Driver::start(BINARY, &[])?;
     driver.check_client_connects()?;
