@@ -88,11 +88,12 @@ is shared memory. It is `aeron-<user name>` in `$TMPDIR` on macOS and in `%TEMP%
 - If the old driver logged errors, the new one saves them beside the directory, as `<directory>-<time>-error.log`.
   Nothing deletes these files.
 
-Two settings delete the directory in more cases. Use them only if no other driver can use it:
+Two settings delete the directory in more cases:
 
-- `aeron.dir.delete.on.start` does not check for a running driver.
-- `aeron.dir.delete.on.shutdown` deletes it after a clean stop. `aeronmd` and `AeronDriver::new` also do it when the
-  driver fails to start, even if another driver is running there. `media_driver` and `launch_embedded` do not.
+- `aeron.dir.delete.on.start` does not check for a running driver. Use it only if no other driver can use the directory.
+- `aeron.dir.delete.on.shutdown` deletes it after a clean stop. `media_driver` and a driver in your own program delete
+  only a directory that they made. `aeronmd` also deletes it when it fails to start, even if another driver is running
+  there, so with `aeronmd` the same warning applies.
 
 ## Embed the driver
 

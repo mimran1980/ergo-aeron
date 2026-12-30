@@ -52,6 +52,10 @@ To run the conductor's work on your own thread, see [invoker mode](thread-safety
 - `error.kind()` names the cause. Match on it. A missing driver is `ClientErrorDriverTimeout`.
 - `error.native_code()` is Aeron's number for the cause, or the operating system's. `error.message()` is Aeron's text.
   Both return an `Option`, because an error from a Rust check has no number.
+- `error.driver_code()` says why the media driver refused a request, such as `UnknownHost` or `StorageSpace`.
+- `error.is_retryable()` is true if the same call can work a moment later. Set a deadline for your retries. One case is a
+  new subscription on an address whose last one has just gone: the driver needs some milliseconds to close it.
+  `add_subscription` and the other calls that wait retry this for you. After an `async_` call, you do it.
 
 `offer` and `try_claim` return an [`AeronOfferError`](client.md#send). Archive requests return an
 [`AeronArchiveError`](archive-guide.md#errors).
@@ -65,7 +69,8 @@ latest one:
 
 - `client.check_open()` returns it once the client has closed. Call it when a poll returns 0 in a receive loop that
   runs for ever. [Send loops and loops with a time limit do not need it](client.md#when-to-call-check_open).
-- `client.last_error()` returns it even if the client is still open. It takes a lock, so keep it out of the poll loop.
+- `client.last_error()` returns it even if the client is still open. `client.error_count()` says how many there were, so a
+  loop can see new ones, and how many it missed. Both take a lock, so call them now and then, not on each poll.
 
 ```rust,ignore
 {{#include ../ergo-aeron/tests/book_snippets.rs:client_error}}
@@ -261,7 +266,8 @@ To reconnect:
 1. Drop the client and everything made from it.
 2. Create a new client. **Without a running driver, this blocks** for the driver timeout, and then returns an error. So
    first call `Aeron::is_driver_active(dir, Duration::from_secs(3))` on each pass, until it returns `true`. It looks once
-   and never waits. Try again, but not for ever: a wrong setting fails every time.
+   and never waits. Try again, but not for ever: a wrong setting fails every time. `Aeron::check_driver` takes the same
+   arguments, and its error says why no driver runs there.
 3. Connect to the Archive again, with `async_connect` and `poll`.
 4. Create your publications and subscriptions again, with the `async_add_` calls and `poll`.
 
@@ -428,6 +434,9 @@ To look at a running driver, start with [Debug and monitor](debug-and-monitor.md
 data from your own program:
 
 - `Aeron::is_driver_active(dir, timeout)` says whether a driver runs there. It needs no client, and never waits.
+- `Aeron::check_driver(dir, timeout)?` does the same, and its error says why not. `ClientErrorDriverTimeout` means that
+  none runs there now, so look again later. Any other error stays until somebody acts: your process may not read the
+  driver's files, or the driver is an incompatible version.
 - `AeronCnc::read(dir, closure)` opens the driver's file for one look. It needs no client.
 - `AeronCnc::open(dir)?` keeps it open. Read its counters and `driver_heartbeat_ms()` as often as you like. The
   heartbeat is `None` after a clean stop of the driver.
@@ -444,6 +453,9 @@ The reader returns plain numbers for types and states. Convert them to names:
 ```rust,ignore
 {{#include ../ergo-aeron/tests/book_snippets.rs:inspect_counter}}
 ```
+
+A counter that Aeron keeps for a stream has the stream in its key. `StreamCounterKey::from_key(counter_type, key)` gives you
+the session ID, the stream ID and the registration ID. It returns `None` for any other counter.
 
 ### Counters of your own
 

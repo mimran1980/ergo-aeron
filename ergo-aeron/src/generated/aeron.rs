@@ -2927,15 +2927,13 @@ impl AeronAsyncAddCounter {
     pub fn poll_blocking(&self, timeout: std::time::Duration) -> Result<AeronCounter, AeronCError> {
         let mut idle = BackoffIdleStrategy::new();
         let mut wait = RegistrationWait::new(timeout, &mut idle);
-        let invoker = self.agent_invoker_client();
-        wait.wait(invoker.as_ref(), || self.poll())
+        let client = self.client_to_drive();
+        wait.wait(client.as_ref(), || self.poll())
     }
-    #[doc = r"The client a blocking poll must drive, as nothing else runs its agent-invoker conductor."]
+    #[doc = r"The client a blocking poll must drive, as nothing else runs an agent-invoker conductor."]
     #[inline]
-    fn agent_invoker_client(&self) -> Option<Aeron> {
-        self.inner
-            .get_handle_dependency::<Aeron>()
-            .filter(Aeron::uses_agent_invoker)
+    fn client_to_drive(&self) -> Option<Aeron> {
+        self.inner.get_handle_dependency::<Aeron>()
     }
 }
 impl<S: ResourceStorage<aeron_async_add_counter_t>> From<AeronAsyncAddCounter<S>> for *mut aeron_async_add_counter_t {
@@ -4651,15 +4649,13 @@ impl AeronAsyncAddExclusivePublication {
     pub fn poll_blocking(&self, timeout: std::time::Duration) -> Result<AeronExclusivePublication, AeronCError> {
         let mut idle = BackoffIdleStrategy::new();
         let mut wait = RegistrationWait::new(timeout, &mut idle);
-        let invoker = self.agent_invoker_client();
-        wait.wait(invoker.as_ref(), || self.poll())
+        let client = self.client_to_drive();
+        wait.wait(client.as_ref(), || self.poll())
     }
-    #[doc = r"The client a blocking poll must drive, as nothing else runs its agent-invoker conductor."]
+    #[doc = r"The client a blocking poll must drive, as nothing else runs an agent-invoker conductor."]
     #[inline]
-    fn agent_invoker_client(&self) -> Option<Aeron> {
-        self.inner
-            .get_handle_dependency::<Aeron>()
-            .filter(Aeron::uses_agent_invoker)
+    fn client_to_drive(&self) -> Option<Aeron> {
+        self.inner.get_handle_dependency::<Aeron>()
     }
 }
 impl<S: ResourceStorage<aeron_async_add_exclusive_publication_t>> From<AeronAsyncAddExclusivePublication<S>>
@@ -5068,15 +5064,13 @@ impl AeronAsyncAddPublication {
     pub fn poll_blocking(&self, timeout: std::time::Duration) -> Result<AeronPublication, AeronCError> {
         let mut idle = BackoffIdleStrategy::new();
         let mut wait = RegistrationWait::new(timeout, &mut idle);
-        let invoker = self.agent_invoker_client();
-        wait.wait(invoker.as_ref(), || self.poll())
+        let client = self.client_to_drive();
+        wait.wait(client.as_ref(), || self.poll())
     }
-    #[doc = r"The client a blocking poll must drive, as nothing else runs its agent-invoker conductor."]
+    #[doc = r"The client a blocking poll must drive, as nothing else runs an agent-invoker conductor."]
     #[inline]
-    fn agent_invoker_client(&self) -> Option<Aeron> {
-        self.inner
-            .get_handle_dependency::<Aeron>()
-            .filter(Aeron::uses_agent_invoker)
+    fn client_to_drive(&self) -> Option<Aeron> {
+        self.inner.get_handle_dependency::<Aeron>()
     }
 }
 impl<S: ResourceStorage<aeron_async_add_publication_t>> From<AeronAsyncAddPublication<S>>
@@ -5569,15 +5563,13 @@ impl AeronAsyncAddSubscription {
     pub fn poll_blocking(&self, timeout: std::time::Duration) -> Result<AeronSubscription, AeronCError> {
         let mut idle = BackoffIdleStrategy::new();
         let mut wait = RegistrationWait::new(timeout, &mut idle);
-        let invoker = self.agent_invoker_client();
-        wait.wait(invoker.as_ref(), || self.poll())
+        let client = self.client_to_drive();
+        wait.wait(client.as_ref(), || self.poll())
     }
-    #[doc = r"The client a blocking poll must drive, as nothing else runs its agent-invoker conductor."]
+    #[doc = r"The client a blocking poll must drive, as nothing else runs an agent-invoker conductor."]
     #[inline]
-    fn agent_invoker_client(&self) -> Option<Aeron> {
-        self.inner
-            .get_handle_dependency::<Aeron>()
-            .filter(Aeron::uses_agent_invoker)
+    fn client_to_drive(&self) -> Option<Aeron> {
+        self.inner.get_handle_dependency::<Aeron>()
     }
 }
 impl<S: ResourceStorage<aeron_async_add_subscription_t>> From<AeronAsyncAddSubscription<S>>
@@ -20938,6 +20930,8 @@ impl<S: OwnerThread<aeron_subscription_t>> AeronSubscription<S> {
     #[doc = "# Parameters\n \n - `handler` for handling each message fragment as it is read."]
     #[doc = " \n - `fragment_limit` number of message fragments to limit when polling across multiple images."]
     #[doc = " \n# Return\n the number of fragments received."]
+    #[doc = ""]
+    #[doc = "`ABORT` and `BREAK` stop one image, which is the stream of one publisher. The same poll goes on with the next image, so return `ABORT` there too if you want to stop."]
     #[doc = r""]
     #[doc = r" Borrows the callback exclusively until this call returns."]
     #[doc = r" This method uses no callback allocation, reference count,"]
@@ -21004,6 +20998,8 @@ impl<S: OwnerThread<aeron_subscription_t>> AeronSubscription<S> {
     #[doc = "# Parameters\n \n - `handler` for handling each message fragment as it is read."]
     #[doc = " \n - `fragment_limit` number of message fragments to limit when polling across multiple images."]
     #[doc = " \n# Return\n the number of fragments received."]
+    #[doc = ""]
+    #[doc = "`ABORT` and `BREAK` stop one image, which is the stream of one publisher. The same poll goes on with the next image, so return `ABORT` there too if you want to stop."]
     #[doc = r""]
     #[doc = r" The closure stays on your stack and is borrowed for this call only. It is"]
     #[doc = r" neither boxed nor kept, and it can borrow local state."]
@@ -29475,24 +29471,21 @@ impl AeronArchiveAsyncConnect {
     pub fn poll_blocking(&self, timeout: std::time::Duration) -> Result<AeronArchive, AeronCError> {
         let mut idle = BackoffIdleStrategy::new();
         let mut wait = RegistrationWait::new(timeout, &mut idle);
-        let invoker = self.agent_invoker_client();
-        wait.wait(invoker.as_ref(), || self.poll())
+        let client = self.client_to_drive();
+        wait.wait(client.as_ref(), || self.poll())
     }
-    #[doc = r"The client a blocking poll must drive, as nothing else runs its agent-invoker conductor."]
+    #[doc = r"The client a blocking poll must drive, as nothing else runs an agent-invoker conductor."]
     #[inline]
-    fn agent_invoker_client(&self) -> Option<Aeron> {
-        self.inner
-            .get_handle_dependency::<Aeron>()
-            .or_else(|| {
-                self.inner
-                    .get_handle_dependency::<AeronArchiveContext>()
-                    .and_then(|owner| {
-                        let client = owner.get_aeron()?.get_inner();
-                        owner.inner.get_handle_dependency_matching::<Aeron>(client)
-                    })
-                    .filter(|aeron| !aeron.get_inner().is_null())
-            })
-            .filter(Aeron::uses_agent_invoker)
+    fn client_to_drive(&self) -> Option<Aeron> {
+        self.inner.get_handle_dependency::<Aeron>().or_else(|| {
+            self.inner
+                .get_handle_dependency::<AeronArchiveContext>()
+                .and_then(|owner| {
+                    let client = owner.get_aeron()?.get_inner();
+                    owner.inner.get_handle_dependency_matching::<Aeron>(client)
+                })
+                .filter(|aeron| !aeron.get_inner().is_null())
+        })
     }
 }
 #[cfg(feature = "archive")]
@@ -42560,6 +42553,8 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
         }
     }
     #[inline]
+    #[doc = ""]
+    #[doc = "Whether the last clone of this context deletes the directory as it closes. It deletes only a directory that its own driver made, also if that driver never started. A context whose driver was refused, or that never had one, leaves the directory alone."]
     pub fn set_dir_delete_on_shutdown(&self, value: bool) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]

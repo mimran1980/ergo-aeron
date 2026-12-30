@@ -852,7 +852,7 @@ impl RecordingProgressExt for RecordingProgress {
     fn wait_until(&self, position: i64, deadline: Instant) -> Result<RecordingWait, AeronCError> {
         let mut last_seen = 0;
         let ended = look_until(time_until(deadline), || {
-            drive(&self.aeron)?;
+            self.aeron.do_work()?;
             Ok(match self.check()? {
                 RecordingState::Recording(seen) if seen >= position => Some(RecordingWait::Reached(seen)),
                 RecordingState::Recording(seen) => {
@@ -874,7 +874,7 @@ fn resolve_progress(
     find: impl Fn() -> Option<i32>,
 ) -> Result<RecordingProgress, AeronCError> {
     look_until(time_until(deadline), || {
-        drive(aeron)?;
+        aeron.do_work()?;
         Ok(find().and_then(|counter_id| RecordingProgress::new(aeron, counter_id).ok()))
     })?
     .ok_or_else(|| {
@@ -882,14 +882,6 @@ fn resolve_progress(
             "no recording position counter for {wanted} before the deadline"
         ))
     })
-}
-
-/// Runs an agent-invoker client's conductor, so a long wait keeps the client alive.
-fn drive(aeron: &Aeron) -> Result<(), AeronCError> {
-    if aeron.context().get_use_conductor_agent_invoker() {
-        aeron.main_do_work()?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

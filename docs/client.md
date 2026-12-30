@@ -158,7 +158,8 @@ call of your closure is a whole message:
 
 - The message and the header are valid only inside the closure. Copy what you keep.
 - Do not print, log or allocate in the closure of a busy loop. The next message waits for it.
-- The header has `session_id()`, `stream_id()`, `position()` and `reserved_value()`.
+- The header has `session_id()`, `stream_id()` and `reserved_value()`. `start_position()` is where the message starts in
+  the stream, and `position()` is where it ends.
 
 <a id="messages-longer-than-one-fragment"></a>
 

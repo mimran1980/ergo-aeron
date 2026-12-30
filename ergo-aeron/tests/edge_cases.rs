@@ -82,6 +82,82 @@ fn counter_lookups_accept_the_last_id_and_reject_the_ones_either_side() {
     assert!(past_the_end.is_err());
 }
 
+/// C writes the label of a stream's counter from the same values as its key:
+/// `<name>: <registration ID> <session ID> <stream ID> <channel>`. So a type that is missing from the
+/// list, or is in it by mistake, shows here
+#[test]
+fn a_stream_counter_key_has_the_ids_that_the_counters_label_shows() {
+    use AeronCounterTypeId::*;
+
+    let driver = driver();
+    let client = client_for(&driver);
+    let [control, endpoint] = ergo_aeron::testing::find_unused_udp_ports(24400).unwrap();
+    // This flow control and this congestion control add counters of their own
+    let channel = format!("aeron:udp?control=127.0.0.1:{control}|control-mode=dynamic");
+    let publisher = format!("{channel}|fc=min").into_c_string();
+    let subscriber = format!("{channel}|endpoint=127.0.0.1:{endpoint}|cc=cubic").into_c_string();
+    let subscription = client.add_subscription(&subscriber, 9120, TIMEOUT).unwrap();
+    let publication = client.add_publication(&publisher, 9120, TIMEOUT).unwrap();
+    let (_ipc_publication, _ipc_subscription) = connected_pair(&client, 9121);
+    let _own = client.add_counter(9101, &[1; 32], "mine: 1 2 3 4", TIMEOUT).unwrap();
+    eventually("the UDP stream to connect", || {
+        (subscription.is_connected() && publication.is_connected()).then_some(())
+    });
+
+    let mut seen = Vec::new();
+    client
+        .counters_reader()
+        .foreach_typed_counter_fn(|_, _, counter_type, key, label| {
+            let ids = label.split_once(": ").map_or("", |(_, ids)| ids);
+            let mut words = ids.split(' ');
+            let shown = (|| {
+                Some(StreamCounterKey {
+                    registration_id: words.next()?.parse().ok()?,
+                    session_id: words.next()?.parse().ok()?,
+                    stream_id: words.next()?.parse().ok()?,
+                })
+            })();
+            let shown = shown.filter(|_| counter_type != Unknown(9101));
+            let from_key = StreamCounterKey::from_key(counter_type, key);
+            assert_eq!(from_key, shown, "{counter_type:?}: {label}");
+            if from_key.is_some() {
+                assert_eq!(
+                    StreamCounterKey::from_key(counter_type, &key[..15]),
+                    None,
+                    "a key that is cut off"
+                );
+                seen.push(counter_type);
+            }
+        });
+    for counter_type in [
+        PublisherLimit,
+        SenderPosition,
+        ReceiverHwm,
+        SubscriptionPosition,
+        ReceiverPosition,
+        SenderLimit,
+        PerImage,
+        PublisherPosition,
+        SenderBpe,
+        FcNumReceivers,
+        SenderNaksReceived,
+        ReceiverNaksSent,
+    ] {
+        assert!(seen.contains(&counter_type), "{counter_type:?} is missing: {seen:?}");
+    }
+
+    let own_limit = StreamCounterKey {
+        registration_id: publication.original_registration_id().unwrap(),
+        session_id: publication.session_id(),
+        stream_id: 9120,
+    };
+    let found = client.counters_reader().find_by_counter_type(PublisherLimit, |key| {
+        StreamCounterKey::from_key(PublisherLimit, key) == Some(own_limit)
+    });
+    let limit_id = publication.get_constants().unwrap().publication_limit_counter_id();
+    assert_eq!(found, Some(limit_id));
+}
+
 #[test]
 fn a_dropped_counter_gives_its_record_back_to_the_driver() {
     let driver = driver();
@@ -153,6 +229,73 @@ fn the_image_position_follows_each_controlled_action() {
     assert_eq!(scripted_poll(&[CONTINUE]), [7]);
     assert_eq!(image.position(), ends[2]);
     assert!(scripted_poll(&[]).is_empty());
+}
+
+/// Single and fragmented messages over the ends of several terms, read as fragments and through an
+/// assembler. `get_values` is C's own copy of the header
+#[test]
+fn a_header_says_where_its_message_starts_and_which_fragment_it_is() {
+    use bindings::{AERON_DATA_HEADER_BEGIN_FLAG as BEGIN, AERON_DATA_HEADER_END_FLAG as END};
+    const TERM: i64 = 64 * 1024;
+
+    let driver = driver();
+    let client = client_for(&driver);
+    let add = |stream| client.add_subscription(c"aeron:ipc", stream, TIMEOUT).unwrap();
+    let (fragments, whole) = (add(9118), add(9118));
+    let publication = client
+        .add_publication(c"aeron:ipc?term-length=64k", 9118, TIMEOUT)
+        .unwrap();
+    eventually("both subscriptions to connect", || {
+        (fragments.is_connected() && whole.is_connected()).then_some(())
+    });
+
+    let mut assembler = AeronFragmentClosureAssembler::new().unwrap();
+    let (mut first_bytes, mut previous_end) = (Vec::new(), 0);
+    while previous_end < 3 * TERM {
+        let payload = vec![7; if first_bytes.len() % 2 == 0 { 24 } else { 5_000 }];
+        let end = publish(&publication, &payload);
+        let mut seen = Vec::new();
+        eventually("every fragment", || {
+            let handler = |_: &[u8], header: &AeronHeader| {
+                let values = header.get_values().unwrap();
+                let (frame, shift) = (values.frame(), values.position_bits_to_shift());
+                let start =
+                    logbuffer::compute_position(frame.term_id(), frame.term_offset(), shift, values.initial_term_id());
+                assert_eq!((header.start_position(), header.flags()), (start, frame.flags()));
+                seen.push((start, header.position(), header.flags()));
+            };
+            fragments.poll_fragments(handler, 10).unwrap();
+            seen.last().is_some_and(|last| last.1 == end).then_some(())
+        });
+        let mut message = None;
+        eventually("the whole message", || {
+            let handler = |data: &[u8], header: &AeronHeader| {
+                assert_eq!(data, payload);
+                message = Some((header.start_position(), header.position(), header.flags()));
+            };
+            assembler.poll(&whole, handler, 10).unwrap();
+            message
+        });
+
+        let start = seen[0].0;
+        assert_eq!(message, Some((start, end, BEGIN | END)));
+        let flags: Vec<u8> = seen.iter().map(|fragment| fragment.2).collect();
+        match flags[..] {
+            [only] => assert_eq!((payload.len(), only), (24, BEGIN | END)),
+            [first, ref middle @ .., last] => {
+                assert_eq!((payload.len(), first, last), (5_000, BEGIN, END));
+                assert!(middle.iter().all(|flags| *flags == 0), "{flags:?}");
+            }
+            [] => unreachable!(),
+        }
+        assert!(seen.windows(2).all(|pair| pair[0].1 == pair[1].0), "{seen:?}");
+        // Only the padding at the end of a term can lie between two messages
+        assert!(start == previous_end || start % TERM == 0, "{previous_end} {start}");
+        first_bytes.push(start);
+        previous_end = end;
+    }
+    let after_a_term = first_bytes.iter().filter(|start| *start % TERM == 0).count();
+    assert_eq!(after_a_term, 4, "the first message, and one after the end of each term");
 }
 
 #[test]
@@ -403,13 +546,102 @@ fn malformed_channels_fail_before_the_timeout() {
     assert!(started.elapsed() < TIMEOUT / 2);
 }
 
+/// The driver closes an address when its last subscription has gone, and refuses a new one until its
+/// receiver thread has let go. That thread stands still here, so the address stays in that state.
+#[test]
+fn an_address_that_the_driver_still_closes_is_tried_again_until_the_timeout() -> Result<(), AeronCError> {
+    struct Held(Arc<AtomicBool>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let hold = Arc::new(AtomicBool::new(false));
+    let holds = Arc::new(AtomicBool::new(false));
+    let (asked, answer) = (Arc::clone(&hold), Arc::clone(&holds));
+    let receiver = move |_: i32| {
+        while asked.load(Ordering::Acquire) {
+            answer.store(true, Ordering::Release);
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+    };
+    let strategies = DriverIdleStrategies::default().with(IdleStrategyRole::Receiver, receiver);
+    let context = AeronDriverContext::with_idle_strategies(strategies)?;
+    context.set_threading_mode(AeronThreadingMode::Dedicated)?;
+    let driver = EmbeddedDriver::launch_with_context(context)?;
+    let client = client_for(&driver);
+    let port = ergo_aeron::testing::find_unused_udp_port(24300).unwrap();
+    let channel = format!("aeron:udp?endpoint=127.0.0.1:{port}").into_c_string();
+    let first = client.add_subscription(&channel, 9117, TIMEOUT)?;
+
+    hold.store(true, Ordering::Release);
+    let held = Held(hold);
+    eventually("the receiver thread to stand still", || {
+        holds.load(Ordering::Acquire).then_some(())
+    });
+    drop(first);
+    let pending = client.async_add_subscription(&channel, 9117)?;
+    let refused = eventually("the refusal", || pending.poll().err());
+    assert_eq!(
+        refused.driver_code(),
+        Some(AeronDriverErrorCode::ResourceTemporarilyUnavailable),
+        "{refused:?}"
+    );
+    assert!(refused.is_retryable() && !refused.is_unrecoverable(), "{refused:?}");
+
+    // A connection to an Archive adds a subscription for the answers, here on the same address
+    let archive = AeronArchiveContext::new()?;
+    archive.set_aeron(&client)?;
+    archive.set_control_request_channel(c"aeron:ipc")?;
+    archive.set_control_response_channel(&channel)?;
+    let timeout = Duration::from_millis(200);
+    let add = || client.add_subscription(&channel, 9117, timeout).err();
+    let connect = || archive.connect(timeout).err();
+    for call in [&add as &dyn Fn() -> Option<AeronCError>, &connect] {
+        let started = Instant::now();
+        let error = call().unwrap();
+        let waited = started.elapsed();
+        assert_eq!(error.kind(), AeronErrorType::TimedOut, "{error:?}");
+        // A loaded host can stall this thread for a second
+        assert!((timeout..TIMEOUT / 2).contains(&waited), "{waited:?}");
+    }
+
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+    });
+    client.add_subscription(&channel, 9117, TIMEOUT)?;
+    release.join().unwrap();
+    Ok(())
+}
+
+/// Only this answer of the driver is worth another try. An `errno` of the same number is another error.
+#[test]
+fn a_driver_code_is_one_that_the_driver_sent() {
+    use AeronDriverErrorCode::*;
+    let native = |code| AeronCError::from(AeronErrorType::Native(code));
+    let closing = native(-ResourceTemporarilyUnavailable.code());
+    assert_eq!(closing.driver_code(), Some(ResourceTemporarilyUnavailable));
+    assert!(closing.is_retryable());
+    for code in [InvalidChannel, UnknownHost, StorageSpace, GenericError] {
+        assert_eq!(native(-code.code()).driver_code(), Some(code));
+        assert!(!native(-code.code()).is_retryable(), "{code:?}");
+    }
+    let client_error = AeronErrorType::ClientErrorDriverBufferFull.code();
+    for code in [1, ResourceTemporarilyUnavailable.code(), 0, client_error, i32::MIN] {
+        assert_eq!(native(code).driver_code(), None, "{code}");
+        assert_eq!(native(code).is_retryable(), code == client_error, "{code}");
+    }
+    assert_eq!(AeronCError::from_code(-1).driver_code(), None);
+    assert_eq!(AeronCError::with_message(-1, "from Rust").driver_code(), None);
+}
+
 #[test]
 fn resources_report_closed_once_the_driver_is_lost() -> Result<(), AeronCError> {
     let driver = driver();
     let default_client = Aeron::connect_dir(driver.dir())?;
     assert!(default_client.last_error().is_none());
     let context = context_for(&driver);
-    context.set_driver_timeout_ms(1_000).unwrap();
     // The conductor reports the driver timeout here instead of printing it. The poll loop
     // reads the count with one atomic load, so it never waits on the handler's mutex
     let errors = Arc::new(AtomicUsize::new(0));
@@ -484,6 +716,64 @@ fn is_driver_active_tells_a_running_driver_from_a_killed_one() {
     drop(driver);
     assert!(!Aeron::is_driver_active(&running, long), "it has stopped");
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn check_driver_says_why_no_driver_runs() -> Result<(), Box<dyn std::error::Error>> {
+    const EINVAL: i32 = 22;
+    const EACCES: i32 = 13;
+    let long = Duration::from_secs(60);
+    let directory = std::env::temp_dir().join(format!("ergo-aeron-check-driver-{}", Aeron::nano_clock()));
+    let (dir, file) = (directory.to_string_lossy().into_c_string(), directory.join("cnc.dat"));
+    let refused = |timeout: Duration, kind: AeronErrorType, text: &str| {
+        let started = Instant::now();
+        let error = Aeron::check_driver(&dir, timeout).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1), "it waited");
+        assert_eq!(error.kind(), kind, "{error}");
+        assert!(error.message().unwrap().contains(text), "{error}");
+    };
+    let not_yet = AeronErrorType::ClientErrorDriverTimeout;
+    let named = file.display().to_string();
+    refused(long, not_yet, &format!("no media driver has made {named}"));
+
+    let driver = EmbeddedDriver::launch_with(|context| {
+        context.set_dir(&dir)?;
+        context.set_dir_delete_on_shutdown(false)?;
+        Ok(())
+    })?;
+    Aeron::check_driver(&dir, long)?;
+    driver.stop()?;
+    refused(long, not_yet, "has stopped");
+
+    // As a driver that was killed
+    let other_driver = self::driver();
+    std::fs::copy(std::path::Path::new(other_driver.dir()).join("cnc.dat"), &file)?;
+    Aeron::check_driver(&dir, long)?;
+    std::thread::sleep(Duration::from_millis(2));
+    refused(Duration::ZERO, not_yet, "ms old");
+
+    // The file starts with the version, and the driver writes that last
+    let mut content = std::fs::read(&file)?;
+    content[..4].copy_from_slice(&[0; 4]);
+    std::fs::write(&file, &content)?;
+    refused(long, not_yet, &format!("is starting, and has not finished {named}"));
+    // SAFETY: the call only packs its arguments into an integer.
+    let version = unsafe { bindings::aeron_semantic_version_compose(99, 0, 0) };
+    content[..4].copy_from_slice(&version.to_ne_bytes());
+    std::fs::write(&file, &content)?;
+    refused(long, AeronErrorType::Native(EINVAL), "version not compatible");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))?;
+        // The mode bits do not stop root
+        if std::fs::File::open(&file).is_err() {
+            refused(long, AeronErrorType::Native(EACCES), &format!("cannot read {named}"));
+        }
+    }
+    std::fs::remove_dir_all(&directory)?;
+    Ok(())
 }
 
 /// A monitoring sidecar mounts the driver's directory read-only. `AeronCnc` and
@@ -583,7 +873,73 @@ fn a_late_invoker_client_names_its_own_timeout_and_not_the_drivers() -> Result<(
     assert_eq!(error.kind(), AeronErrorType::ClientErrorConductorServiceTimeout);
     let service_timeout = bindings::AERON_CLIENT_ERROR_CONDUCTOR_SERVICE_TIMEOUT;
     assert_eq!(*codes.lock().unwrap(), [0, service_timeout]);
+    assert_eq!(client.error_count(), 2);
     Ok(())
+}
+
+/// One loop serves both kinds of client. Nothing else runs the conductor of the second one
+#[test]
+fn do_work_drives_a_client_of_either_mode_and_says_why_it_closed() -> Result<(), AeronCError> {
+    for invoker in [false, true] {
+        let driver = driver();
+        let context = context_for(&driver);
+        // SAFETY: this thread makes every client call and drops the client.
+        unsafe { context.set_use_conductor_agent_invoker(invoker)? };
+        let client = Aeron::new(&context)?;
+        client.start()?;
+        assert_eq!(client.main_do_work().is_ok(), invoker);
+        let pending = client.async_add_publication(c"aeron:ipc", 9119)?;
+        let _publication = eventually("the driver's answer", || {
+            let work = client.do_work().unwrap();
+            assert!(invoker || work == 0, "{work}");
+            pending.poll().unwrap()
+        });
+
+        driver.stop()?;
+        let error = eventually("the reason", || {
+            // A conductor thread closes the client just before it reports why
+            let error = client.do_work().err()?;
+            (error.kind() != AeronErrorType::ClientErrorClientIllegalState).then_some(error)
+        });
+        assert_eq!(error.kind(), AeronErrorType::ClientErrorDriverTimeout, "{error}");
+        assert!(
+            error.message().unwrap().contains("MediaDriver has been shutdown"),
+            "{error}"
+        );
+        assert_eq!(client.do_work(), Err(error), "every later call says the same");
+    }
+    Ok(())
+}
+
+/// The client never starts, so this test is the only one that reports errors, as C's conductor does
+#[test]
+fn the_error_count_says_how_many_errors_came_since_the_last_look() {
+    let driver = driver();
+    let context = context_for(&driver);
+    let handled = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&handled);
+    let count = move |_: i32, _: &str| _ = counted.fetch_add(1, Ordering::Relaxed);
+    context.set_error_handler(Some(count)).unwrap();
+    let client = Aeron::new(&context).unwrap();
+    let report = |message: &std::ffi::CStr| {
+        let native = context.get_inner();
+        // SAFETY: the context is live, and its handler gets its own client data and a C string.
+        unsafe {
+            let handler = bindings::aeron_context_get_error_handler(native).unwrap();
+            let clientd = bindings::aeron_context_get_error_handler_clientd(native);
+            handler(clientd, bindings::AERON_ERROR_CODE_GENERIC_ERROR, message.as_ptr());
+        }
+    };
+    let latest = || client.last_error().and_then(|error| error.message().map(str::to_owned));
+
+    assert_eq!((client.error_count(), latest()), (0, None));
+    report(c"first");
+    assert_eq!((client.error_count(), latest().as_deref()), (1, Some("first")));
+    report(c"second");
+    report(c"third");
+    assert_eq!((client.error_count(), latest().as_deref()), (3, Some("third")));
+    assert_eq!(client.clone().error_count(), 3, "a look changes nothing");
+    assert_eq!(handled.load(Ordering::Relaxed), 3);
 }
 
 #[test]

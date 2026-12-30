@@ -528,6 +528,11 @@ impl LatestError {
         self.generation.store(generation + 2, Release);
     }
 
+    fn count(&self) -> u64 {
+        // `record` adds one before it writes and one after
+        self.generation.load(std::sync::atomic::Ordering::Acquire) / 2
+    }
+
     fn read(&self) -> Option<AeronCError> {
         use std::sync::atomic::Ordering::Acquire;
         loop {
@@ -808,6 +813,32 @@ impl Aeron {
         self.inner.get_dependency::<ResourceRef<LatestError>>()?.read()
     }
 
+    /// How many errors the conductor has reported, including those delivered to a custom handler.
+    ///
+    /// A loop that remembers the count sees new errors without a handler of its own:
+    ///
+    /// ```no_run
+    /// # use ergo_aeron::*;
+    /// fn report_errors(client: &Aeron, seen: &mut u64) {
+    ///     let count = client.error_count();
+    ///     if count != *seen {
+    ///         let latest = client.last_error().map(|error| error.to_string());
+    ///         eprintln!("{} new Aeron errors, the latest: {latest:?}", count - *seen);
+    ///         *seen = count;
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Only the latest text is kept, so the count also says how many you missed. Aeron reports some
+    /// faults twice, such as a driver that was killed, and both reports count.
+    ///
+    /// Cost: every call takes a mutex. Call it now and then, not on each pass of a busy loop.
+    pub fn error_count(&self) -> u64 {
+        self.inner
+            .get_dependency::<ResourceRef<LatestError>>()
+            .map_or(0, |latest| latest.count())
+    }
+
     /// Check for client loss on an idle cycle. C marks the client closed just
     /// before delivering the final error, so a racing read can see closure first.
     /// [`AeronErrorType::ClientErrorClientIllegalState`] means that C has not named the cause yet:
@@ -819,6 +850,48 @@ impl Aeron {
         } else {
             Ok(())
         }
+    }
+
+    /// Runs the conductor of a client in agent-invoker mode, and returns how much work it did. For a
+    /// client with a conductor thread, it only does what [`Self::check_open`] does.
+    ///
+    /// Call it on each pass of a loop that is given a client and does not know its mode:
+    ///
+    /// ```no_run
+    /// # use ergo_aeron::*;
+    /// # fn on_message(_message: &[u8], _header: &AeronHeader) {}
+    /// # fn pass(client: &Aeron, subscription: &AeronSubscription) -> Result<i32, AeronCError> {
+    /// let fragments = subscription.poll_fragments(on_message, 10)?;
+    /// Ok(fragments + client.do_work()?)
+    /// # }
+    /// ```
+    ///
+    /// In agent-invoker mode, call it only from the thread that makes every other call on this client.
+    ///
+    /// Cost: two short calls into C more than [`Self::main_do_work`], which is for a loop that knows that
+    /// its client is in agent-invoker mode.
+    ///
+    /// # Errors
+    ///
+    /// The client has closed. The error names the cause, as for [`Self::check_open`].
+    #[inline]
+    pub fn do_work(&self) -> Result<i32, AeronCError> {
+        // SAFETY: this handle keeps the client open, and the client its context.
+        if !unsafe { aeron_context_get_use_conductor_agent_invoker(aeron_context(self.get_inner())) } {
+            return if self.is_closed() {
+                Err(self.why_closed())
+            } else {
+                Ok(0)
+            };
+        }
+        self.main_do_work().map_err(|error| self.why_no_work(error))
+    }
+
+    // Out of line, so that the compiler still inlines `do_work` into the loop around it
+    #[cold]
+    #[inline(never)]
+    fn why_no_work(&self, error: AeronCError) -> AeronCError {
+        self.check_open().err().unwrap_or(error)
     }
 
     #[cold]
@@ -853,14 +926,77 @@ impl Aeron {
     /// at once.
     ///
     /// `false` can also mean that this process may not read the driver's files, or that the driver is an
-    /// incompatible version. [`AeronCnc::read`] returns the error.
+    /// incompatible version. [`Self::check_driver`] returns the reason.
     ///
     /// Cost: it maps the driver's `cnc.dat` and closes it again.
     pub fn is_driver_active(aeron_dir: &std::ffi::CStr, timeout: std::time::Duration) -> bool {
-        // C's function of this name waits for a driver that is starting, and needs to write to the file
+        Self::check_driver(aeron_dir, timeout).is_ok()
+    }
+
+    /// [`Self::is_driver_active`] that says why no driver runs in `aeron_dir`. It looks once, never waits,
+    /// and needs no client.
+    ///
+    /// ```no_run
+    /// # use ergo_aeron::*;
+    /// # use std::time::Duration;
+    /// # fn pass(client: &mut Option<Aeron>) -> Result<(), AeronCError> {
+    /// if client.is_none() {
+    ///     match Aeron::check_driver(c"/dev/shm/aeron-app", Duration::from_secs(3)) {
+    ///         Ok(()) => *client = Some(Aeron::connect_dir("/dev/shm/aeron-app")?),
+    ///         // Look again on the next pass
+    ///         Err(error) if error.kind() == AeronErrorType::ClientErrorDriverTimeout => {}
+    ///         Err(error) => return Err(error),
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// A client must also be able to write to the driver's files. This does not check that, because a
+    /// monitor only reads.
+    ///
+    /// # Errors
+    ///
+    /// The message names the file or the age of the heartbeat.
+    ///
+    /// - [`AeronErrorType::ClientErrorDriverTimeout`]: no driver has started there, it is still starting, it
+    ///   has stopped, or its last heartbeat is older than `timeout`. Look again later.
+    /// - Any other: waiting does not help. This process may not read the driver's files, or the driver is
+    ///   an incompatible version.
+    pub fn check_driver(aeron_dir: &std::ffi::CStr, timeout: std::time::Duration) -> Result<(), AeronCError> {
+        // C's `aeron_is_driver_active` waits for a driver that is starting, and needs to write to the file
         let mut heartbeat = None;
-        let _ = AeronCnc::read(aeron_dir, |cnc| heartbeat = cnc.driver_heartbeat_ms());
-        heartbeat.is_some_and(|heartbeat| Self::epoch_clock() - heartbeat <= duration_to_millis(timeout) as i64)
+        AeronCnc::read(aeron_dir, |cnc| heartbeat = cnc.driver_heartbeat_ms()).map_err(|error| {
+            if error.kind() == AeronErrorType::ClientErrorDriverTimeout {
+                Self::why_no_cnc(aeron_dir)
+            } else {
+                error
+            }
+        })?;
+        let reason = match heartbeat.map(|heartbeat| Self::epoch_clock() - heartbeat) {
+            Some(age) if age <= duration_to_millis(timeout) as i64 => return Ok(()),
+            Some(age) => format!("the last heartbeat of the media driver is {age} ms old"),
+            None => "the media driver has stopped".into(),
+        };
+        Err(AeronCError::with_message(
+            AeronErrorType::ClientErrorDriverTimeout.code(),
+            reason,
+        ))
+    }
+
+    /// Why C finds no complete `cnc.dat`. It takes a file that it may not read for a missing one.
+    #[cold]
+    fn why_no_cnc(aeron_dir: &std::ffi::CStr) -> AeronCError {
+        let file = std::path::Path::new(&*aeron_dir.to_string_lossy()).join("cnc.dat");
+        let reason = match std::fs::File::open(&file) {
+            Ok(_) => "a media driver is starting, and has not finished",
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "no media driver has made",
+            Err(error) => {
+                let cause = error.raw_os_error().unwrap_or_default();
+                return AeronCError::native(-1, cause, format!("cannot read {}: {error}", file.display()));
+            }
+        };
+        let message = format!("{reason} {}", file.display());
+        AeronCError::with_message(AeronErrorType::ClientErrorDriverTimeout.code(), message)
     }
 
     /// Create a `Aeron` client struct and initialize from the `AeronContext` struct.
@@ -1217,6 +1353,23 @@ impl<S: ResourceStorage<aeron_header_t>> AeronHeader<S> {
     pub fn term_offset(&self) -> i32 {
         self.frame_values().term_offset
     }
+
+    /// Flags of this fragment. [`bindings::AERON_DATA_HEADER_BEGIN_FLAG`] marks the first fragment of a
+    /// message, and [`bindings::AERON_DATA_HEADER_END_FLAG`] the last. A message in one fragment, or from
+    /// an assembler, has both.
+    #[inline]
+    pub fn flags(&self) -> u8 {
+        self.frame_values().frame_header.flags
+    }
+
+    /// Where this fragment starts in the stream. [`Self::position`] is where it ends. From an
+    /// assembler, both are of the whole message.
+    ///
+    /// Store this position to read the message again, for example with a replay that starts here.
+    #[inline]
+    pub fn start_position(&self) -> i64 {
+        self.position() - i64::from(self.next_term_offset() - self.term_offset())
+    }
 }
 
 impl AeronCncMetadata {
@@ -1333,17 +1486,14 @@ impl<'a> RegistrationWait<'a> {
     /// Checks the time before every attempt but the first, so a zero timeout still tries once
     fn wait<T>(
         &mut self,
-        invoker: Option<&Aeron>,
+        client: Option<&Aeron>,
         mut attempt: impl FnMut() -> Result<Option<T>, AeronCError>,
     ) -> Result<T, AeronCError> {
         loop {
             if let Some(value) = attempt()? {
                 return Ok(value);
             }
-            let work = match invoker {
-                Some(client) => client.main_do_work()?,
-                None => 0,
-            };
+            let work = client.map_or(Ok(0), Aeron::do_work)?;
             self.idle.idle(work);
             if self.start.elapsed() >= self.timeout {
                 return Err(AeronErrorType::TimedOut.into());
@@ -1362,7 +1512,7 @@ impl<'a> RegistrationWait<'a> {
             return Err(AeronErrorType::TimedOut.into());
         }
         let mut pending = None;
-        self.wait(client.uses_agent_invoker().then_some(client), || {
+        self.wait(Some(client), || {
             let result = match &pending {
                 None => submit().map(|request| {
                     pending = Some(request);
@@ -1371,14 +1521,8 @@ impl<'a> RegistrationWait<'a> {
                 Some(request) => poll(request),
             };
             match result {
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        AeronErrorType::ClientErrorBufferFull | AeronErrorType::ClientErrorDriverBufferFull
-                    ) =>
-                {
-                    // A rejected command never reached the driver. A failed poll
-                    // consumed the request, so retry with a fresh registration.
+                // A failed poll consumed the request, so this sends a new one
+                Err(error) if error.is_retryable() => {
                     pending = None;
                     Ok(None)
                 }
@@ -1412,15 +1556,6 @@ impl AeronAsyncDestination {
         let outcome = AeronCError::check_status(result);
         owner.mark_resource_released();
         outcome.map(|_| Some(()))
-    }
-}
-
-impl<S: ResourceStorage<aeron_t>> Aeron<S> {
-    /// Whether the calling thread drives the conductor. In this mode blocking
-    /// helpers must call [`Self::main_do_work`] while they wait.
-    #[inline]
-    fn uses_agent_invoker(&self) -> bool {
-        self.context().get_use_conductor_agent_invoker()
     }
 }
 
@@ -4083,12 +4218,17 @@ mod aeron_custom_tests {
     }
 }
 
-// Native(_), the bare code -1 and Unknown(_) are intentionally neither retryable nor unrecoverable:
-// they could mean anything, so the caller must decide (treat as fatal if unsure).
+// Any other Native(_), the bare code -1 and Unknown(_) are intentionally neither retryable nor
+// unrecoverable: they could mean anything, so the caller must decide (treat as fatal if unsure).
 impl AeronErrorType {
-    /// Transient. Retry the operation (back off first): back-pressure, admin action, a full
-    /// client buffer, or a polling timeout.
+    /// Transient. Retry the operation until a deadline of yours, and back off first:
+    ///
+    /// - Back-pressure, an admin action, a full client buffer, or a polling timeout.
+    /// - [`AeronDriverErrorCode::ResourceTemporarilyUnavailable`]: the media driver is still closing
+    ///   the address that you ask for. That takes some milliseconds after its last user has gone. A
+    ///   call that sends a request and waits, such as [`Aeron::add_subscription`], retries it for you.
     pub fn is_retryable(&self) -> bool {
+        const STILL_CLOSING: i32 = -AERON_ERROR_CODE_RESOURCE_TEMPORARILY_UNAVAILABLE;
         matches!(
             self,
             Self::PublicationBackPressured
@@ -4096,12 +4236,13 @@ impl AeronErrorType {
                 | Self::ClientErrorBufferFull
                 | Self::ClientErrorDriverBufferFull
                 | Self::TimedOut
+                | Self::Native(STILL_CLOSING)
         )
     }
 
     /// Definitively terminal, so retrying will not help. The publication is closed / exhausted /
     /// errored, or the driver or client has timed out (effectively dead). Not exhaustive: an
-    /// ambiguous code (`Native` / `Unknown`) is neither retryable nor unrecoverable.
+    /// ambiguous code (most `Native` ones, and `Unknown`) is neither retryable nor unrecoverable.
     #[allow(deprecated)] // the bare code -6 is a failed publish too
     pub fn is_unrecoverable(&self) -> bool {
         matches!(
@@ -4129,6 +4270,32 @@ impl AeronCError {
     /// Not exhaustive: ambiguous codes are neither retryable nor unrecoverable.
     pub fn is_unrecoverable(&self) -> bool {
         self.kind().is_unrecoverable()
+    }
+
+    /// Why the media driver refused a request, such as [`AeronDriverErrorCode::UnknownHost`], or
+    /// `None` if the error is not one of the driver's.
+    ///
+    /// ```no_run
+    /// # use ergo_aeron::*;
+    /// # fn add(client: &Aeron, channel: &std::ffi::CStr) -> Result<AeronPublication, AeronCError> {
+    /// let added = client.add_publication(channel, 1001, std::time::Duration::from_secs(5));
+    /// if let Err(error) = &added
+    ///     && error.driver_code() == Some(AeronDriverErrorCode::StorageSpace)
+    /// {
+    ///     eprintln!("the driver's shared memory is full");
+    /// }
+    /// # added }
+    /// ```
+    ///
+    /// After an Archive request, `InvalidChannel` can also mean that the request was not sent. Aeron
+    /// has one number for both, so read [`Self::message`].
+    pub fn driver_code(&self) -> Option<AeronDriverErrorCode> {
+        // C's client negates the driver's code, which tells it from an `errno`
+        let code = self.native_code().filter(|code| *code < 0)?.checked_neg()?;
+        match AeronDriverErrorCode::from_code(code) {
+            AeronDriverErrorCode::Unknown(_) => None,
+            known => Some(known),
+        }
     }
 }
 

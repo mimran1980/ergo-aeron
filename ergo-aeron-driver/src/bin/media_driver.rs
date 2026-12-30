@@ -6,7 +6,7 @@
 //!
 //! - A stop by SIGTERM or SIGINT exits with status 0. `aeronmd` exits with the signal number.
 //! - SIGHUP also stops it cleanly. It kills `aeronmd`.
-//! - It leaves the driver directory alone when it fails to start. `aeronmd` deletes it if
+//! - It never deletes the directory of another driver when it fails to start. `aeronmd` does if
 //!   `aeron.dir.delete.on.shutdown` is set.
 //! - It does not start when a driver thread cannot run on its CPU. `aeronmd` logs the error and
 //!   runs the thread unpinned.
@@ -142,25 +142,18 @@ fn run_driver() -> i32 {
 
 // ANCHOR: run_driver
 fn run_with_context(context: &AeronDriverContext, exit_status: &Arc<AtomicI32>) -> i32 {
-    // Unlike aeronmd: a driver that fails to start must not delete the directory, which may
-    // belong to a live driver, when the context is freed.
-    let fail = |what| {
-        let _ = context.set_dir_delete_on_shutdown(false);
-        report(what)
-    };
     let on_termination = Arc::clone(exit_status);
     if context
         .set_driver_termination_hook(Some(move || on_termination.store(0, Ordering::Release)))
         .is_err()
     {
-        return fail("context set termination hook");
+        return report("context set termination hook");
     }
     // Before the affinity function, which runs any on-start function an extension sets.
     if install_extensions(context).is_err() {
-        return fail("installing extensions");
+        return report("installing extensions");
     }
     if let Err(error) = context.set_thread_affinity_on_start() {
-        let _ = context.set_dir_delete_on_shutdown(false);
         eprintln!("ERROR: applying cpuset and affinity configuration: {error}");
         return 1;
     }
@@ -170,7 +163,7 @@ fn run_with_context(context: &AeronDriverContext, exit_status: &Arc<AtomicI32>) 
     println!("driver environment before start: {:#?}", inspect_environment(context));
 
     let Ok(driver) = AeronDriver::new(context) else {
-        return fail("driver init");
+        return report("driver init");
     };
     let driver = match driver.start_manual() {
         Ok(driver) => driver,

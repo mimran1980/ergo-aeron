@@ -3432,7 +3432,7 @@ mod tests {
 
         archive.close()?;
 
-        let new_archive = reconnect(&archive_context)?;
+        let new_archive = archive_context.connect(valgrind_timeout(30))?;
         assert!(
             new_archive.get_archive_id() > 0,
             "Reconnected archive should have a valid archive id"

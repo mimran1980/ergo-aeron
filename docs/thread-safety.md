@@ -50,7 +50,7 @@ look, so keep them out of a busy loop:
 | --- | --- | --- |
 | `image_at_index`, `image_by_session_id` | Two allocations | A handle that you keep |
 | `for_each_image`, `with_image_by_session_id` | Two atomic updates for each image they lend | A handle that you keep |
-| `client.last_error` | A lock | `client.check_open` |
+| `client.last_error`, `client.error_count` | A lock | `client.check_open` |
 | `counters.get_counter_value` | Looks the counter up again | `counters.addr_atomic(id)` once, then load it. Once its owner has closed the counter, another one can take the place |
 | `publication.get_archive_position` | A lock and a scan of every counter | [`RecordingProgress::check`](archive-guide.md#waiting-for-a-recording) |
 | `archive.do_work`, `archive.poll_for_error` | A lock in Aeron | `archive.check_open()`. Call `do_work` while you wait for the answer to a request, and else every few seconds |
@@ -78,6 +78,8 @@ while your loop runs can corrupt memory. Set the mode before `Aeron::new`, and n
 - Poll all your subscriptions in this loop. Give the idle strategy the work of the polls and of `main_do_work` together.
 - Calls that wait, such as `add_publication`, run the conductor themselves. After an `async_` call, `poll()` gets no
   answer until your loop calls `main_do_work`.
+- A library that is given a client calls `client.do_work()` on each pass. It works for a client of either mode, and when
+  the client has closed, its error says why.
 - **Do not call `main_idle_strategy` in a trading loop.** With default settings it sleeps for 16 ms whenever its work count
   is 0. Use an idle strategy of your own, as above. Outside this mode, never call it.
 

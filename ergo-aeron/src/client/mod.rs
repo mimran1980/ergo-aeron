@@ -171,6 +171,74 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
     }
 }
 
+/// The stream that a counter belongs to, from the counter's key. The driver gives such a key to each
+/// counter that it keeps for a stream, such as a publisher's limit or a subscriber's position.
+///
+/// ```no_run
+/// # use ergo_aeron::*;
+/// fn print_positions(counters: &AeronCountersReader, stream_id: i32) {
+///     counters.foreach_typed_counter_fn(|value, _id, counter_type, key, _label| {
+///         if let Some(stream) = StreamCounterKey::from_key(counter_type, key)
+///             && stream.stream_id == stream_id
+///         {
+///             println!("{counter_type:?} of session {}: {value}", stream.session_id);
+///         }
+///     });
+/// }
+/// ```
+///
+/// It has no channel, because the key cuts off a long one. The counter's label has more of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StreamCounterKey {
+    /// The original registration ID of the publication, or the registration ID of the subscription or
+    /// image. See [`AeronCountersReader::find_by_stream_registration_id`]
+    pub registration_id: i64,
+    /// The session ID of the stream's publisher
+    pub session_id: i32,
+    /// The stream ID that both sides gave
+    pub stream_id: i32,
+}
+
+// Not in the generator's custom code, because only a driver header has the key's layout
+impl StreamCounterKey {
+    /// Reads the key of a counter of this type. `None` if the driver keeps counters of this type for
+    /// something other than a stream.
+    ///
+    /// Cost: it reads 16 bytes and does not allocate.
+    pub fn from_key(counter_type: AeronCounterTypeId, key: &[u8]) -> Option<Self> {
+        use AeronCounterTypeId::*;
+        type Layout = aeron_stream_position_counter_key_layout_t;
+        // The types that aeron_position.c, the flow control and the congestion control pass to
+        // `aeron_stream_counter_allocate`
+        let of_a_stream = matches!(
+            counter_type,
+            PublisherLimit
+                | SenderPosition
+                | ReceiverHwm
+                | SubscriptionPosition
+                | ReceiverPosition
+                | SenderLimit
+                | PerImage
+                | PublisherPosition
+                | SenderBpe
+                | FcNumReceivers
+                | SenderNaksReceived
+                | ReceiverNaksSent
+        );
+        if !of_a_stream {
+            return None;
+        }
+        let registration_id = key.get(std::mem::offset_of!(Layout, registration_id)..)?;
+        let session_id = key.get(std::mem::offset_of!(Layout, session_id)..)?;
+        let stream_id = key.get(std::mem::offset_of!(Layout, stream_id)..)?;
+        Some(Self {
+            registration_id: i64::from_ne_bytes(*registration_id.first_chunk()?),
+            session_id: i32::from_ne_bytes(*session_id.first_chunk()?),
+            stream_id: i32::from_ne_bytes(*stream_id.first_chunk()?),
+        })
+    }
+}
+
 /// `aeron_init`, without the stale mapping C leaves in the context when it fails to connect.
 ///
 /// C unmaps `cnc.dat` on a failed attempt and keeps its address, so `aeron_context_close` would

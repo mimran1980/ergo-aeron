@@ -42,7 +42,7 @@ works. The last column is the time between the failure and the moment when you s
 | The same, with `MediaDriver has been shutdown` | The same | – | The driver stopped cleanly | 0.5 seconds |
 | `ClientErrorConductorServiceTimeout` or `ClientErrorClientTimeout` | The same | – | **The driver is fine.** Your own process was frozen for more than 10 seconds, for example with its virtual machine | At once when it goes on |
 | Nothing, after only your loop stood still for some seconds | Nothing | All | The client has a thread of its own. In [invoker mode](thread-safety.md#client-agent-invoker) it has none, and closes. After some minutes, the Archive ends its connection, because nobody read it | – |
-| `Aeron::is_driver_active` returns `false` | Nothing. Look again before you create a client | – | No driver runs yet | – |
+| `Aeron::check_driver` returns an error | Nothing. Look again before you create a client | – | No driver runs yet. If the kind is not `ClientErrorDriverTimeout`, your process may not read the driver's files, or the versions do not fit | – |
 
 **A dead driver or your own pause?** The log tells you. `MediaDriver keepalive: age=10124ms` is a silent driver, so look
 there. `service interval exceeded` and `client timeout from driver` are pauses of your own process. So is
@@ -211,7 +211,7 @@ Four calls wait although they do not look like it. The example avoids each:
 
 | Call | Waits for | Instead |
 | --- | --- | --- |
-| `Aeron::new` | The driver, up to the driver timeout | Call `Aeron::is_driver_active` first. One gap stays, see below |
+| `Aeron::new` | The driver, up to the driver timeout | Call `Aeron::check_driver` first. One gap stays, see below |
 | `async_connect` | One answer of the driver. That takes some 30 ms, and up to the driver timeout if the driver is frozen | If the Archive is on your host, set the response channel `aeron:ipc?control-mode=response` |
 | `build` of a persistent subscription | Four answers of the driver | Add the four counters with `async_add_counter`, and pass them to the builder |
 | A request, such as `extend_recording` | The Archive, up to the message timeout | `archive.proxy()` sends the same request and returns. `set_message_retry_attempts(1)` makes it try once. By default it pauses and tries again when the Archive is behind |
@@ -219,7 +219,7 @@ Four calls wait although they do not look like it. The example avoids each:
 On our Mac, every other step then took less than 0.1 ms, also with a dead or frozen driver. These two take longer, and
 come only while nothing can be sent:
 
-- `Aeron::is_driver_active` maps a file, in 0.1 to 5 ms.
+- `Aeron::check_driver` maps a file, in 0.1 to 5 ms.
 - Creating the client took under 1 ms, and 7 to 40 ms right after the driver had started. **If the driver removes its files
   between the look and this call, that one pass takes the whole driver timeout.** The gap is very short, and only a
   driver that restarts at that moment can hit it. No test covers it.

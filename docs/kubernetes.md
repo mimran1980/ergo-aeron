@@ -54,7 +54,7 @@ This makes the flag that SIGTERM clears:
 
 Check it in your message loop, also while the program [connects again](failure-recovery.md). If
 the driver is down, creating a client blocks for the driver timeout, 10 seconds by default, and delays the stop. So first
-check that `Aeron::is_driver_active` returns `true`, as the `failure_recovery` example does.
+look with `Aeron::check_driver`, as the `failure_recovery` example does. Its error says why no driver runs yet.
 
 If you use only `aeron:ipc`, the sender and receiver have nothing to do. Set `AERON_THREADING_MODE=SHARED`, leave out the
 `AFFINITY` and `IDLE_STRATEGY` settings, and give the driver `cpu: "1"`.

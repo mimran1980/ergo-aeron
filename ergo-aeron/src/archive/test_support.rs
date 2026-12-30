@@ -119,35 +119,19 @@ pub fn retry_archive_op<T>(
     deadline: Instant,
     mut op: impl FnMut() -> Result<T, AeronArchiveError>,
 ) -> Result<T, AeronArchiveError> {
-    // The client negates a driver's code, so no `errno` value can match it
-    let channel_closing = AeronArchiveErrorCode::Unknown(-AeronDriverErrorCode::ResourceTemporarilyUnavailable.code());
     loop {
         match op() {
             Err(e)
                 if Instant::now() < deadline
                     && (e.code == AeronArchiveErrorCode::ActiveRecording
                         || e.code.is_resource_exhausted()
-                        || e.code == channel_closing) =>
+                        || AeronCError::from(e.clone()).is_retryable()) =>
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
             result => return result,
         }
     }
-}
-
-/// Connects to the Archive again, and repeats while the driver still closes the channel of the
-/// last connection.
-pub fn reconnect(context: &AeronArchiveContext) -> Result<AeronArchive, AeronArchiveError> {
-    retry_archive_op(Instant::now() + valgrind_timeout(30), || {
-        context
-            .async_connect()
-            .and_then(|connect| connect.poll_blocking(valgrind_timeout(20)))
-            .map_err(|e| AeronArchiveError {
-                code: AeronArchiveErrorCode::from_native_code(e.native_code().unwrap_or(e.code)),
-                message: e.to_string().into(),
-            })
-    })
 }
 
 #[test]

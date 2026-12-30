@@ -20,7 +20,7 @@ your code uses. Read the [migration guide](migrating_from_rusteron.md) first. It
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
 | — | — | `add_static_counter(&self, i32, &[u8], &str, i64, Duration) -> Result<AeronCounter, AeronCError>` | safe |  |
-| `add_subscription(&self, &CStr, i32, Option<&Handler<F, SharedCallback>>, Option<&Handler<F, SharedCallback>>, Duration) -> Result<AeronSubscription, AeronCError>` | safe | `add_subscription(&self, &CStr, i32, Duration) -> Result<AeronSubscription, AeronCError>` | safe | For image handlers use add_subscription_with_handlers. Back off within one timeout. Only buffer-full errors trigger retries. |
+| `add_subscription(&self, &CStr, i32, Option<&Handler<F, SharedCallback>>, Option<&Handler<F, SharedCallback>>, Duration) -> Result<AeronSubscription, AeronCError>` | safe | `add_subscription(&self, &CStr, i32, Duration) -> Result<AeronSubscription, AeronCError>` | safe | For image handlers use add_subscription_with_handlers. Back off within one timeout. Retries while a buffer is full, and while the driver still closes the address. |
 | — | — | `add_subscription_with_handlers(&self, &CStr, i32, Option<&Handler<F, SharedCallback>>, Option<&Handler<F, SharedCallback>>, Duration) -> Result<AeronSubscription, AeronCError>` | safe |  |
 | — | — | `async_add_static_counter(&self, i32, &[u8], &str, i64) -> Result<AeronAsyncAddCounter, AeronCError>` | safe |  |
 | `async_add_subscription(&self, &CStr, i32, Option<&Handler<F, SharedCallback>>, Option<&Handler<F, SharedCallback>>) -> Result<AeronAsyncAddSubscription, AeronCError>` | safe | `async_add_subscription(&self, &CStr, i32) -> Result<AeronAsyncAddSubscription, AeronCError>` | safe | Use async_add_subscription_with_handlers for image callbacks. |
@@ -30,12 +30,15 @@ your code uses. Read the [migration guide](migrating_from_rusteron.md) first. It
 | `async_remove_publication(&self, i64, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | `async_remove_publication(&self, i64, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | Use an owned handle. |
 | `async_remove_subscription(&self, i64, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | `async_remove_subscription(&self, i64, Option<F>) -> Result<Option<SharedHandler<F>>, AeronCError>` | unsafe | Use an owned handle. |
 | `bind(socket, &Sockaddr, address length) -> Result<i32, AeronCError>` | unsafe | `socket_bind(socket, &Sockaddr) -> Result<i32, AeronCError>` | safe | Needs `internals`. The wrapper supplies the address size. The size is fixed to sizeof(sockaddr). No length for larger address structures. |
+| — | — | `check_driver(&CStr, Duration) -> Result<(), AeronCError>` | safe | Looks once. The error says why no driver runs. |
 | — | — | `check_open(&self) -> Result<(), AeronCError>` | safe | For your loop. An error means that the client has closed. |
 | `connect(Option<&str>) -> Result<Aeron, AeronCError>` | safe | `connect_dir(&str) -> Result<Aeron, AeronCError>` | safe | For the default directory use connect_default. |
+| — | — | `do_work(&self) -> Result<i32, AeronCError>` | safe | For a loop that is given a client of either mode. |
 | `err_append(&CStr, &CStr, c_int, &CStr)` | unsafe | `err_append(&CStr, &CStr, c_int, &CStr)` | safe | Needs `internals`. Pass literal text. Percent signs are literal. |
 | `err_set(c_int, &CStr, &CStr, c_int, &CStr)` | unsafe | `err_set(c_int, &CStr, &CStr, c_int, &CStr)` | safe | Needs `internals`. Pass literal text. Percent signs are literal. |
 | `errcode() -> Result<i32, AeronCError>` | safe | `errcode() -> c_int` | safe |  |
 | `errmsg() -> &str` | unsafe | `errmsg_owned() -> String` | safe | Copies the message. Use with_errmsg for a closure. |
+| — | — | `error_count(&self) -> u64` | safe | How many errors the client has reported. |
 | `error_log_exists(&[u8]) -> bool` | safe | `error_log_exists(&[u8]) -> bool` | unsafe | Trusts the lengths in the buffer. Read a running driver's log with AeronCnc::error_log_read. |
 | `error_log_read(&[u8], &Handler<F, P>, i64) -> usize` | safe | `error_log_read(&[u8], &Handler<F, P>, i64) -> usize` | unsafe | Trusts the lengths in the buffer. Read a running driver's log with AeronCnc::error_log_read. |
 | `error_log_read_fn(&[u8], F, i64) -> usize` | safe | `error_log_read_fn(&[u8], F, i64) -> usize` | unsafe | Trusts the lengths in the buffer. Read a running driver's log with AeronCnc::error_log_read_fn. |
@@ -52,9 +55,9 @@ your code uses. Read the [migration guide](migrating_from_rusteron.md) first. It
 | `version_major() -> Result<i32, AeronCError>` | safe | `version_major() -> c_int` | safe |  |
 | `version_minor() -> Result<i32, AeronCError>` | safe | `version_minor() -> c_int` | safe |  |
 | `version_patch() -> Result<i32, AeronCError>` | safe | `version_patch() -> c_int` | safe |  |
-| `add_counter(&self, i32, &[u8], &str, Duration) -> Result<AeronCounter, AeronCError>` | safe | `add_counter(&self, i32, &[u8], &str, Duration) -> Result<AeronCounter, AeronCError>` | safe | Same declaration. Back off within one timeout. Only buffer-full errors trigger retries. |
-| `add_exclusive_publication(&self, &CStr, i32, Duration) -> Result<AeronExclusivePublication, AeronCError>` | safe | `add_exclusive_publication(&self, &CStr, i32, Duration) -> Result<AeronExclusivePublication, AeronCError>` | safe | Same declaration. Back off within one timeout. Only buffer-full errors trigger retries. |
-| `add_publication(&self, &CStr, i32, Duration) -> Result<AeronPublication, AeronCError>` | safe | `add_publication(&self, &CStr, i32, Duration) -> Result<AeronPublication, AeronCError>` | safe | Same declaration. Back off within one timeout. Only buffer-full errors trigger retries. |
+| `add_counter(&self, i32, &[u8], &str, Duration) -> Result<AeronCounter, AeronCError>` | safe | `add_counter(&self, i32, &[u8], &str, Duration) -> Result<AeronCounter, AeronCError>` | safe | Same declaration. Back off within one timeout. Retries while a buffer is full. |
+| `add_exclusive_publication(&self, &CStr, i32, Duration) -> Result<AeronExclusivePublication, AeronCError>` | safe | `add_exclusive_publication(&self, &CStr, i32, Duration) -> Result<AeronExclusivePublication, AeronCError>` | safe | Same declaration. Back off within one timeout. Retries while a buffer is full, and while the driver still closes the address. |
+| `add_publication(&self, &CStr, i32, Duration) -> Result<AeronPublication, AeronCError>` | safe | `add_publication(&self, &CStr, i32, Duration) -> Result<AeronPublication, AeronCError>` | safe | Same declaration. Back off within one timeout. Retries while a buffer is full, and while the driver still closes the address. |
 | `connect_default() -> Result<Aeron, AeronCError>` | safe | `connect_default() -> Result<Aeron, AeronCError>` | safe | Same declaration. Driver loss closes the client. Use exit_on_error on the context for process exit. |
 | `connect_dir(&str) -> Result<Aeron, AeronCError>` | safe | `connect_dir(&str) -> Result<Aeron, AeronCError>` | safe | Same declaration. Driver loss closes the client. Use exit_on_error on the context for process exit. |
 | `parse_duration_ns(&CStr) -> Result<u64, AeronCError>` | safe | `parse_duration_ns(&CStr) -> Result<u64, AeronCError>` | safe | Needs `internals`. Same declaration. Invalid text gives Validation with its own message. |
@@ -197,8 +200,10 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_drive
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
+| — | — | `flags(&self) -> u8` | safe | Reads them in place. |
 | `reserved_value(&self) -> Option<i64>` | safe | `reserved_value(&self) -> i64` | safe |  |
 | `session_id(&self) -> Option<i32>` | safe | `session_id(&self) -> i32` | safe |  |
+| — | — | `start_position(&self) -> i64` | safe | Where the message starts. |
 | `stream_id(&self) -> Option<i32>` | safe | `stream_id(&self) -> i32` | safe |  |
 | `term_id(&self) -> Option<i32>` | safe | `term_id(&self) -> i32` | safe |  |
 | `term_offset(&self) -> Option<i32>` | safe | `term_offset(&self) -> i32` | safe |  |
@@ -233,6 +238,7 @@ Unchanged, but a `Duration` above about 146 years is now cut to that: `set_drive
 | `get_counter_label(&self, i32, usize) -> Result<String, AeronCError>` | safe | `get_counter_label(&self, i32, usize) -> Result<&str, AeronCError>` | unsafe | For a copy use get_counter_label_owned. |
 | — | — | `get_counter_label_owned(&self, i32, usize) -> Result<String, AeronCError>` | safe |  |
 | — | — | `local_addresses(&self, i32) -> Result<Vec<SocketAddr>, AeronCError>` | safe |  |
+| — | — | `StreamCounterKey::from_key(AeronCounterTypeId, &[u8]) -> Option<StreamCounterKey>` | safe | The session ID, stream ID and registration ID in a key. |
 | — | — | `with_counter_key(&self, i32, impl FnOnce(&[u8]) -> R) -> Result<R, AeronCError>` | safe |  |
 | — | — | `with_counter_key_str(&self, i32, impl FnOnce(&str) -> R) -> Result<R, AeronCError>` | safe |  |
 | — | — | `with_counter_label(&self, i32, usize, impl FnOnce(&str) -> R) -> Result<R, AeronCError>` | safe |  |
@@ -679,6 +685,7 @@ Unchanged, but these no longer return an error when the context is already in us
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
+| — | — | `driver_code(&self) -> Option<AeronDriverErrorCode>` | safe | Why the media driver refused a request. |
 | `get_last_err_message(&self) -> &str` | unsafe | `get_last_err_message_owned(&self) -> String` | safe | Copies the message. Use with_last_err_message for a closure. |
 | `kind(&self) -> AeronErrorType` | safe | `kind(&self) -> AeronErrorType` | safe | No longer `const`. Match the native cause, a client error or Validation on failed calls. |
 | — | — | `native_code(&self) -> Option<i32>` | safe |  |
@@ -731,6 +738,7 @@ Unchanged, but these no longer return an error when the context is already in us
 
 | rusteron 0.3.8 | Safe | ergo-aeron | Safe | What to do |
 |---|---|---|---|---|
+| `is_retryable(&self) -> bool` | safe | `is_retryable(&self) -> bool` | safe | Same declaration. Also true while the driver still closes the address that you ask for. |
 | `to_string(&self) -> &str` | safe | `as_str(&self) -> &str` | safe | Use as_str for static text. Display supplies the allocating to_string(). |
 
 ## `testing`

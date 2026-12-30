@@ -418,6 +418,12 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
             "Give the driver a directory that holds nothing else. Each start of a driver deletes the directory with everything in it, unless another driver is running there. With `aeron.dir.delete.on.start` it does not check for one.",
         )],
     ),
+    (
+        "aeron_driver_context_set_dir_delete_on_shutdown",
+        &[Undocumented(
+            "Whether the last clone of this context deletes the directory as it closes. It deletes only a directory that its own driver made, also if that driver never started. A context whose driver was refused, or that never had one, leaves the directory alone.",
+        )],
+    ),
     // aeron_retransmit_handler.c allocates `max_resend` entries for a stream with several receivers
     // and writes the first one without a check. The URI and environment paths allow only 1 to 256
     (
@@ -664,7 +670,16 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
     ("aeron_subscription_block_poll", &[NeverFails, Unwinds]),
     ("aeron_subscription_channel_status", &[ConductorSafe]),
     ("aeron_subscription_constants", &[ConductorSafe]),
-    ("aeron_subscription_controlled_poll", &[NeverFails, Unwinds]),
+    (
+        "aeron_subscription_controlled_poll",
+        &[
+            NeverFails,
+            Unwinds,
+            Undocumented(
+                "`ABORT` and `BREAK` stop one image, which is the stream of one publisher. The same poll goes on with the next image, so return `ABORT` there too if you want to stop.",
+            ),
+        ],
+    ),
     ("aeron_subscription_image_count", &[NeverFails]),
     // Only increments the image's atomic reference count
     (

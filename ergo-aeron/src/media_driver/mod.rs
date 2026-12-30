@@ -425,6 +425,23 @@ fn can_pin_to(cpu: u8) -> std::io::Result<bool> {
     Ok(failed.is_null())
 }
 
+/// Closes a driver context as C does, but lets it delete the directory only if a driver of this
+/// context made that directory. If not, another driver can be running there.
+///
+/// # Safety
+///
+/// As the C function's.
+pub(crate) unsafe fn aeron_driver_context_close(context: *mut aeron_driver_context_t) -> i32 {
+    // SAFETY: the caller's contract. A driver that has made its directory maps a new `cnc.dat` there,
+    // and only this call unmaps it.
+    unsafe {
+        if (*context).cnc_map.addr.is_null() {
+            aeron_driver_context_set_dir_delete_on_shutdown(context, false);
+        }
+        bindings::aeron_driver_context_close(context)
+    }
+}
+
 impl AeronDriver {
     /// The context that this driver runs with, to read its configuration.
     pub fn context(&self) -> Ref<'_, AeronDriverContext> {
@@ -497,13 +514,7 @@ impl AeronDriver {
 
         let dir = aeron_context.get_dir_owned();
         info!("Starting media driver [dir={}]", dir);
-        let driver = Self::new(&aeron_context).map_err(|error| {
-            let error = AeronCError::capture_errmsg(error);
-            // Freeing the context deletes the directory even when init failed because another
-            // driver is live in it.
-            let _ = aeron_context.set_dir_delete_on_shutdown(false);
-            error
-        })?;
+        let driver = Self::new(&aeron_context).map_err(AeronCError::capture_errmsg)?;
         let driver_owner = driver
             .inner
             .as_owned()
@@ -1253,6 +1264,52 @@ mod tests {
         assert!(AeronDriver::launch_embedded(second).is_err());
         assert!(Path::new(&dir).join("cnc.dat").exists());
         live.stop_and_join()?;
+        Ok(())
+    }
+
+    /// Delete-on-shutdown is on in every context here. Only the one whose driver made the directory
+    /// deletes it.
+    #[test]
+    fn a_context_deletes_only_a_directory_that_its_driver_made() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = testing::unique_dir(&AeronDriverContext::new()?);
+        let context = || -> Result<AeronDriverContext, AeronCError> {
+            let context = AeronDriverContext::new()?;
+            context.set_dir(&dir.as_str().into_c_string())?;
+            context.set_dir_delete_on_shutdown(true)?;
+            Ok(context)
+        };
+        let file = Path::new(&dir).join("cnc.dat");
+
+        let first = context()?;
+        let running = AeronDriver::new(&first)?.start()?;
+        let second = context()?;
+        let refused = AeronDriver::new(&second).err().ok_or("two drivers in one directory")?;
+        let refused = refused.capture_errmsg().to_string();
+        assert!(refused.contains("Active media driver detected"), "{refused}");
+        drop(second);
+        assert!(file.exists(), "the refused driver deleted the running one's directory");
+        let client = Aeron::connect_dir(&dir)?;
+        client.add_publication(AERON_IPC_STREAM, 1, Duration::from_secs(5))?;
+        drop(client);
+        running.close()?;
+        drop(first);
+        assert!(!Path::new(&dir).exists(), "the driver's own context left the directory");
+
+        // As after a driver that died
+        std::fs::create_dir(&dir)?;
+        std::fs::write(&file, "")?;
+        drop(context()?);
+        assert!(file.exists(), "a context without a driver deleted the directory");
+
+        std::fs::remove_file(&file)?;
+        let never_started = context()?;
+        drop(AeronDriver::new(&never_started)?);
+        assert!(file.exists(), "a driver makes the directory before it starts");
+        drop(never_started);
+        assert!(
+            !Path::new(&dir).exists(),
+            "a driver that never started left its directory"
+        );
         Ok(())
     }
 

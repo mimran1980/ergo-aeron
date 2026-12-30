@@ -1166,8 +1166,11 @@ fn a_full_shared_memory_refuses_new_streams_and_keeps_existing_ones() {
         let started = Instant::now();
         let refused = client.add_publication(channel, 79, TIMEOUT).unwrap_err();
         assert!(started.elapsed() < TIMEOUT);
-        let code = refused.native_code().map(|code| AeronDriverErrorCode::from_code(-code));
-        assert_eq!(code, Some(AeronDriverErrorCode::StorageSpace), "{refused:?}");
+        assert_eq!(
+            refused.driver_code(),
+            Some(AeronDriverErrorCode::StorageSpace),
+            "{refused:?}"
+        );
         assert!(
             refused.message().unwrap().contains("insufficient usable storage"),
             "{refused:?}"

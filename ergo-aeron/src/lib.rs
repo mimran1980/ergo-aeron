@@ -74,6 +74,9 @@ pub use archive::*;
 mod media_driver;
 #[cfg(feature = "media-driver")]
 pub use media_driver::*;
+// Hides C's function of this name from the wrappers
+#[cfg(feature = "media-driver")]
+use media_driver::aeron_driver_context_close;
 
 /// The names most applications need to connect, publish and poll: `use ergo_aeron::prelude::*;`.
 ///

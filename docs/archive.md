@@ -5,7 +5,7 @@
 The Aeron Archive is a server that records streams to disk and replays them. A **recording** is one session
 of a stream, saved to disk. It has a **recording ID**. A message keeps its **position** in the recording, so you
 can start a replay at a position that `offer` or `header.position()` gave you. That is the end of the message, so the
-replay starts with the next one.
+replay starts with the next one. To get the message itself again, start at `header.start_position()`.
 
 Requests on an `AeronArchive` wait for the Archive's answer. Make them before your loop starts, or send them [without
 waiting](failure-recovery.md#no-step-waits) through `archive.proxy()`.

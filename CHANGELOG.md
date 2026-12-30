@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Added
+
+- **`header.start_position()`** is where a message starts. `position()` is where it ends.
+  - From an assembler, both are of the whole message.
+- **`header.flags()`** reads the flags in place, without the copy that `get_values()` makes.
+- **`client.error_count()`** says how many errors the client has reported.
+  - A loop that remembers the count sees new errors, and needs no error handler.
+- **`Aeron::check_driver(dir, timeout)`** says why no media driver runs in a directory.
+  - No driver yet, or an old heartbeat: the kind is `ClientErrorDriverTimeout`, so look again later.
+  - A file that you may not read, or another version: any other kind. Waiting does not help.
+- **`client.do_work()`** runs the conductor of a client in invoker mode.
+  - With a conductor thread it only looks whether the client is open, so one loop serves both.
+  - When the client has closed, its error says why.
+- **`StreamCounterKey::from_key(counter_type, key)`** reads which stream a counter belongs to.
+  - It gives the session ID, the stream ID and the registration ID.
+- **`AeronCError::driver_code()`** says why the media driver refused a request.
+  - For example `UnknownHost` or `StorageSpace`.
+
+### Fixed
+
+- **A refused media driver could delete the directory of the driver that still runs.**
+  - It happened after `AeronDriver::new` failed with `set_dir_delete_on_shutdown(true)`.
+  - A context now deletes only a directory that its own driver made.
+- **A stream could not be added just after the last one on its address had gone.**
+  - The driver needs some milliseconds to close an address, and refuses it until then.
+  - `add_subscription` and the other calls that wait now try again until their timeout.
+    So does `AeronArchiveContext::connect`.
+  - `is_retryable()` is now `true` for this error, so a loop that asks it needs a deadline.
+
 ## 0.1.2+aeron.1.54.4 - 2026-12-25
 
 ### Added
