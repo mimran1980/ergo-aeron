@@ -49,7 +49,8 @@ To run the conductor's work on your own thread, see [invoker mode](thread-safety
 
 **A call that fails** returns an `AeronCError`. It is a copy, so you can send it to another thread.
 
-- `error.kind()` names the cause. Match on it. A missing driver is `ClientErrorDriverTimeout`.
+- `error.kind()` names the cause. Match on it. A missing driver is `ClientErrorDriverTimeout`. `Native(code)` is a cause
+  without a name: [print the error](#a-bug-or-your-setup) to see it.
 - `error.native_code()` is Aeron's number for the cause, or the operating system's. `error.message()` is Aeron's text.
   Both return an `Option`, because an error from a Rust check has no number.
 - `error.driver_code()` says why the media driver refused a request, such as `UnknownHost` or `StorageSpace`.
@@ -87,14 +88,20 @@ log in it.
 
 ### A bug or your setup?
 
-Aeron's text names a C function, a file and a line, such as `[aeron_archive_poll_for_response, ..client.c:2187]`. That is
-only where Aeron noticed the problem. Most errors come from the setup:
+**Print an error with `{error}`.** `{error:?}` puts its whole text in one line, and so does a `main` that returns it.
+The text has several lines, and one of them gives the cause, such as `term length not a power of 2: length=102400`. The
+names in front, such as `[aeron_archive_poll_for_response, ..client.c:2187]`, are only where Aeron noticed the problem.
+
+Most errors come from the setup:
 
 | You see | Cause |
 | --- | --- |
 | `ClientErrorDriverTimeout` when you connect | No driver runs in that directory, or your user may not write to its files. Compare it with the driver's `AERON_DIR`, and [run both as the same user](media-driver.md#the-driver-directory) |
 | `Active media driver detected` | A driver runs in that directory, or one died there less than 10 seconds ago |
 | `insufficient usable storage`, `No space left on device`, exit by SIGBUS | The driver's shared memory is full. See [the driver directory](media-driver.md#the-driver-directory) |
+| `invalid URI scheme or transport` | The channel does not start with `aeron:ipc` or `aeron:udp?`. `aeron:udp` alone lacks its endpoint |
+| `port invalid`, `port out of range`, `Unable to resolve host` | The `endpoint` is not `host:port`, or no host has that name |
+| `failed to bind` when you add a subscription | The `endpoint` is not an address of the subscriber's own host, or another program uses the port |
 | `NotConnected` that does not end | No subscriber has the same channel and stream ID, or a firewall drops the packets |
 | `existing publication has clashing sessionId` | The old publication with your session ID still exists. Try again later |
 | A crash (`SIGSEGV`) in a program without `unsafe` | A bug in ergo-aeron or Aeron |
@@ -200,6 +207,14 @@ it sends the rest while a receiver is connected, then keeps the log for another 
 That time is called **linger**. An embedded driver ends with your program, so wait until the subscriber has everything.
 If you must know that a message arrived, wait for the receiver's answer, or for the recording.
 
+**A receiver must end cleanly.** Ctrl-C and SIGTERM end a Rust program without dropping anything. The driver then keeps
+the dead subscriber for up to 10 seconds, by default. An IPC publisher whose window is full waits that long, and sends to
+nobody. So catch the signal, end your loop, and let `main` drop the subscription and the client:
+
+```rust,ignore
+{{#include ../ergo-aeron/tests/book_snippets.rs:stop_on_sigterm}}
+```
+
 ## Building channel URIs
 
 `AeronUriStringBuilder` has a method for each setting, so you cannot misspell one. The driver checks the values
@@ -266,8 +281,8 @@ To reconnect:
 1. Drop the client and everything made from it.
 2. Create a new client. **Without a running driver, this blocks** for the driver timeout, and then returns an error. So
    first call `Aeron::is_driver_active(dir, Duration::from_secs(3))` on each pass, until it returns `true`. It looks once
-   and never waits. Try again, but not for ever: a wrong setting fails every time. `Aeron::check_driver` takes the same
-   arguments, and its error says why no driver runs there.
+   and never waits. `dir` is a C string here, such as `&cformat!("{dir}")`. Try again, but not for ever: a wrong setting
+   fails every time. `Aeron::check_driver` takes the same arguments, and its error says why no driver runs there.
 3. Connect to the Archive again, with `async_connect` and `poll`.
 4. Create your publications and subscriptions again, with the `async_add_` calls and `poll`.
 

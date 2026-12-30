@@ -87,14 +87,16 @@ pub mod prelude {
         AERON_IPC_STREAM, Aeron, AeronCError, AeronClaim, AeronClaimError, AeronContext, AeronExclusivePublication,
         AeronFragmentClosureAssembler, AeronHeader, AeronImageLent, AeronOfferError, AeronPublication,
         AeronSubscription, AeronSubscriptionLent, AeronUriStringBuilder, BackoffIdleStrategy, BusySpinIdleStrategy,
-        FragmentAssembler, Handlers, IdleStrategy, SharedHandler,
+        ControlMode, FragmentAssembler, Handlers, IdleStrategy, SharedHandler,
     };
+    // Rust refuses `crate::cformat`, because the macro comes from an `include!`
+    pub use cformat;
 
     #[cfg(feature = "archive")]
     pub use crate::{
         AeronArchive, AeronArchiveContext, AeronArchiveError, AeronArchiveErrorCode, AutoStop,
         PersistentSubscriptionBuilder, PersistentSubscriptionListener, RecordingPos, RecordingProgress, RecordingState,
-        StartPosition, WorkCount,
+        SourceLocation, StartPosition, WorkCount,
     };
 
     #[cfg(feature = "media-driver")]

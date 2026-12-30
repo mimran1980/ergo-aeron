@@ -440,7 +440,8 @@ fn a_zero_timeout_still_polls_once() {
     assert_eq!(publication.stream_id(), 9108);
 }
 
-/// The names that three or more examples use come with the prelude
+/// The names that three or more examples use come with the prelude. Two kinds do not: those of `testing`,
+/// and `SessionId`, which a program's own messages can have too
 #[cfg(all(feature = "archive", feature = "media-driver"))]
 mod prelude_only {
     use ergo_aeron::prelude::*;
@@ -448,6 +449,11 @@ mod prelude_only {
     #[test]
     fn has_the_names_that_examples_use() {
         fn named<T: ?Sized>() {}
+        let port = 40123;
+        let channel = cformat!("aeron:udp?endpoint=localhost:{port}");
+        assert_eq!(channel.as_c_str(), c"aeron:udp?endpoint=localhost:40123");
+        named::<ControlMode>();
+        named::<SourceLocation>();
         named::<AeronFragmentClosureAssembler>();
         named::<AeronUriStringBuilder>();
         named::<AeronImageLent<'static>>();
@@ -461,6 +467,29 @@ mod prelude_only {
         named::<StartPosition>();
         named::<&dyn PersistentSubscriptionListener>();
     }
+}
+
+/// With a handler, nothing else tells a program of a late error. Most programs do not log below `warn`
+#[test]
+fn a_logged_error_shows_at_the_error_level() {
+    struct Seen(std::sync::Mutex<Vec<String>>);
+    impl log::Log for Seen {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            self.0.lock().unwrap().push(record.args().to_string());
+        }
+        fn flush(&self) {}
+    }
+    static SEEN: Seen = Seen(std::sync::Mutex::new(Vec::new()));
+    log::set_logger(&SEEN).unwrap();
+    log::set_max_level(log::LevelFilter::Error);
+
+    AeronErrorHandlerLogger.handle_aeron_error_handler(-209, "cannot extend recording 7");
+    let seen = SEEN.0.lock().unwrap();
+    let shown = |line: &String| line.contains("-209") && line.contains("cannot extend recording 7");
+    assert!(seen.iter().any(shown), "{seen:?}");
 }
 
 #[test]

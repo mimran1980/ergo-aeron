@@ -24,10 +24,11 @@ ergo-aeron = "0.1"
 ergo-sbe = "0.1.47"
 ```
 
-This is the message in `orders.xml`. The symbol is text, so its length varies:
+This is the whole schema, `orders.xml`. Each schema needs the types `messageHeader` and, for text, one like `text`. The
+symbol is text, so its length varies:
 
 ```xml
-{{#include ../samples/sbe/orders.xml:message}}
+{{#include ../samples/sbe/orders.xml}}
 ```
 
 `build.rs` generates the code, and your program includes it as a module:
@@ -76,7 +77,8 @@ This is one turn of a loop that sends and receives. No call in it waits:
 | --- | --- |
 | Know the length of groups, or of groups inside groups | [Buffer sizing](https://mimran1980.github.io/ergon/sbe/core-concepts/buffer-sizing.html) |
 | Let the generated code check the length and commit | [Aeron try_claim](https://mimran1980.github.io/ergon/sbe/recipes/aeron-try-claim.html) |
-| Learn ergo-sbe from the start | [Getting started](https://mimran1980.github.io/ergon/sbe/getting-started.html) |
+| Write and read other kinds of fields | [Encode and decode](https://mimran1980.github.io/ergon/sbe/getting-started/encode-decode.html) |
+| Put a price in a message | [Composites](https://mimran1980.github.io/ergon/sbe/recipes/app-types-composites.html) |
 | Look up a type or method of ergo-sbe | [API reference](https://docs.rs/ergo-sbe) |
 | Send to an Aeron Cluster | [ergo-aeron-cluster](https://mimran1980.github.io/ergon/cluster/overview.html) |
 | See the messages of a running system | [Debug and monitor](debug-and-monitor.md#read-the-messages) |

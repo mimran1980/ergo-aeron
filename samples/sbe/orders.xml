@@ -13,11 +13,9 @@
             <type name="varData" primitiveType="uint8" length="0" characterEncoding="UTF-8"/>
         </composite>
     </types>
-    <!-- ANCHOR: message -->
     <sbe:message name="NewOrder" id="1">
         <field name="orderId" id="1" type="uint64"/>
         <field name="quantity" id="2" type="uint32"/>
         <data name="symbol" id="3" type="text"/>
     </sbe:message>
-    <!-- ANCHOR_END: message -->
 </sbe:messageSchema>

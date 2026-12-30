@@ -197,7 +197,12 @@ const FREE: &str =
 
 const LOCAL_SOCKADDRS: &str = "C writes each address and a NUL into an iovec's `iov_base`, trusting `iov_len` as its size. Every iovec up to the count must point to `iov_len` writable bytes. `local_addresses` returns the same addresses as text.";
 
-const RECORDING_REQUEST: &str = "`Ok` means that the Archive accepted the request, not that it records. It starts when it sees the publication, and can still refuse then: [`Self::do_work`] returns that refusal, or the context's error handler gets it if you set one. So call `do_work` and [`Self::poll_for_recording`] on each pass of your loop, before any other request.";
+// The Archive keeps the subscription after `startRecordingSession` refuses an image. Without auto stop,
+// it also does so in `extendRecordingSession` and after a write error, in `closeRecordingSession`
+// (ArchiveConductor.java). Nothing polls the image then, so the driver holds the publisher
+const RECORDING_REQUEST: &str = "`Ok` means that the Archive took the request. It starts to record when it sees the publication, and can still refuse at that point. [`Self::do_work`] then returns the reason, or the context's error handler gets it if you set one. So call `do_work` and [`Self::poll_for_recording`] on each pass of your loop, before any other request.
+
+**After such a refusal, and when the recording fails later, call [`Self::try_stop_recording_subscription`]** with the ID that this call returned. Otherwise the Archive can stay a subscriber that never reads, and the publisher gets back pressure.";
 
 const REPLAY_CHANNEL: &str = "Keep the context open throughout the borrow, including inside the closure.
 
@@ -256,7 +261,9 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
     (
         "aeron_archive_context_set_error_handler",
         &[Undocumented(
-            "Do not send an Archive request from this callback: the program can hang.",
+            "With a handler, [`AeronArchive::do_work`] no longer returns late errors, such as a refusal to record. Only the handler gets them, so print or store them there.
+
+Do not send an Archive request from this callback: the program can hang.",
         )],
     ),
     (
@@ -265,7 +272,28 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
             "Do not send an Archive request from this callback: the program can hang.",
         )],
     ),
-    ("aeron_archive_extend_recording", &[Undocumented(RECORDING_REQUEST)]),
+    // The header asks for the initial position on "the channel". The Archive drops it from the channel of
+    // this request (`strippedChannelBuilder`): the publication needs it
+    (
+        "aeron_archive_extend_recording",
+        &[
+            WrongDocs(
+                "Continue a recording that has stopped.
+
+It continues only with a publication that starts where the recording ends, and has its session ID, term length and MTU. Set these on the channel of that **publication**, the position with [`AeronUriStringBuilder::set_initial_position`]. The `continue_recording` example shows it.
+
+The Archive refuses a publication that went on in the meantime. Record that one with [`Self::start_recording`], as a new recording.
+
+@param subscription_id_p out param set to the ID of this request, for [`Self::stop_recording_subscription`]
+@param recording_id the recording to continue, from [`Self::find_recording`]
+@param recording_channel the channel of the publication, with its `session-id`. Without that, the Archive also tries the other publishers of the stream and refuses them, which ends this recording (`Enabled`) or stops those publishers (`Disabled`)
+@param recording_stream_id the stream ID of the publication
+@param source_location `Local` for a publication on the Archive's own driver, else `Remote`
+@param auto_stop use `Enabled`: the Archive then also ends this request when it refuses the publication",
+            ),
+            Undocumented(RECORDING_REQUEST),
+        ],
+    ),
     (
         "aeron_archive_find_last_matching_recording",
         &[NullOutput("AERON_NULL_VALUE")],
@@ -732,6 +760,12 @@ const FUNCTIONS: &[(&str, &[FnFact])] = &[
     ),
     // `with_get` would not say what it reads
     ("aeron_uri_string_builder_get", &[MisleadingName("param")]),
+    (
+        "aeron_uri_string_builder_set_initial_position",
+        &[Undocumented(
+            "Make a publication on this channel start at `position` instead of 0. To continue a stopped recording, take all three from its `RecordingDescriptor`: `stop_position`, `initial_term_id` and `term_buffer_length`. See `AeronArchive::extend_recording`.",
+        )],
+    ),
     ("aeron_version_full", &[Text(StringView::Static)]),
     ("aeron_version_gitsha", &[Text(StringView::Static)]),
     ("aeron_version_text", &[Text(StringView::Static)]),

@@ -70,6 +70,8 @@ Your client needs a media driver on its own host. Here it shares the driver that
 - After a [reconnect](client-guide.md#driver-failure-and-reconnecting), call `context.set_aeron(&client)?` with
   the new client before you connect to the Archive again.
 - If the server checks credentials, declare the context with `let mut` and call `context.set_credentials(bytes)`.
+- **Without an error handler, as here, `archive.do_work()?` returns late errors**, such as a refusal to record. With one,
+  [only the handler gets them](archive-guide.md#errors).
 
 ## Record and replay a stream
 
@@ -91,19 +93,18 @@ Then send. The `offer` helper [retries as shown before](client.md#publish-messag
 {{#include ../ergo-aeron/examples/record_and_replay.rs:record}}
 ```
 
-This example does one thing after the other, as a tool can. **The loop of a service must not wait**, so start from the
-[state machine](archive-guide.md#waiting-for-a-recording) instead.
+**The loop of a service must not wait**, as this example does. Start from the [state
+machine](archive-guide.md#waiting-for-a-recording) instead.
 
 - Start the recording first. The Archive records from the moment that it joins the stream.
 - With `AutoStop::Enabled`, the Archive stops when the first publication that it records has closed, **even if others
-  still send on the stream**. For several publishers use `Disabled`, and pass the ID that `start_recording` returned
-  to `stop_recording_subscription`.
+  still send on the stream**. For several publishers use `Disabled`, and
+  [stop the request](#stop-a-recording-and-continue-it) yourself.
 - `SourceLocation::Local` is for a publication on the Archive's own driver. For a stream from another host, use
   `Remote`. The Archive joins that one over the network, and another receiver can be faster. If you send before you have
   found the recording, the first messages can be missing from it.
-- **For a local UDP stream, also run a receiver.** The Archive reads the publisher's log directly then, which by default
-  does not count as a subscriber. Without a receiver, `offer` returns `NotConnected`. To publish without one, add
-  `ssc=true` to the publication's channel.
+- **For a local UDP stream, also run a receiver.** The Archive alone does not count as a subscriber there, so `offer`
+  returns `NotConnected` until a receiver joins. To publish without one, add `ssc=true` to the publication's channel.
 
 ### 2. Wait for the Archive
 
@@ -121,8 +122,7 @@ After the last `offer`:
 ```
 
 The message is now in the Archive's file. A power failure can still lose it, unless you [make each write wait for the
-disk](client-guide.md#resume-without-losing-messages). Save the ID that `recording.recording_id()` returns. You need it
-for the replay.
+disk](client-guide.md#resume-without-losing-messages). Save the `recording.recording_id()` for the replay.
 
 ### 3. Replay
 
@@ -140,6 +140,50 @@ messages again.
   gives you no message: to read up to its stop position, compare that with the image's `position()`.
 - To start part-way, pass a saved position to `.position(..)`. [Replay limits](archive-guide.md#replay-limits) set the
   end.
+
+## Stop a recording and continue it
+
+`start_recording` makes a **request**, which the Archive keeps as a subscription. `archive.stop_recording_subscription(id)`,
+with the ID that `start_recording` returned, stops the request and all its recordings.
+
+A recording also stops when its publication closes. With `AutoStop::Disabled` the request stays, and makes a new recording
+of the next publication. So stop the request before you continue a recording.
+
+**If the publisher kept sending, call `start_recording` again.** You get a second recording with a new ID. Messages
+sent in between are in neither.
+
+A recording cannot have a gap. To continue one, close the publication, and add a new one that starts where the recording
+ends. The [continue_recording example](../ergo-aeron/examples/continue_recording.rs) waits for each step. In the loop of a
+service, do it as [the writer of `failure_recovery`](failure-recovery.md#the-writer) does.
+
+```rust,ignore
+{{#include ../ergo-aeron/examples/continue_recording.rs:continue_recording}}
+```
+
+- **Step 2 knows only the channel that you gave `start_recording`.** Add the publisher's other settings, such as `ssc=true`.
+- **If the publisher is another program,** send it the text of `channel`. It does step 3, and sends nothing until you say
+  that the recording runs. If it is on another host, use `SourceLocation::Remote` in step 4.
+- Step 3 fails with `existing publication has clashing sessionId` for a second or two, or some 10 seconds after a
+  crash. If it goes on, a [failed request](#if-the-archive-refuses-or-fails-to-record) still holds the old publication.
+
+### If the Archive refuses or fails to record
+
+`Ok` from `start_recording` or `extend_recording` means only that the Archive took the request. When it sees the
+publication, it can still refuse. `archive.do_work()` then returns the reason. Here the publisher had kept sending:
+
+```text
+cannot extend recording 7 image.joinPosition=787776 != rec.stopPosition=363200
+```
+
+**Then stop the request with `archive.try_stop_recording_subscription(id)?`.** Otherwise the Archive can stay a subscriber
+that never reads. After up to 32 MiB over IPC, `offer` returns `BackPressured`, until you stop the request or the Archive
+ends. Closing your Archive client does not help.
+
+- Do the same when a recording fails later, such as on a full disk. `check()` then returns `Stopped`.
+- The call returns `false` if the Archive has cleaned up. With `Enabled` it always does, except after a refused
+  `start_recording`.
+- The call waits. In a loop, send `archive.proxy().stop_recording(..)` with the channel and stream ID of the request. If
+  nothing is left to stop, `do_work()` later returns `UnknownSubscription`. Ignore that one.
 
 ## Follow a recording into live messages
 

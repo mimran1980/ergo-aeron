@@ -3579,11 +3579,17 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
     };
 
     let logger = returns_nothing(handler).then(|| {
+        // An error shows wherever errors show
+        let level = format_ident!("{}", if handler.reports_errors() { "error" } else { "info" });
+        let logger_docs = format!(
+            "Writes each call to the `log` crate, at `{level}` level. If your program installs no logger, nothing shows."
+        );
         quote! {
+            #[doc = #logger_docs]
             pub struct #logger_type_name;
             impl #closure_type_name for #logger_type_name {
                 fn #handle_method_name(&mut self, #(#closure_args),*) {
-                    log::info!("{}({}\n)",
+                    log::#level!("{}({}\n)",
                         stringify!(#handle_method_name),
                         [#(#log_field_names),*].join(", "),
                     );

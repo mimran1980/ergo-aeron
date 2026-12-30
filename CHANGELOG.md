@@ -19,6 +19,12 @@
   - It gives the session ID, the stream ID and the registration ID.
 - **`AeronCError::driver_code()`** says why the media driver refused a request.
   - For example `UnknownHost` or `StorageSpace`.
+- **The prelude also has** `cformat!`, `SourceLocation` and `ControlMode`.
+- **The [`continue_recording`][continue_recording] example** stops a recording and continues it.
+
+### Changed
+
+- **`AeronErrorHandlerLogger` writes to the log at `error` level.** It was `info`.
 
 ### Fixed
 
@@ -30,6 +36,14 @@
   - `add_subscription` and the other calls that wait now try again until their timeout.
     So does `AeronArchiveContext::connect`.
   - `is_retryable()` is now `true` for this error, so a loop that asks it needs a deadline.
+- **The docs left out what these do.**
+  - After the Archive refuses or fails to record, it can stay subscribed and never read.
+    The publisher then stands still. `archive.try_stop_recording_subscription(id)` ends that.
+  - With an error handler on the Archive context, `archive.do_work()` returns no late errors.
+  - A subscriber that is killed can hold an IPC publisher for 10 seconds.
+  - Aeron ignores a channel setting that it does not know.
+
+[continue_recording]: https://github.com/mimran1980/ergo-aeron/blob/main/ergo-aeron/examples/continue_recording.rs
 
 ## 0.1.2+aeron.1.54.4 - 2026-12-25
 
