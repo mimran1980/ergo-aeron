@@ -58,6 +58,8 @@ returns an error at once. Retry while `is_retryable()` is true, until a deadline
 {{#include ../ergo-aeron/examples/ipc_hello.rs:publish_message}}
 ```
 
+What a call that sends can return in place of a position:
+
 | Error | Retry | What it means |
 | --- | --- | --- |
 | `NotConnected` | Yes | No subscriber is connected yet, or the last one has gone. |

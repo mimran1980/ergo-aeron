@@ -53,6 +53,8 @@ driver's settings. If it is fast, look for extra work in your program.
 Ping sends a message and pong echoes it. Each pair has one stream for messages
 and one for replies. Each message fits in one Aeron fragment.
 
+The test runs with two loads. The [results](#results) call them profile A and profile B:
+
 | Profile | Payload | Stream pairs | Open-loop rate across all pairs |
 |---|---:|---:|---:|
 | A | 32 bytes | 1 | 100,000 messages/s |
@@ -66,6 +68,8 @@ and one for replies. Each message fits in one Aeron fragment.
 
 The C baseline uses Aeron's C API directly. The Rust programs use ergo-aeron.
 Link-time optimisation (LTO) lets the compiler optimise across files.
+
+Each row is one way to build the two programs. The [results](#round-trip-time-ns) use the names in the first column:
 
 | Build | Ping and pong | Aeron C library |
 |---|---|---|
@@ -114,7 +118,18 @@ Each run times 4,096 batches per operation. A batch contains 1,024 messages of 3
 ## C code for any CPU, or for yours
 
 The prebuilt libraries run on every CPU of their architecture. `ERGO_AERON_SYS_C_MARCH=native` compiles Aeron's C code
-for the CPU of the build machine. Nanoseconds for each call, lowest / median / highest, with messages of 32 bytes:
+for the CPU of the build machine.
+
+> **What this test is:** the time of one ergo-aeron call, with Aeron's C code compiled in two ways. Lower is better.
+>
+> **What each row is:** one call. "Exclusive" means on an `AeronExclusivePublication`, which one thread has for itself. The
+> others are on an `AeronPublication`, which threads can share. "No message" is a poll that finds nothing.
+>
+> **Columns:** "default" is C code for any CPU of that architecture, and "native" is C code for the CPU of the machine that
+> built it. Each cell has the lowest, the median and the highest time. Compare default with native, not x86-64 with Arm.
+> Do not compare these times with the [mean time per call](#mean-time-per-call-ns) either: the machines are different.
+
+Nanoseconds for each call, lowest / median / highest, with messages of 32 bytes:
 
 | Call | x86-64, default | x86-64, native | Arm, default | Arm, native |
 | --- | ---: | ---: | ---: | ---: |
@@ -172,6 +187,67 @@ results `INCOMPLETE`.
 Release run for 0.1.0 on 22 December 2026, on two AWS `c7a.2xlarge` hosts (AMD EPYC 9R14), called a and b, with Aeron
 1.54.4 and Rust 1.98.1. Every run finished.
 
+> **What this test is:** a round trip between two programs on one machine, through shared memory (IPC). Ping sends a
+> message, and pong sends it straight back. Ping sends at a steady rate: 100,000 messages a second on one stream pair
+> (profile A), or 500,000 a second across four stream pairs (profile B). Each time runs from the moment when the message was
+> due until its reply arrives, so lower is better. Two machines each ran the whole test, and the table counts the round
+> trips of both.
+>
+> **What each row is:** one build of ping and pong. Compare each ergo-aeron row with the C row above it.
+>
+> - C: programs that call Aeron's C API directly.
+> - ergo-aeron: the same programs in Rust, with this library.
+> - C, LTO: link-time optimisation (LTO) treats the C program and Aeron's C code as one.
+> - ergo-aeron, cross-language LTO: the same for the Rust program and Aeron's C code.
+>
+> **Columns:** `n` is the number of round trips. `p50` is the median. One round trip in 100 took longer than `p99`, and one
+> in 10,000 longer than `p99.99`.
+
+<a id="round-trip-code"></a>
+
+How ping sends a message, from [`ergo-aeron/examples/matrix_ipc.rs`](ergo-aeron/examples/matrix_ipc.rs). `interval` is the
+time between two messages, and 0 in a closed loop:
+
+```rust,ignore
+            let now = Aeron::nano_clock();
+            if interval == 0 {
+                due = now;
+            }
+            if now >= due {
+                payload[..8].copy_from_slice(&(run.sent as i64).to_ne_bytes());
+                payload[8..16].copy_from_slice(&due.to_ne_bytes());
+                if offer(&lanes[run.sent % lanes.len()].tx, &payload[..size]) {
+                    run.sent += 1;
+                    due += interval;
+                }
+            }
+```
+
+How ping takes the time of the reply, from the same file:
+
+```rust,ignore
+    fn receive(&mut self, data: &[u8]) {
+        let end = Aeron::nano_clock();
+        if data.len() != self.size {
+            fail("fragmented echo");
+        }
+        let mut word = [0; 8];
+        word.copy_from_slice(&data[..8]);
+        let seq = i64::from_ne_bytes(word);
+        word.copy_from_slice(&data[8..16]);
+        let due = i64::from_ne_bytes(word);
+        if seq != self.lane.next.get() || seq >= self.sent as i64 {
+            fail("out-of-order echo");
+        }
+        self.samples[seq as usize] = [due, end - due];
+        self.lane.next.set(seq + self.streams);
+    }
+```
+
+This is today's program. The run used an earlier one, which measured the same span but did more work for each poll, as the
+notes below the table say. The C program,
+[`cping_pong.c`](https://github.com/mimran1980/ergo-aeron/blob/main/scripts/x86-lab/cping_pong.c), does the same steps.
+
 **At a steady rate, ergo-aeron is level with Aeron's C API.** Round-trip time of the open-loop runs on 4 KiB pages, in
 nanoseconds, both hosts together:
 
@@ -201,6 +277,30 @@ nanoseconds, both hosts together:
 - **Noise:** two runs of the same program differed by up to 10 ns at the median.
 
 ### Round-trip time (ns)
+
+> **What this test is:** the round trip between ping and pong [described above](#results), for every load, build and page
+> size. Times are in nanoseconds, and lower is better. The [code above](#round-trip-code) is the same for all rows.
+>
+> **What each row is:** one combination. Read its name from left to right:
+>
+> - `A` or `B`: 32-byte messages on one stream pair, or 1,024-byte messages on four.
+> - `closed` or `open`: ping waits for each reply before it sends again, or it sends at a steady rate.
+> - `c`, `c-lto`, `rust` or `cross`: the [build](#how-the-comparison-works). Compare `rust` with `c`, and `cross` with
+>   `c-lto`.
+> - `control`: the `rust` program run a second time. Its distance from `rust` is chance.
+> - `shm` or `huge`: memory pages of 4 KiB or of 2 MiB.
+>
+> **Columns:**
+>
+> - `runs`: eight on each of the two machines. `n` is the number of round trips in all of them.
+> - `max run [index] and overlap`: the machine (a or b) and the run with the longest round trip, the number of that round
+>   trip, and what happened at the same time.
+> - `run p50 range`: the lowest and the highest median of a single run.
+> - `seconds`: the time measured, all runs together.
+> - `closed mean`: that time divided by `n`. It exists only for the closed loop.
+>
+> The clock of these machines moves in steps of about 10 ns, which is why the closed-loop times up to `p99.99` are
+> multiples of 10.
 
 |arm|runs|n|min|p50|p99|p99.9|p99.99|max (shared host)|max run [index] and overlap|run p50 range|seconds|closed mean|
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|
@@ -242,6 +342,57 @@ nanoseconds, both hosts together:
 |B-open-rust-shm|16|80000000|181|551|866|2613|6877|158903|a/B-open-rust-shm-2 [2354023] unexplained|546–563|160.000|-|
 
 ### Mean time per call (ns)
+
+> **What this test is:** the average time of one ergo-aeron call. One thread sends 1,024 messages of 32 bytes over shared
+> memory (IPC), then reads them back. Each batch is timed as a whole and divided by the number of calls, so this is not the
+> latency of a message. Lower is better. There is no row for C.
+>
+> **What each row is:** one call in one build.
+>
+> - `rust`: the compiler optimises across the Rust code only. `cross`: across Rust and Aeron's C code together.
+> - `offer`: copies a message into the log. `try_claim+commit`: reserves room in the log, writes the
+>   message there and commits it.
+> - `poll/fragment`: receives one message.
+> - `header/read`: reads one field of a message's header. It is the difference between two timed polls, so a result just
+>   below zero means that the read is too short to measure.
+>
+> **Columns:** `mean` is the average of 12 runs, six on each machine. The last two are the lowest and the highest average of
+> a single run.
+
+The two ways to send, from [`ergo-aeron/examples/matrix_calls.rs`](ergo-aeron/examples/matrix_calls.rs). `CLAIM` chooses
+one, and the clock is read before and after 1,024 of them:
+
+```rust,ignore
+            let result = if CLAIM {
+                tx.try_claim(32).map(|mut claim| {
+                    claim.data().copy_from_slice(black_box(&data));
+                    claim.commit()
+                })
+            } else {
+                tx.offer(black_box(&data))
+            };
+```
+
+The timed poll, from the same file. `READ` adds the four header reads:
+
+```rust,ignore
+    let start = Aeron::nano_clock();
+    while n < BATCH {
+        n += rx.poll_fragments(
+            |data, header| {
+                bytes += data.len();
+                if READ {
+                    black_box(header.session_id());
+                    black_box(header.stream_id());
+                    black_box(header.term_id());
+                    black_box(header.reserved_value());
+                }
+            },
+            BATCH - n,
+        )? as usize;
+    }
+    let elapsed = Aeron::nano_clock() - start;
+```
 
 |arm|operation|runs|mean|min run mean|max run mean|
 |---|---|---:|---:|---:|---:|

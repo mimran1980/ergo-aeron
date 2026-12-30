@@ -33,6 +33,9 @@ Whatever fails, keep the messages that are not recorded yet, the reader's stored
 
 Look with `client.check_open()` on each pass. A poll does not tell you: on a dead client it returns 0 for ever.
 
+Each row is something that your program can see. "Make again" is what to drop and create anew, and "Keep" is what still
+works. The last column is the time between the failure and the moment when you see it.
+
 | You see | Make again | Keep | It means | You see it after |
 | --- | --- | --- | --- | --- |
 | `ClientErrorDriverTimeout` | The client and everything made from it | – | The driver was killed, or frozen for too long | 10 seconds |
@@ -54,6 +57,8 @@ such as systemd or Kubernetes. After a crash, a new one refuses to start for abo
 
 Look with `archive.check_open()` on each pass. It never waits, and takes no answers off the connection.
 
+The columns are those of [the client's table](#the-client).
+
 | You see | Make again | Keep | It means | You see it after |
 | --- | --- | --- | --- | --- |
 | `archive.check_open()` fails, and goes on failing | The Archive connection, the publication and the recording | The client | The Archive has gone. `do_work()` returns `NotConnected`, and later `IllegalState` | 10 seconds over IPC, 12 over UDP. After a clean stop, 1 second |
@@ -63,6 +68,8 @@ Look with `archive.check_open()` on each pass. It never waits, and takes no answ
 | No answer to a request before your deadline | The Archive connection, the publication and the recording. First look at the recordings, because the request may have worked | The client | The Archive is slow, or dead. The old connection can refuse to be asked again | Your deadline |
 
 ### Sending
+
+What you can see when you send, and what to do. The columns are those of [the client's table](#the-client).
 
 | You see | Make again | Keep | It means | You see it after |
 | --- | --- | --- | --- | --- |
@@ -77,6 +84,8 @@ After `MaxPositionExceeded`, go on by hand: let the readers finish the old recor
 readers with a new stream ID. A longer term makes a longer stream.
 
 ### Reading
+
+What you can see when you read, and what to do. The columns are those of [the client's table](#the-client).
 
 | You see | Make again | Keep | It means | You see it after |
 | --- | --- | --- | --- | --- |
@@ -156,6 +165,8 @@ One loop calls `service.poll`, and goes on with its other work:
 ```rust,ignore
 {{#include ../ergo-aeron/examples/failure_recovery/main.rs:run}}
 ```
+
+The example has these files:
 
 | File | What it has | Copy it |
 | --- | --- | --- |

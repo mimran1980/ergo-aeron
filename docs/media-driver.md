@@ -45,6 +45,8 @@ its CPU, such as `x86-64-v3`.
 - To stop the driver, send SIGTERM or SIGINT, as Kubernetes and systemd do. On Windows, press Ctrl+C. A client can stop it too, if you start it with
   `-Daeron.driver.termination.validator=allow`.
 
+Each row is one way in which the driver ends. The cells are the exit status that each program then returns:
+
 | Exit status after | `aeronmd` | `media_driver` |
 | --- | --- | --- |
 | A client's request | 0 | 0 |
@@ -139,6 +141,8 @@ On Linux, set the threading mode and the CPUs, then call `set_thread_affinity_on
 {{#include ../ergo-aeron/tests/book_snippets.rs:pin_driver_threads}}
 ```
 
+Each cell names the thread that the setter pins, in each threading mode:
+
 | Setter | `Dedicated` | `SharedNetwork` | `Shared`, `Invoker` |
 | --- | --- | --- | --- |
 | `set_conductor_cpu_affinity` | Conductor | Conductor | The only thread |
@@ -162,6 +166,8 @@ It cannot change later. This one spins on the threads that carry UDP messages:
 ```rust,ignore
 {{#include ../ergo-aeron/tests/book_snippets.rs:driver_idle_strategies}}
 ```
+
+The threading mode decides which roles there are:
 
 | Threading mode | Roles |
 | --- | --- |
@@ -217,6 +223,8 @@ Keep these defaults unless a measurement tells you otherwise. Set them before yo
 ```rust,ignore
 {{#include ../ergo-aeron/tests/book_snippets.rs:udp_batches}}
 ```
+
+What the driver does by default, and the setting that changes it:
 
 | Setting | Default |
 | --- | --- |

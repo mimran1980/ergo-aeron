@@ -27,6 +27,8 @@ so check the order ID before you send again.
 
 ## Other callbacks
 
+What happens when one of these panics:
+
 | Callback | What happens |
 | --- | --- |
 | `offer_with_supplier` closure | You get the panic. The message may still have been sent, with 0 in the header field. Check before you retry |

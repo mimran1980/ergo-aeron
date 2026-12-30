@@ -48,6 +48,8 @@ WARN
   IPC stream 1002 session -1606826754: publisher at its limit, slowest subscriber 33792 bytes behind
 ```
 
+The verdicts of `health`, and the exit status that a script can check:
+
 | Verdict | Exit status | What it means |
 | --- | --- | --- |
 | `OK` | 0 | Nothing to report |
@@ -163,6 +165,8 @@ w messages  Enter detail  q quit  ? keys  / filter  s sort  Space pause  o histo
 ■ 1002     33792    32768    6@0 7@33792 6        33792    0.0      1 gateway 3 logger, 2 strategy
 ▸ 1003     69568    102336   9@69504     9        64       100.0    1 gateway 2 strategy
 ```
+
+The keys of the view:
 
 | Key | What it does |
 | --- | --- |

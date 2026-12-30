@@ -14,6 +14,8 @@ its own for each session, so count those too.
 A log has three [terms](media_driver_configuration_and_backpressure_guide.md#choose-the-buffers) and takes
 `3 × term_length + 4096` bytes, rounded up to the page size. Use terms of at least 2 MiB here.
 
+These sizes come from that formula, not from a measurement. Each is for one log:
+
 | Term length | Log on 2 MiB pages |
 | --- | --- |
 | 2 MiB | 8 MiB |

@@ -108,6 +108,8 @@ an embedded media driver, connects a client, sends 1000 messages over `aeron:ipc
 all arrive intact and in order, and exits 0. The Rust toolchain is the one in
 `rust-toolchain.toml`.
 
+Each row is one Linux distribution. Its two cases run the same smoke test, one for each build mode below:
+
 | Distro | libc | Case names |
 | --- | --- | --- |
 | Rocky Linux 8 | glibc 2.28 | `rocky8-vendored`, `rocky8-libdir` |

@@ -106,7 +106,10 @@ If a container uses up its CPU limit, Linux pauses all of it. The file `cpu.stat
 
 ## How much memory
 
-The `shm` volume holds the driver's files and all logs. Set its `sizeLimit` to at least this sum:
+The `shm` volume holds the driver's files and all logs. Set its `sizeLimit` to at least the sum of this table.
+
+Each row is the memory for one driver, one publication or one publisher. Count a row as often as you have it. The last
+column is for channels that set a shorter term length:
 
 | For | Default settings | With `term-length=4m` in the channel |
 | --- | --- | --- |

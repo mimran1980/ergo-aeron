@@ -147,6 +147,14 @@ A new application with one publication and one subscription builds from nothing 
 After that, a change to your own code takes at most half a second, or 6 seconds with cross-language LTO. Aeron is not
 compiled again.
 
+> **What this test is:** how long `cargo build` takes for a small application with one publication and one subscription, on
+> 8 virtual CPUs of a cloud server. Nothing is compiled yet when it starts, but all crates are downloaded. Lower is better.
+>
+> **What each row is:** the ergo-aeron features that the application turns on.
+>
+> **Columns:** "Debug" is `cargo build` and "Release" is `cargo build --release`. "Prebuilt" links Aeron's C libraries as they
+> come, and "from source" compiles them too. Cross-language LTO also compiles them, and then optimises Rust and C together.
+
 Seconds for a clean build:
 
 | Features | Debug, prebuilt | Debug, from source | Release, prebuilt | Release, from source | Release, cross-language LTO |
@@ -155,6 +163,12 @@ Seconds for a clean build:
 | `archive` | 6.5 | 9.8 | 8.7 | 11.9 | 16.8 |
 | `media-driver` | 6.7 | 11.2 | 8.2 | 12.7 | 17.6 |
 | `archive` and `media-driver` | 7.7 | 14.9 | 10.0 | 17.0 | 21.0 |
+
+> **What this test is:** the same application and server, built a second time after a change to one line of its own code.
+> Only the application is compiled again, not Aeron. Lower is better.
+>
+> **What each row is:** there is one row because the features made no real difference. Prebuilt libraries and a build from
+> source took the same time too.
 
 Seconds to build again after you change one line of the application:
 
@@ -175,6 +189,15 @@ The sources were already downloaded and in memory, so the first build on a new m
 
 Fewer instructions per message leave more time for your own work. These are the instructions that
 x86-64 runs for one call, from Rust through Aeron's C code:
+
+> **What this test is:** a count of the machine instructions that one call runs, on x86-64 with 32-byte messages. It is not a
+> time. Fewer is better.
+>
+> **What each row is:** one call of ergo-aeron. For a `poll` that receives 10 messages, the count is for the whole poll, not
+> for each message.
+>
+> **Columns:** three builds of the same call. In the first, Rust calls Aeron's C functions as they are. With cross-language
+> LTO, the compiler can put the C functions inside your Rust code. In the last, it did that with `poll` too.
 
 | Call | Prebuilt or from source | Cross-language LTO | Cross-language LTO with `poll` inlined |
 | --- | ---: | ---: | ---: |
